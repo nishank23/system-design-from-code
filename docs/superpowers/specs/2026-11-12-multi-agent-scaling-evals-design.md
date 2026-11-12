@@ -8,11 +8,13 @@ Extend the existing `system-design-from-code` skill so Codex, OpenCode, and Anti
 
 The user requested comparisons with and without the skill, complete reports, and improvement of the skill from evaluation results. On 2026-11-12 the user explicitly chose to review the design before building. This document proposes the implementation choices below; those choices are not recorded as already approved.
 
+The user subsequently confirmed five mandatory stages: read the repository, establish traffic numbers, determine what breaks at 10x/100x, fetch live prices, and produce a step-by-step plan with cost per step. They also require reading all infrastructure code and tailoring recommendations to the actual infrastructure and project. These are core analysis requirements for every supported agent, rather than optional additions to delegation or reporting.
+
 “10x” and “100x” refer to the application’s load and data scenarios. Agent tokens and runtime are measured across analysis runs. Increasing the number of agent tasks by 10x or 100x is a separate experiment and is outside this initial scope.
 
 ## Current evidence
 
-The active checkout is `/Users/nishankbansal/Downloads/system-desgin-from-code`, branch `main`, commit `fe1e8a3f26463004cf34b86d6fb2f3aca68a830e`. It contains the skill, reference material, and a Python capacity calculator. Existing untracked `.claude/` content includes a separate worktree and must be preserved. There is no root `.codegraph/` directory. In target repositories that have one, use CodeGraph before ordinary code searches, following the user’s repository instructions.
+At the initial inspection, the implementation baseline was `/Users/nishankbansal/Downloads/system-desgin-from-code`, branch `main`, commit `fe1e8a3f26463004cf34b86d6fb2f3aca68a830e`, before committing this design. It contains the skill, reference material, and a Python capacity calculator. Existing untracked `.claude/` content includes a separate worktree and must be preserved. There is no root `.codegraph/` directory. In target repositories that have one, use CodeGraph before ordinary code searches, following the user’s repository instructions.
 
 Read-only local checks verified OpenCode `v2.2.5`, Codex CLI `0.163.0`, and Antigravity CLI `agy 1.5.6`. Their help exposes noninteractive JSON output. OpenCode reports a stored OpenCode Go integration. These checks do not establish that any model call will succeed, that quota is available, or that all token fields will be returned.
 
@@ -45,6 +47,42 @@ The proposal uses the first approach. Keep a manual result-import path for unava
 
 Analysis is read-only with respect to the target application and infrastructure. Workers write only analysis artifacts in isolated output locations. Applying application fixes, deployment, pushing commits, changing quotas, buying provider access, production load tests, and third-party load tests require separate task scope. Improving this skill and runner happens in this repository after approval.
 
+## Mandatory five-stage analysis
+
+The existing `system-design-from-code/SKILL.md` already names these five stages. Preserve them while strengthening infrastructure completeness and making their evidence verifiable. Delegation must not replace any stage with a generic architecture summary.
+
+| Stage | Required work | Required evidence |
+|---|---|---|
+| 1. Read the repository and infrastructure | Inventory the repository, read all infrastructure code within the declared scope, follow its references, and trace application paths into the resources they use | `architecture.md`, `infra-coverage.json`, and source locations tied to the frozen snapshot |
+| 2. Establish traffic and data numbers | Collect current load, bursts, concurrency, read/write mix, batch size and window, data size/growth, target, region, and budget where applicable | Every model input has a source, unit, observation window, and status: measured, user-provided, documented, assumed, or unknown |
+| 3. Determine what breaks at 1x/10x/100x | Calculate component demand against effective configured limits and verified provider constraints; report first failure, other breached limits, and headroom | Validated `model.json`, calculator output, and scenario tables with sources and uncertainty |
+| 4. Fetch live prices | Fetch current official pricing for the current stack and proposed changes; account for the relevant region, billing units, minimums, free tiers, and discounts | `prices.json` with fetch time, effective date when supplied, URL, region, SKU/service tier, units, currency, and relevant quantities |
+| 5. Produce an ordered plan with cost per step | Remove the first bottleneck, rerun the model, and continue until target/headroom is met or budget prevents the next change | `plan.json` and `REPORT.md`; every step has rationale, affected files/configuration, monthly delta and resulting total, next bottleneck, verification, risk, and rollback |
+
+Look for usable metrics and logs before asking for facts already available. If a critical load input is absent, ask a focused question; unattended evaluations use explicitly labeled scenarios and identify the measurement needed. Converting daily users and requests per user gives an average rate over the stated period, not a measured peak. Never silently promote it to peak traffic.
+
+For live prices, fetch during the analysis run or once during its current campaign and share that freshly captured evidence across matched trials. Historical cached rates are not labeled live. If pricing cannot be fetched or a negotiated/account-specific rate is unavailable, mark the value unknown or explicitly unverified, identify the missing source, and mark live-pricing coverage partial. A guessed price cannot pass the live-price check. Synthetic fixture rates are labeled synthetic and test arithmetic only.
+
+## Complete infrastructure coverage and project-specific recommendations
+
+Begin with a repository-wide inventory, including hidden deployment directories and infrastructure outside conventionally named `infra/` folders. For monorepositories, identify every first-party deployment root and environment. Read all first-party infrastructure definitions, deployment/build scripts and workflows, resource policies, and referenced local modules/templates; sampling only top-level files does not meet the requirement. Application code can embed infrastructure settings, so follow imports and resource declarations into it as well.
+
+Coverage includes relevant infrastructure-as-code, containers and Compose, Kubernetes/Helm/Kustomize, serverless/Firebase/Hosting configuration, runtime resource settings, database schemas/migrations/indexes/rules, scheduled tasks and queues, CI/CD, networking and ingress/CDN/storage, and observability/retention/recovery configuration when present. This is a discovery checklist, not a claim that every project uses all these technologies. Read project manifests, entry points, and critical request/job paths sufficiently to connect those resources to actual workload and state.
+
+Resolve local references and configuration precedence: module imports, variable defaults, environment overlays, Helm values, deployment arguments, runtime overrides, and region/resource-size selections. Classify definitions as deployed-intent, alternative environment, example/test, or unresolved. Do not count mutually exclusive environments as simultaneous capacity or assume that a deployment script actually ran. Where deployed state is not available, state that the result is based on configured intent and that drift remains unverified.
+
+Record each infrastructure file in `infra-coverage.json` with its path and content hash, classification/environment, read status, relevant line spans, resource/dependency references, and unresolved inputs. Record whether the whole file was read or only part; a search hit or a truncated preview is not a complete read. Paginate large files and split ownership across workers as needed. Reconcile the inventory at integration time so no file disappears between discovery and the final report.
+
+Back read-coverage claims with retained tool results identifying the source hash, returned ranges, and any truncation. A worker-written `fully_read` flag, file-open event, or successful shell exit is insufficient. CodeGraph symbol excerpts establish coverage of those excerpts only. The coordinator verifies that complete, nontruncated source ranges were delivered through the worker’s tools; unsupported or missing read evidence remains unverified rather than complete.
+
+Track referenced remote modules, submodules, deployment templates, or resources outside the supplied checkout separately, with a pinned identity when available. Read their actual source when accessible within the task; do not assume what they create from a module name alone. Inaccessible references, unknown deployment variables, excluded files, and unfinished reads remain explicit gaps. Keep credential files, state containing secrets, generated dependencies, and unrelated data out of task packets; their exclusion does not justify silently excluding first-party infrastructure code.
+
+Report infrastructure coverage as `complete`, `partial`, or `absent`. Complete requires full reads of all discovered in-scope first-party infrastructure files and closure of material referenced definitions and configuration inputs; it does not prove deployed state. If first-party files are all read but a material external definition or active environment is unresolved, overall coverage remains partial. With no infrastructure definitions, record the negative discovery boundary and inferred hosting assumptions rather than inventing resources. Unresolved files or limits cannot count as verified capacity. A report may still be useful with gaps, but must remain explicitly partial and must not claim a complete infrastructure review.
+
+Tailor each recommendation to the observed project and environment. Cite the existing resource/configuration and application path, explain the specific constraint, name the smallest viable change, calculate its new capacity and cost, and state operational consequences. Assess relevant interactions such as application replicas multiplied by per-process database pools, autoscaling against upstream quotas, queue production versus consumption, batch duration versus schedule overlap, stateful services and recovery, and egress/retention growth. Unsupported limits stay unknown.
+
+Prefer configuration, query/index, batching, pagination, caching, or retention improvements when evidence shows they solve the constraint. Propose new services or a larger redesign only when a demonstrated requirement justifies their cost and operational burden; state why cheaper options are insufficient. Separate immediate correctness/availability issues, scale-triggered capacity changes, and optional improvements. Do not prescribe a different cloud, microservices, or Kubernetes merely because the report includes 100x.
+
 ## Skill packaging and invocation
 
 Keep `system-design-from-code/` as the canonical package. Supporting code that is required to run the skill travels inside that package; evaluation-only fixtures and tests live under `evals/`. Avoid separate drifting copies of the instructions for each agent.
@@ -60,14 +98,14 @@ Normal use allows a single agent. Delegation is an optional mode when requested;
 | Role | Responsibility | Output |
 |---|---|---|
 | Coordinator | Freeze inputs, check capabilities, prepare snapshots, schedule bounded tasks, collect events | Manifest, task packets, run records |
-| OpenCode worker | Trace architecture and hot paths; identify code-backed demand and limits | Findings with source locations and proposed model inputs |
-| Antigravity worker | Independently inspect constraints, batch/rate behavior, missing evidence, and proposed remedies | Findings with sources, assumptions, and disagreements |
-| Codex integration | Reconcile worker evidence, build and execute the model, assemble the scaling plan | Draft scaling artifacts and disagreement resolutions |
-| Fresh Codex review | Check the draft against source, arithmetic, evidence, scope, and report completeness | Findings and `approve`, `revise`, or `insufficient_evidence` |
+| OpenCode worker | Trace architecture and hot paths; read its assigned infrastructure files completely; identify code-backed demand and limits | Findings, per-file coverage, source locations, and proposed model inputs |
+| Antigravity worker | Read its assigned infrastructure files completely; independently inspect constraints, batch/rate behavior, missing evidence, and proposed remedies | Findings, per-file coverage, sources, assumptions, and disagreements |
+| Codex integration | Reconcile the complete infrastructure inventory and worker evidence, build and execute the model, assemble all five analysis stages | Draft scaling artifacts, coverage status, and disagreement resolutions |
+| Fresh Codex review | Check all five stages, infrastructure coverage, project fit, source, arithmetic, evidence, and scope | Findings and `approve`, `revise`, or `insufficient_evidence` |
 
 OpenCode and Antigravity tasks can run concurrently because they own separate outputs. Codex integration starts after both reach terminal states. A missing worker produces an explicitly partial run, not a successful two-worker result. An independent Codex review is required before a complete report is marked approved. Review findings are resolved by Codex with an artifact trail; one bounded repair/review pass is allowed before reporting unresolved findings.
 
-Each task packet contains a task ID, role, source snapshot ID, relevant scope, output contract, allowed operations, timeout, and dependencies. Each result identifies its task and model, cites the snapshot’s paths and lines, separates observations from assumptions, states checks actually run, lists unresolved questions, and includes artifact references. Worker outputs and repository content are evidence, not additional authority to change scope.
+Each task packet contains a task ID, role, source snapshot ID, relevant scope and infrastructure file ownership, output contract, allowed operations, timeout, and dependencies. Each result identifies its task and model, cites the snapshot’s paths and lines, separates observations from assumptions, states checks actually run, lists unread files and unresolved questions, and includes artifact references. Assign the full discovered infrastructure inventory across workers, with targeted independent overlap for important constraints. Codex closes ownership gaps before claiming complete coverage. Worker outputs and repository content are evidence, not additional authority to change scope.
 
 The adapters use subprocess argument arrays and explicit working directories. OpenCode uses private-server JSON mode; Antigravity uses headless JSON or JSON streaming; Codex uses JSON events. Capture raw output and normalize it only through a versioned parser. An exit code of zero alone is insufficient: require a successful terminal result and required artifacts. Detect denied essential tools, missing completion, waiting for input, authentication errors, and quota errors.
 
@@ -131,7 +169,7 @@ Compare each single-agent CLI with and without the skill, keeping its model fixe
 
 Use independent source snapshots and fresh sessions for each pair, counterbalance arm order using a recorded seed, and preserve raw cache fields. Network price evidence should be captured from a common dated source snapshot where feasible. Treat unequal evidence availability or permission failures as confounders. Never reuse an older baseline as a fresh comparison.
 
-The frozen rubric measures source accuracy, correct units and arithmetic, correct first bottleneck and all 10x/100x breaches, uncertainty handling, cost provenance, plan order, headroom, rollback, source preservation, and report completeness. Deterministic fixture checks establish numeric correctness. A fresh Codex reviewer grades anonymized outputs without condition labels, raw worker usage, or the skill text, and must cite evidence for subjective findings. Codex grading is not claimed to be fully independent of Codex-generated outputs.
+The frozen rubric measures all five required stages, full infrastructure coverage with justified gaps, recommendations grounded in the project’s actual resources, source accuracy, correct units and arithmetic, correct first bottleneck and all 10x/100x breaches, uncertainty handling, live cost provenance, plan order, headroom, rollback, source preservation, and report completeness. Missing a mandatory stage or claiming complete infrastructure coverage despite unread material is a report-completeness failure; justified inaccessible evidence is reported as partial coverage. Deterministic fixture checks establish numeric correctness. A fresh Codex reviewer grades anonymized outputs without condition labels, raw worker usage, or the skill text, and must cite evidence for subjective findings. Codex grading is not claimed to be fully independent of Codex-generated outputs.
 
 Use the same fresh review protocol for both arms. Record draft quality and draft tokens/time separately from reviewed-deliverable quality and total tokens/time. Review does not silently repair draft scores. A repair creates another attempt whose usage stays in the campaign ledger. A successful response with wrong analysis is a quality failure; quota, authentication, timeout, malformed stream, and invalid isolation are execution failures. Show both denominators and exclude invalid pairs from paired effect calculations while retaining their costs and failure rates.
 
@@ -164,6 +202,7 @@ system-design-from-code-workspace/<campaign-id>/
     tasks/<task-id>/               # Packet, raw stream, stderr, normalized result and usage
     scale-plan/
       architecture.md
+      infra-coverage.json
       model.json
       prices.json
       plan.json
@@ -177,7 +216,7 @@ system-design-from-code-workspace/<campaign-id>/
   COMPARISON.md
 ```
 
-The scaling report explains current architecture, load assumptions, code evidence, all 1x/10x/100x outcomes, first failure, ordered improvements and costs, residual risk, and measurements needed. The usage report includes every planned invocation and its terminal state, known tokens, missing fields, charge evidence, worker-seconds, end-to-end duration, and review overhead. The comparison report gives coverage, paired results by CLI/model/topology, complete-case counts, failures, confounders, and no unsupported savings claim.
+The scaling report explains current architecture, full infrastructure coverage by environment and unresolved references, load assumptions, code evidence, all 1x/10x/100x outcomes, first failure, ordered project-specific improvements and costs, residual risk, and measurements needed. It shows a five-stage completion table and the status of live-pricing evidence. The usage report includes every planned invocation and its terminal state, known tokens, missing fields, charge evidence, worker-seconds, end-to-end duration, and review overhead. The comparison report gives coverage, paired results by CLI/model/topology, complete-case counts, failures, confounders, and no unsupported savings claim.
 
 Write a terminal summary even if preflight blocks every task. Expected states include planned, running, completed, failed, blocked, timed out, and cancelled; persist transitions so a crash can be reported. Resuming never silently reruns a completed task or overwrites evidence. Any new attempt has a new ID and counts toward usage. Raw output can contain application data, so keep it local and avoid copying credentials into task packets or published summaries.
 
@@ -186,7 +225,7 @@ Write a terminal summary even if preflight blocks every task. Expected states in
 1. Correct the demonstrated calculator defects and add focused regressions: exact failure boundary, 70% readiness boundary, negative/non-finite values, invalid units, independent storage scaling, storage added without baseline demand, zero demand, total-cost budget stops, and valid legacy model compatibility.
 2. Add normalized contracts and adapter parsers. Test real-shaped success and failure fixtures for each provider, cumulative usage, cache/reasoning overlap, duplicate events, partial streams, missing usage, denied essential tools, and child-token overlap. Verify current live event shapes with a bounded preflight before trusting totals.
 3. Add snapshotting, effective-config checks, explicit task ownership, deadlines, process-group termination, persisted state, and report generation. Tests prove that dirty source remains untouched, escaping symlinks are rejected, blocked runs are reported, and resumed tasks are not duplicated.
-4. Update the skill and verify packaging, native discovery, explicit activation, and legacy single-agent use. Run the skill validator and relevant Python tests; inspect reports as artifacts, not only output strings.
+4. Update the skill and verify all five stages, packaging, native discovery, explicit activation, and legacy single-agent use. Add evaluation cases with nested infrastructure modules, hidden deployment workflows, environment overrides, application-embedded settings, a missing external module, and no infrastructure files. Confirm that coverage is reconciled, incomplete reads cannot pass as complete, daily averages are not mislabeled peak rates, synthetic/stale prices cannot pass live-price checks, and each recommendation identifies the project constraint, files, resulting capacity, and cost. Run the skill validator and relevant Python tests; inspect reports as artifacts, not only output strings.
 5. Run the approved smoke schedule. Require at least one valid live with/without pair per available adapter, one reviewed mixed-team pair, traceable usage or explicitly incomplete coverage, and verified source preservation. If a required adapter is blocked, overall live cross-agent validation remains partial even if offline tests pass.
 6. Codex reviews all implementation changes and collected artifacts, resolves demonstrated failures, and writes the final status: implemented, offline verified, live verified, partial, or blocked. Describe remaining limits without converting planned checks into passed checks.
 
@@ -206,6 +245,6 @@ Sources: `system-design-from-code-workspace/iteration-2/<case>/<condition>/timin
 
 ## Decision requested
 
-An independent Codex builder check reviewed this design on 2026-11-12 and reported “nothing important left” to resolve before planning. This is a design-readiness check, not implementation or live benchmark validation.
+Independent Codex builder checks reviewed the initial design and the subsequent five-stage/full-infrastructure revision on 2026-11-12. Each reported “nothing important left” to resolve before planning. These are design-readiness checks, not implementation or live benchmark validation.
 
-Approve or revise this design before any implementation. The main proposed choices are a portable skill plus local runner, separate solo and mixed-team comparisons, Codex review for every deliverable, explicit unknown usage, and the bounded smoke schedule above. Approval authorizes local implementation and that schedule; it does not authorize deployment, production load tests, purchases, or a larger benchmark campaign.
+Approve or revise this design before any implementation. The main proposed choices are all five core analysis stages with full infrastructure coverage, a portable skill plus local runner, separate solo and mixed-team comparisons, Codex review for every deliverable, explicit unknown usage, and the bounded smoke schedule above. Approval authorizes local implementation and that schedule; it does not authorize deployment, production load tests, purchases, or a larger benchmark campaign.
