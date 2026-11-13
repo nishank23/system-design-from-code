@@ -1,0 +1,4 @@
+{
+  "firestore": {"database": "(default)", "location": "us-central1"},
+  "functions": [{"source": "functions"}]
+}

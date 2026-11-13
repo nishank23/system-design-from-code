@@ -1,0 +1,7 @@
+services:
+  api:
+    build: .
+  worker:
+    command: celery -A app.main worker
+  redis:
+    image: redis:7

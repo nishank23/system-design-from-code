@@ -35,6 +35,12 @@ First draft: five-stage workflow, 4 references, `capacity_calc.py`.
 
 Result: 92% vs 71% baseline; skill 52% slower than baseline.
 
+## Trigger evaluation repair (2026-11-10)
+
+- Added an isolated Claude Code runner with a known positive control, multi-turn detection and explicit errors. Archived case 6 confirms the existing description can launch the skill.
+- The live comparison stopped at the account quota. The descriptions have no valid comparative scores yet. See [EVALS.md](EVALS.md#trigger-tests).
+
 ## Open
-- Rerun trigger optimization (round on 2026-11-10 was invalid).
+
+- Rerun the clean wording comparison after the Claude usage limit resets.
 - Test on a request-driven API and a Terraform project.

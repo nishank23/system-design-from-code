@@ -1,5 +1,6 @@
 # Test results describe a live app's security issues; keep them local.
 system-design-from-code-workspace/
 .DS_Store
+.claude/worktrees/
 __pycache__/
 *.pyc

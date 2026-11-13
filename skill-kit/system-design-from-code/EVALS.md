@@ -45,7 +45,16 @@ Round 2 reused the round-1 baseline outputs (the baseline does not change) and r
 
 ## Trigger tests
 
-20 messages in `../../system-design-from-code-workspace/trigger-eval.json` (10 should trigger, 10 near-misses). The optimization run on 2026-11-10 is **invalid**: no message triggered any description version (recall 0%), which points to the test harness, not the wording, and `claude -p` crashed in round 4. Rerun after confirming one should-trigger message triggers the skill.
+The [trigger dataset](../../evals/trigger/eval-set.json) has 20 prompts (10 positives and 10 near-misses). The [runner](../../evals/trigger/run_trigger_eval.py) compares wording in isolated, synthetic checkouts with the real project skill layout and project-only Claude settings.
+
+| Evidence | Result | Interpretation |
+|---|---|---|
+| Original optimization, four descriptions | Reported 0% recall. **Invalid.** | Skill Creator stopped at the first unrelated tool call or message and treated CLI failures as misses. The optimizer later exited with code 1. The original per-trial streams were unavailable, so the causes of individual misses remain unverified. |
+| Archived positive control, case 6, v0 | **Fired.** Opus emitted `Skill(system-design-from-code)` and the matching tool result confirmed launch at 21:01:37 Maputo time on 2026-11-10. | The preceding probe with user settings enabled did not invoke the skill. The clean probe used `--setting-sources project`. One matched pair shows a configuration effect is plausible. |
+| Archived v0/v1 bulk runs | v0 recorded 18/20 positive invocations and v1 recorded 20/20. **Scores invalid.** | Archived streams contain 37 quota errors across the 80 scheduled trials. The old scorer could not distinguish those errors from misses. This is insufficient evidence of a wording improvement. |
+| Repaired runner, 2026-11-10 | **Blocked at the live positive control.** Opus returned `is_error: true` with a five-hour usage limit. Sonnet returned the same limit in a separate probe. | Zero comparison trials launched. The runner exited nonzero and wrote `summary: null`. Claude reported a reset at 01:50 Maputo time on 2026-11-11. |
+
+The repaired runner verifies skill discovery, waits for the target `Skill` invocation to succeed, and keeps watching after earlier tools. It excludes timeouts, process errors and missing tool results from scores. The archived successful control replayed as a hit under the new scorer. [Runner and rerun instructions](../../evals/trigger/README.md)
 
 ## Multi-agent smoke (2026-11-12)
 

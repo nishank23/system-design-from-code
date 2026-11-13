@@ -1,0 +1,4 @@
+production:
+  adapter: postgresql
+  pool: 5
+  url: <%= ENV['DATABASE_URL'] %>

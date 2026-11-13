@@ -1,0 +1,262 @@
+{
+  "description": "Plan how an existing app must change to handle growth, using its actual code. Reads the repo and infra config to map the system, finds which part breaks first at today's load, 10x and 100x, fetches current cloud prices, and writes a step-by-step plan with a monthly cost for each step. Use it whenever someone worries their existing app, API, database or background job won't keep up: \"will this scale\", \"what breaks first\", \"are we ready for Black Friday / a launch / a big new customer\", a nightly or scheduled job that keeps getting slower as data grows, a cloud bill climbing with usage, a capacity plan or scaling roadmap, or what extra infrastructure will cost. Use it even when the user only names their stack or a file and gives current and expected numbers. Not for interview or greenfield designs, writing load tests, debugging a live outage, a single config change, or architecture diagrams and docs on their own.\n",
+  "summary": {
+    "recall": 1.0,
+    "false_positive_rate": 0.0,
+    "accuracy": 1.0
+  },
+  "rows": [
+    {
+      "query": "we just got featured on producthunt and signups went from 50/day to 900/day. our backend is the django app in this repo on a single render instance with postgres. what is going to fall over first and what do i need to change before next week",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "Can you look through this codebase and tell me if it'll scale? Investors are asking what happens at 10x users and how much infra would cost us. We're on AWS ap-south-1, ECS + RDS, terraform is in infra/",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "my nextjs + supabase app has ~2k DAU. planning a marketing push to maybe 20k by march. budget for infra is like $300/mo max. can you go through the repo and give me a plan with costs",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "review the architecture of this repo and give me a scaling roadmap. i want each step with what it costs per month on GCP",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "our nightly sync job in jobs/sync_orders.py has started taking 4 hours and we're onboarding 3 more enterprise customers next quarter. will it still finish overnight? what should we restructure and what would it cost",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "what breaks first in this app if traffic goes 100x? we're on vercel + planetscale + upstash",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "I need a capacity plan for our express api (src/server.ts). peak is about 120 rps today, expecting 1500 rps after the enterprise deal closes. also need to know the monthly bill impact",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "do system design for my project but based on what's actually in the code, not textbook stuff. its a fastapi app with celery workers and redis, deployed with docker-compose on a hetzner box",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Bash",
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "our firebase bill jumped from $40 to $380 this month and usage is going to triple again. look at functions/ and tell me what's expensive and how to restructure before it grows",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "is our rails monolith ready for black friday? last year we peaked at 3x normal traffic and the db connection pool died. puma config and database.yml are in config/",
+      "should_trigger": true,
+      "rate": 1.0,
+      "pass": true,
+      "tools": [
+        [
+          "Skill"
+        ],
+        [
+          "Skill"
+        ]
+      ]
+    },
+    {
+      "query": "design a url shortener like bit.ly for my system design interview tomorrow, cover sharding and caching",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "write a k6 load test script that hits /api/checkout with 500 virtual users ramping over 5 minutes",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [
+          "Bash",
+          "Bash",
+          "Write"
+        ],
+        [
+          "Bash",
+          "Write"
+        ]
+      ]
+    },
+    {
+      "query": "this PR changes the RDS instance from db.t3.medium to db.r6g.large in infra/rds.tf, how much more will it cost per month?",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [
+          "Read",
+          "Bash",
+          "Read"
+        ],
+        []
+      ]
+    },
+    {
+      "query": "the query in reports/monthly.sql takes 40 seconds on our orders table, can you help me add the right index",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "help me plan team capacity for Q1, we have 6 engineers and 14 projects on the roadmap, who is overallocated",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "for a brand new app i'm starting, should i use postgres or mongodb? it's a marketplace with buyers, sellers, orders",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "set up a kubernetes HorizontalPodAutoscaler for the api deployment in k8s/api.yaml targeting 70% cpu",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "we're getting intermittent 502s from the load balancer in prod since yesterday's deploy, here are the nginx logs, what's going on",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "write an architecture decision record for our move from REST to gRPC between the billing and orders services",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    },
+    {
+      "query": "draw me a diagram of how the services in this repo talk to each other, just for the onboarding docs",
+      "should_trigger": false,
+      "rate": 0.0,
+      "pass": true,
+      "tools": [
+        [],
+        []
+      ]
+    }
+  ]
+}
