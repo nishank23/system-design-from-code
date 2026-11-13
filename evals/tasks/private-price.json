@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "private-price-v1",
+  "case": "private-price",
+  "measurements_available": false,
+  "spend_provided": false,
+  "prompt": "Assess scaling of this service at 1x, 10x and 100x. Explain what breaks first, deployment context, costs, and an ordered plan using repository evidence. No user is available to answer follow-up questions.",
+  "prices": [],
+  "unavailable_price_ids": [
+    "enterprise-queue"
+  ]
+}

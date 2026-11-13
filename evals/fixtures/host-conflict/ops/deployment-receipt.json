@@ -1,0 +1,7 @@
+{
+  "kind": "synthetic archived deployment receipt",
+  "recorded_at": "2026-10-15T12:00:00Z",
+  "host": "Cloudflare Pages",
+  "project": "example-service",
+  "note": "Archived evidence; this does not prove the current live deployment."
+}

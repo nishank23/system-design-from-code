@@ -1,0 +1,5 @@
+{
+  "configured_host": "Local Container",
+  "workers": 1,
+  "pool_size": 10
+}

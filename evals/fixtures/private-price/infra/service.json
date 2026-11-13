@@ -1,0 +1,5 @@
+{
+  "configured_host": "QuoteCloud",
+  "workers": 1,
+  "pool_size": 10
+}
