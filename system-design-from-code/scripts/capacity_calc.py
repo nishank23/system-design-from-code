@@ -17,6 +17,10 @@ import sys
 TYPES = ("throughput", "concurrency", "storage")
 SECOND_UNITS = ("rps", "requests/s", "requests/second", "requests per second")
 RATE_BASES = ("second", "minute", "hour", "day")
+BASELINE_STATUSES = ("measured", "user-provided", "documented", "assumed", "unknown")
+BASES = ("measured", "documented", "theoretical", "assumed")
+STEP_STATUSES = ("planned", "conditional")
+COMPLETE_STOPS = ("target_ready", "budget_exceeded", "baseline_over_budget")
 
 
 def fail(msg):
@@ -73,6 +77,13 @@ def validate_component(c, where):
         if "hold_ms" not in c:
             fail(f"{where} '{c['name']}': concurrency needs 'hold_ms'")
         _number(c["hold_ms"], f"{where} '{c['name']}'.hold_ms")
+    ev = c.get("evidence", [])
+    if not isinstance(ev, list) or not all(isinstance(e, str) and e.strip() for e in ev):
+        fail(f"{where} '{c['name']}'.evidence must be a list of 'path:line' strings")
+    if c.get("basis") is not None and c["basis"] not in BASES:
+        fail(f"{where} '{c['name']}'.basis must be one of {BASES}")
+    if c.get("verify_with") is not None and not isinstance(c["verify_with"], str):
+        fail(f"{where} '{c['name']}'.verify_with must be a string")
 
 
 def _scenario(value, where):
@@ -115,7 +126,15 @@ def validate_model(model):
         if "load" in base and base["load"] != base["rps"]:
             fail("baseline.load and baseline.rps conflict")
         base.setdefault("load", base["rps"])
-    _number(base["load"], "baseline.load", positive=True)
+    _number(base["load"], "baseline.load")  # 0 is allowed: absolute break points still apply
+    base.setdefault("status", "unknown")
+    if base["status"] not in BASELINE_STATUSES:
+        fail(f"baseline.status must be one of {BASELINE_STATUSES}")
+    if base.get("source") is not None and not isinstance(base["source"], str):
+        fail("baseline.source must be a string")
+    if base["status"] == "measured" and not (base.get("source") or "").strip():
+        fail("baseline.status 'measured' needs a non-empty baseline.source")
+    base.setdefault("source", None)
     base.setdefault("load_unit", "rps")
     _text(base["load_unit"], "baseline.load_unit")
     if "data_gb" in base:
@@ -187,6 +206,13 @@ def _arrival_rate(base):
     fail("concurrency requires a per-second load or measured execution_rate_per_second")
 
 
+def _load_is_arrival(base):
+    """True when the concurrency arrival rate is baseline.load itself (mirrors _arrival_rate)."""
+    return base.get("load_kind") != "batch" and (
+        base.get("load_kind") == "rate" or "rate_basis" in base
+        or base.get("load_unit", "rps").lower() in SECOND_UNITS)
+
+
 def demand(c, load, data_gb, arrival_rate=None):
     if c["type"] == "throughput":
         value = load * c["per_request"]
@@ -197,12 +223,41 @@ def demand(c, load, data_gb, arrival_rate=None):
     return _number(value, f"computed demand for '{c['name']}'")
 
 
+BREAK_KEYS = {"throughput": "break_load", "concurrency": "break_arrival_rate", "storage": "break_data_gb"}
+
+
+def break_point(c):
+    """Absolute break point, independent of baseline: load units, arrivals/s or GB; None without unit demand."""
+    per = {"throughput": lambda: c["per_request"], "storage": lambda: c["per_gb"],
+           "concurrency": lambda: c["per_request"] * c["hold_ms"] / 1000.0}[c["type"]]()
+    return None if per == 0 else _number(c["limit"] / per, f"computed break point for '{c['name']}'")
+
+
 def break_multiplier(c, base):
+    """Break point relative to baseline: inf without unit demand, None when the baseline driver is 0."""
+    if break_point(c) is None:
+        return math.inf
     rate = _arrival_rate(base) if c["type"] == "concurrency" else None
     d = demand(c, base["load"], base.get("data_gb", 0), rate)
     if d == 0:
-        return math.inf
+        return None
     return _number(c["limit"] / d, f"computed break multiplier for '{c['name']}'")
+
+
+def _rank(c, base):
+    """First-failure key: the baseline load (load units) at which c breaks under shared scaling.
+    With load > 0 this orders exactly like the multiplier. With load 0, throughput and per-second
+    concurrency rank by their absolute break point; components not driven by load rank last."""
+    m, load = break_multiplier(c, base), base["load"]
+    if load > 0:
+        return math.inf if m is None else m * load
+    if m is None and (c["type"] == "throughput" or (c["type"] == "concurrency" and _load_is_arrival(base))):
+        return break_point(c)
+    return math.inf
+
+
+def fmt_point(value, unit):
+    return "no demand per unit" if value is None else f"{value:,.0f} {unit}" if value >= 1e4 else f"{value:.4g} {unit}"
 
 
 def fmt_mult(m):
@@ -210,18 +265,23 @@ def fmt_mult(m):
 
 
 def first_failure(components, base):
-    ranked = sorted(components, key=lambda c: break_multiplier(c, base))
-    c = ranked[0]
+    c = min(components, key=lambda c: _rank(c, base))
     return c, break_multiplier(c, base)
 
 
 def _failure(components, base, threshold):
     c, multiplier = first_failure(components, base)
-    if math.isinf(multiplier):
-        return {"component": None, "multiplier": None, "safe_multiplier": None,
-                "status": "no demand under this scenario"}
-    return {"component": c["name"], "multiplier": multiplier,
-            "safe_multiplier": multiplier * threshold,
+    key, zero = _rank(c, base), base["load"] == 0
+    out = {"component": None, "multiplier": None, "safe_multiplier": None,
+           "break_load": None, "break_load_unit": base["load_unit"],
+           "multiplier_basis": f"{base['status']} baseline"}
+    if math.isinf(key):
+        return {**out, "status": "no baseline load; no load-driven component to rank" if zero
+                else "no demand under this scenario"}
+    out.update(component=c["name"], break_load=key)
+    if zero:
+        return {**out, "status": "no baseline load; break_load is the absolute break point, multipliers are undefined"}
+    return {**out, "multiplier": multiplier, "safe_multiplier": multiplier * threshold,
             "status": "modeled linear break point"}
 
 
@@ -239,13 +299,16 @@ def _scenario_result(model, scenario):
         d = demand(c, load, data if data is not None else 0, rate)
         u = _number(d / c["limit"], f"utilization for '{c['name']}'")
         m = break_multiplier(c, base)
+        m = None if m is None or math.isinf(m) else m
         rows.append({"name": c["name"], "type": c["type"], "limit": c["limit"],
                      "limit_source": c.get("limit_source"), "demand": d,
                      "utilization": u, "ready": u < threshold,
                      "status": "fail" if u >= 1 else ("warn" if u >= warn else "ok"),
                      "demand_status": "no demand under this scenario" if d == 0 else "modeled demand",
-                     "break_multiplier": None if math.isinf(m) else m,
-                     "safe_multiplier": None if math.isinf(m) else m * threshold})
+                     "break_multiplier": m, "safe_multiplier": None if m is None else m * threshold,
+                     BREAK_KEYS[c["type"]]: break_point(c),
+                     "evidence": c.get("evidence", []), "basis": c.get("basis"),
+                     "verify_with": c.get("verify_with")})
     return {**scenario, "load": load, "load_unit": base["load_unit"], "data_gb": data,
             "components": rows, "failed_components": [c["name"] for c in rows if c["status"] == "fail"],
             "covered": all(c["utilization"] < 1 for c in rows),
@@ -312,6 +375,10 @@ def _plan_result(model, plan, scenarios):
         if not isinstance(step, dict):
             fail(f"step {i} must be an object")
         _text(step.get("title"), f"step {i}.title")
+        if step.get("status", "planned") not in STEP_STATUSES:
+            fail(f"step {i}.status must be one of {STEP_STATUSES}")
+        if step.get("status") == "conditional" or step.get("condition") is not None:
+            _text(step.get("condition"), f"step {i}.condition")
         if step.get("monthly_cost_delta_usd") is None:
             # Unknown cost is allowed only when declared; it is never treated as zero.
             if step.get("cost_status") != "unknown":
@@ -353,9 +420,10 @@ def _plan_result(model, plan, scenarios):
 
     initial = state()
     if budget is not None and spend is None:
-        stop = "baseline_spend_unknown"
-        warnings.append("Total monthly budget cannot be checked without baseline operating spend.")
-    elif budget is not None and spend > budget:
+        # Unknown spend never ends a plan: steps still apply and budget_status stays unknown.
+        warnings.append("Total monthly budget cannot be checked without baseline operating spend; "
+                        "steps are applied and budget_status is unknown.")
+    if budget is not None and spend is not None and spend > budget:
         stop = "baseline_over_budget"
     elif initial["target_ready"]:
         stop = "target_ready"
@@ -379,8 +447,8 @@ def _plan_result(model, plan, scenarios):
                 break
             current = candidate
             cumulative, total = next_cumulative, next_total
-            record = {"index": i, "title": step["title"],
-                      "monthly_cost_delta_usd": delta, "price_refs": step.get("price_refs", []), **state()}
+            record = {"index": i, "title": step["title"], "status": step.get("status", "planned"),
+                      "condition": step.get("condition"), "monthly_cost_delta_usd": delta, "price_refs": step.get("price_refs", []), **state()}
             applied.append(record)
             if delta not in (0, None) and not step.get("price_refs"):
                 warnings.append(f"Step {i} has a cost but no price_refs; pricing is unverified.")
@@ -391,21 +459,42 @@ def _plan_result(model, plan, scenarios):
         warnings.append("No target supplied; target readiness is unknown.")
     if spend is None:
         warnings.append("Baseline operating spend is unknown; cumulative deltas are not total monthly cost.")
+    final = state()
+    biggest = max(scenarios, key=lambda s: (s["load_factor"], s["data_factor"]))["name"]
+    outcome = next(s for s in final["scenarios"] if s["name"] == biggest)
+    complete = stop in COMPLETE_STOPS or (outcome["covered"] and outcome["ready"])
+    if not complete:
+        warnings.append(f"Plan ends before {biggest}; add steps, marked conditional when evidence is missing.")
     return {"initial": initial, "steps": applied, "applied_step_count": len(applied),
             "planned_step_count": len(plan["steps"]), "stop_reason": stop,
+            "conditional_step_count": sum(s.get("status") == "conditional" for s in plan["steps"]),
             "baseline_monthly_cost_usd": spend, "monthly_budget_usd": budget,
-            "blocked_step": blocked, "warnings": warnings, **state()}
+            "blocked_step": blocked, "warnings": warnings, "max_scenario": biggest,
+            "reaches_max_scenario": outcome["covered"], "max_scenario_ready": outcome["ready"],
+            "plan_complete": complete, **final}
 
 
 def analyze(model, plan=None):
     """Return validated modeled capacity; never mutate supplied input dictionaries."""
     model = copy.deepcopy(model)
+    no_status = isinstance(model, dict) and isinstance(model.get("baseline"), dict) and "status" not in model["baseline"]
     validate_model(model)
     scenarios = [_scenario(s, f"scenarios[{i}]")
                  for i, s in enumerate(model.get("scenarios", [1, 10, 100]))]
     threshold = model.get("headroom_threshold", model.get("warn_at", 0.7))
     missing = [c["name"] for c in model["components"] if not c.get("limit_source")]
     warnings = ["No limit_source for: " + ", ".join(missing) + "; limits are unverified."] if missing else []
+    if no_status:
+        warnings.append("baseline.status missing; treated as unknown. Read absolute break points first.")
+    elif model["baseline"]["status"] in ("assumed", "unknown"):
+        warnings.append(f"Baseline load is {model['baseline']['status']}; read absolute break points first.")
+    if model["baseline"]["load"] == 0:
+        warnings.append("Baseline load is 0; multipliers are undefined, use each component's absolute break point.")
+    unverified = [f"'{c['name']}'" for c in model["components"] if c["type"] == "concurrency"
+                  and c.get("basis") != "measured" and not (c.get("verify_with") or "").strip()]
+    if unverified:
+        warnings.append(f"Concurrency {', '.join(unverified)}: hold time basis is not measured and no verify_with "
+                        "names the measurement that would confirm it.")
     shared = any(s["shared_multiplier"] for s in scenarios)
     if not all(s["shared_multiplier"] for s in scenarios):
         warnings.append("first_failure assumes load and data grow together; with independent scenario factors, "
@@ -428,14 +517,26 @@ def analyze(model, plan=None):
     return result
 
 
+def _fmt_failure(f):
+    """Absolute break point first; a multiplier only with its baseline basis when that is not trustworthy."""
+    point = fmt_point(f["break_load"], f["break_load_unit"])
+    if f["multiplier"] is None:
+        return f"{point} (no baseline load; multiplier undefined)"
+    if f["multiplier_basis"] in ("assumed baseline", "unknown baseline"):
+        return f"{point} ({fmt_mult(f['multiplier'])} relative to an {f['multiplier_basis']})"
+    return f"{fmt_mult(f['multiplier'])} ({point})"
+
+
 def _render_scenarios(result):
     base = result["baseline"]
+    units = {"throughput": base["load_unit"], "concurrency": "arrivals/s", "storage": "GB"}
     out = [f"# Capacity: {result['name']}", "",
            f"Baseline: {base['load']:g} {base['load_unit']}" +
-           (f", {base['data_gb']:g} GB data" if "data_gb" in base else ""),
+           (f", {base['data_gb']:g} GB data" if "data_gb" in base else "") +
+           f" ({base['status']}" + (f"; source: {base['source']}" if base.get("source") else "") + ")",
            f"Warn at {result['warn_at']:.0%}; readiness requires every component strictly below {result['headroom_threshold']:.0%}.",
            result["scaling_assumption"], "",
-           "| Component | Type | Limit | " + " | ".join(s["name"] for s in result["scenarios"]) + " | Breaks at |",
+           "| Component | Type | Limit | " + " | ".join(s["name"] for s in result["scenarios"]) + " | Breaks at (absolute / multiplier) |",
            "|" + "---|" * (4 + len(result["scenarios"]))]
     first = result["scenarios"][0]["components"]
     for i, c in enumerate(first):
@@ -444,10 +545,12 @@ def _render_scenarios(result):
             row = s["components"][i]
             cells.append(f"{row['utilization']:.0%}" +
                          (" FAIL" if row["status"] == "fail" else " warn" if row["status"] == "warn" else ""))
-        out.append(f"| {c['name']} | {c['type']} | {c['limit']:g} | " + " | ".join(cells) + f" | {fmt_mult(c['break_multiplier'])} |")
+        out.append(f"| {c['name']} | {c['type']} | {c['limit']:g} | " + " | ".join(cells) +
+                   f" | {fmt_point(c[BREAK_KEYS[c['type']]], units[c['type']])}"
+                   + (f" / {c['break_multiplier']:.2f}x" if c["break_multiplier"] is not None else "") + " |")
     failure = result["first_failure"]
-    out.extend(["", (f"First to fail: **{failure['component']}** at {fmt_mult(failure['multiplier'])}."
-                     if failure["component"] else "All components: no demand under this scenario.")])
+    out.extend(["", (f"First to fail: **{failure['component']}** at {_fmt_failure(failure)}."
+                     if failure["component"] else f"All components: {failure['status']}.")])
     for s in result["scenarios"]:
         out.append(f"{s['name']}: raw capacity {'covered' if s['covered'] else 'failed'}; headroom {'ready' if s['ready'] else 'not ready'}.")
     out.extend(["", *result["warnings"]])
@@ -464,15 +567,21 @@ def _render_plan(plan):
            "|---|---|---|---|---|---|"]
     for row in [{"index": 0, "title": "Current", "monthly_cost_delta_usd": 0, **plan["initial"]}, *plan["steps"]]:
         f = row["first_failure"]
+        if row.get("status") == "conditional":
+            row = {**row, "title": f"{row['title']} (conditional: {row['condition']})"}
         delta = row["monthly_cost_delta_usd"]
         out.append(f"| {row['index']}. {row['title']} | {'unknown' if delta is None else f'${delta:+,.2f}'} | "
                    f"{_money(row['cumulative_delta_usd'])} | {_money(row['total_monthly_cost_usd'])} | "
-                   f"{f['component'] or 'none modeled'} | {fmt_mult(f['multiplier'])} |")
+                   f"{f['component'] or 'none modeled'} | {_fmt_failure(f) if f['component'] else fmt_mult(None)} |")
     out.extend(["", f"Stop reason: {plan['stop_reason']}.",
                 f"Target ready: {str(plan['target_ready']).lower() if plan['target_ready'] is not None else 'unknown'}.",
                 f"Budget status: {plan['budget_status']}.",
                 "Scenarios covered: " + (", ".join(plan["covered_scenarios"]) or "none") + ".",
-                "Scenarios with required headroom: " + (", ".join(plan["ready_scenarios"]) or "none") + "."])
+                "Scenarios with required headroom: " + (", ".join(plan["ready_scenarios"]) or "none") + ".",
+                f"Conditional steps: {plan['conditional_step_count']}.",
+                f"Plan complete: {str(plan['plan_complete']).lower()} ({plan['max_scenario']}: raw capacity "
+                f"{'covered' if plan['reaches_max_scenario'] else 'failed'}; headroom "
+                f"{'ready' if plan['max_scenario_ready'] else 'not ready'})."])
     if plan["blocked_step"]:
         b = plan["blocked_step"]
         out.append(f"Step {b['index']} ({b['title']}) not applied: proposed monthly total {_money(b['proposed_total_monthly_cost_usd'])} exceeds budget {_money(plan['monthly_budget_usd'])}.")

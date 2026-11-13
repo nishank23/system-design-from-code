@@ -219,10 +219,12 @@ class CapacityTests(unittest.TestCase):
     def test_unknown_spend_is_not_zero_and_over_budget_baseline_stops(self):
         plan = {"target": 100, "monthly_budget_usd": 100, "steps": [step()]}
         result = capacity.analyze(model(), plan)["plan"]
-        self.assertEqual(result["stop_reason"], "baseline_spend_unknown")
+        # Unknown spend no longer stops the plan: steps apply and budget stays unknown.
+        self.assertEqual(result["stop_reason"], "target_ready")
         self.assertEqual(result["budget_status"], "unknown")
         self.assertIsNone(result["total_monthly_cost_usd"])
-        self.assertEqual(result["applied_step_count"], 0)
+        self.assertEqual(result["applied_step_count"], 1)
+        self.assertTrue(any("budget_status is unknown" in w for w in result["warnings"]))
         plan["baseline_monthly_cost_usd"] = 101
         self.assertEqual(capacity.analyze(model(), plan)["plan"]["stop_reason"], "baseline_over_budget")
 
@@ -243,6 +245,128 @@ class CapacityTests(unittest.TestCase):
         self.assertIn("no demand under this scenario", capacity.scenario_report(m))
         self.assertNotIn("never", capacity.scenario_report(m))
         json.dumps(result, allow_nan=False)
+
+    def test_zero_baseline_gives_null_multiplier_and_absolute_break_point(self):
+        m = model()
+        m["baseline"] = {"load": 0, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                         "status": "unknown"}
+        m["components"].append({"name": "pool", "type": "concurrency", "per_request": 1, "hold_ms": 500, "limit": 4})
+        result = capacity.analyze(m)
+        first = result["first_failure"]
+        self.assertEqual(first["component"], "pool")
+        self.assertEqual(first["break_load"], 8)
+        self.assertEqual(first["break_load_unit"], "rps")
+        self.assertIsNone(first["multiplier"])
+        self.assertIsNone(first["safe_multiplier"])
+        self.assertIn("no baseline load", first["status"])
+        rows = result["scenarios"][0]["components"]
+        self.assertEqual(rows[0]["break_load"], 10)
+        self.assertEqual(rows[1]["break_arrival_rate"], 8)
+        self.assertIsNone(rows[0]["break_multiplier"])
+        report = capacity.scenario_report(m)
+        self.assertIn("8 rps (no baseline load; multiplier undefined)", report)
+        self.assertNotIn("1.93x", report)
+        m["baseline"]["load"] = -1
+        with self.assertRaises(ValueError):
+            capacity.analyze(m)
+
+    def test_storage_break_point_and_first_failure_ranking_with_load(self):
+        m = model()
+        m["baseline"].update(data_gb=4, status="documented", source="ops/runbook.md:3")
+        m["components"].append({"name": "disk", "type": "storage", "per_gb": 2, "limit": 20})
+        result = capacity.analyze(m)
+        self.assertEqual(result["scenarios"][0]["components"][1]["break_data_gb"], 10)
+        first = result["first_failure"]
+        self.assertEqual(first["component"], "disk")
+        self.assertEqual(first["multiplier"], 2.5)
+        self.assertEqual(first["break_load"], 2.5)
+        self.assertEqual(first["multiplier_basis"], "documented baseline")
+
+    def test_baseline_provenance_labels_and_validation(self):
+        m = model()
+        result = capacity.analyze(m)
+        self.assertEqual(result["baseline"]["status"], "unknown")
+        self.assertTrue(any("baseline.status missing" in w for w in result["warnings"]))
+        m["baseline"]["status"] = "assumed"
+        result = capacity.analyze(m)
+        self.assertEqual(result["first_failure"]["multiplier"], 10)
+        self.assertEqual(result["first_failure"]["multiplier_basis"], "assumed baseline")
+        self.assertIn("at 10 rps (10.00x relative to an assumed baseline)", capacity.scenario_report(m))
+        m["baseline"]["status"] = "measured"
+        with self.assertRaisesRegex(ValueError, "baseline.source"):
+            capacity.analyze(m)
+        m["baseline"]["source"] = "  "
+        with self.assertRaises(ValueError):
+            capacity.analyze(m)
+        m["baseline"]["source"] = "grafana export 2026-11-01, ops/metrics.csv:2"
+        result = capacity.analyze(m)
+        self.assertEqual(result["baseline"]["source"], m["baseline"]["source"])
+        self.assertEqual(result["first_failure"]["multiplier_basis"], "measured baseline")
+        self.assertIn("at 10.00x (10 rps)", capacity.scenario_report(m))
+        m["baseline"]["status"] = "guessed"
+        with self.assertRaises(ValueError):
+            capacity.analyze(m)
+
+    def test_component_evidence_passthrough_and_concurrency_warning(self):
+        m = model()
+        m["baseline"] = {"load": 10, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second"}
+        m["components"][0].update(evidence=["app/api.py:12", "infra/main.tf:3-9"], basis="documented")
+        m["components"].append({"name": "pool", "type": "concurrency", "per_request": 1, "hold_ms": 50,
+                                "limit": 10, "basis": "assumed"})
+        result = capacity.analyze(m)
+        for s in result["scenarios"]:
+            api, pool = s["components"]
+            self.assertEqual(api["evidence"], ["app/api.py:12", "infra/main.tf:3-9"])
+            self.assertEqual(api["basis"], "documented")
+            self.assertEqual(pool["evidence"], [])
+            self.assertIsNone(pool["verify_with"])
+        self.assertTrue(any("'pool'" in w for w in result["warnings"]))
+        m["components"][1]["verify_with"] = "load test at 2x with pool wait metrics"
+        result = capacity.analyze(m)
+        self.assertFalse(any("'pool'" in w for w in result["warnings"]))
+        self.assertEqual(result["scenarios"][0]["components"][1]["verify_with"], m["components"][1]["verify_with"])
+        for field, value in (("evidence", "app.py:1"), ("evidence", [1]), ("basis", "guess"), ("verify_with", 3)):
+            bad = copy.deepcopy(m)
+            bad["components"][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                capacity.analyze(bad)
+
+    def test_conditional_step_applied_and_counted(self):
+        plan = {"target": 100, "steps": [step(limit=50, delta=None, cost_status="unknown", price_refs=[]),
+                                         step(limit=1000, delta=None, cost_status="unknown", price_refs=[],
+                                              status="conditional", condition="pool wait p99 > 50 ms in load test")]}
+        result = capacity.analyze(model(), plan)["plan"]
+        self.assertEqual(result["applied_step_count"], 2)
+        self.assertEqual(result["conditional_step_count"], 1)
+        self.assertEqual(result["steps"][0]["status"], "planned")
+        self.assertEqual(result["steps"][1]["status"], "conditional")
+        self.assertEqual(result["steps"][1]["condition"], "pool wait p99 > 50 ms in load test")
+        self.assertTrue(result["target_ready"])
+        self.assertIn("conditional: pool wait", capacity.plan_report(model(), plan))
+        for bad in ({"status": "conditional"}, {"status": "conditional", "condition": " "},
+                    {"status": "maybe", "condition": "x"}, {"condition": 5}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                capacity.analyze(model(), {"steps": [step(**bad)]})
+
+    def test_plan_complete_requires_target_or_max_scenario(self):
+        result = capacity.analyze(model(), {"steps": [step(limit=50, delta=0)]})["plan"]
+        self.assertEqual(result["stop_reason"], "steps_exhausted")
+        self.assertEqual(result["max_scenario"], "100x")
+        self.assertFalse(result["reaches_max_scenario"])
+        self.assertFalse(result["plan_complete"])
+        self.assertTrue(any("Plan ends before 100x" in w for w in result["warnings"]))
+        self.assertEqual([s["name"] for s in result["scenarios"]], ["1x", "10x", "100x"])
+        result = capacity.analyze(model(), {"steps": [step(limit=120, delta=0)]})["plan"]
+        self.assertTrue(result["reaches_max_scenario"])
+        self.assertFalse(result["max_scenario_ready"])
+        self.assertFalse(result["plan_complete"])
+        result = capacity.analyze(model(), {"target": 10, "steps": [step(limit=100, delta=0)]})["plan"]
+        self.assertEqual(result["stop_reason"], "target_ready")
+        self.assertTrue(result["plan_complete"])
+        self.assertFalse(result["reaches_max_scenario"])
+        self.assertEqual([s["name"] for s in result["scenarios"]], ["1x", "10x", "100x"])
+        result = capacity.analyze(model(), {"steps": [step(limit=1000, delta=0), step(limit=10000, delta=0)]})["plan"]
+        self.assertTrue(result["plan_complete"])
 
     def test_json_cli_and_invalid_input_exit(self):
         with tempfile.TemporaryDirectory() as directory:

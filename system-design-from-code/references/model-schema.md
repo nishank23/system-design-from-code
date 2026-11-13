@@ -1,122 +1,69 @@
-# model.json and plan.json
+Read when writing model.json or plan.json.
 
-`scripts/capacity_calc.py` reads these two files.
+# model.json and plan.json
 
 ## model.json
 
 ```json
 {
   "name": "shop-api",
-  "baseline": { "rps": 40, "data_gb": 25 },
+  "baseline": { "load": 40, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                "data_gb": 25, "status": "measured", "source": "ops/metrics.csv:2" },
   "scenarios": [1, 10, 100],
-  "warn_at": 0.7,
   "components": [
-    {
-      "name": "postgres connections",
-      "type": "concurrency",
-      "per_request": 1,
-      "hold_ms": 60,
-      "limit": 100,
-      "limit_source": "max_connections default; infra/rds.tf:14"
-    },
-    {
-      "name": "gunicorn workers",
-      "type": "concurrency",
-      "per_request": 1,
-      "hold_ms": 180,
-      "limit": 8,
-      "limit_source": "gunicorn.conf.py:3 workers=4, 2 instances"
-    },
-    {
-      "name": "payment API rate limit",
-      "type": "throughput",
-      "per_request": 0.05,
-      "limit": 25,
-      "limit_source": "provider docs, checked 2026-11-09"
-    },
-    {
-      "name": "db storage",
-      "type": "storage",
-      "per_gb": 1,
-      "limit": 100,
-      "limit_source": "allocated_storage = 100 in infra/rds.tf:9"
-    }
+    { "name": "gunicorn workers", "type": "concurrency", "per_request": 1, "hold_ms": 180, "limit": 8,
+      "limit_source": "4 workers x 2 hosts", "evidence": ["gunicorn.conf.py:3-4"], "basis": "assumed", "verify_with": "load test: mean request time" },
+    { "name": "db storage", "type": "storage", "per_gb": 1, "limit": 100,
+      "evidence": ["infra/rds.tf:9"] }
   ]
 }
 ```
 
-Component types and how demand is computed at a given load:
-
-| type | demand | use for |
+| type | demand | absolute break point |
 |---|---|---|
-| `throughput` | `load * per_request` | rate limits, queue throughput, ops/s ceilings, job time budgets, daily caps |
-| `concurrency` | `load * per_request * hold_ms / 1000` units held at once (Little's law) | connection pools, workers, threads, concurrent executions |
-| `storage` | `data_gb * per_gb` | disk, table size, memory that grows with data |
+| `throughput` (rate limits, job budgets, daily caps) | `load * per_request` | `break_load` |
+| `concurrency` (pools, workers) | `arrivals/s * per_request * hold_ms / 1000` | `break_arrival_rate` |
+| `storage` | `data_gb * per_gb` | `break_data_gb` |
 
-`per_request` (or its alias `per_unit`) is the average amount of the component one unit of load uses, weighted across the mix. A component used by 5% of requests has `per_request: 0.05`.
+`per_request` (alias `per_unit`) is mix-weighted: used by 5% of requests means `0.05`.
 
-`baseline.rps` still works and means `load` in requests per second. Use `concurrency` only when the load unit is per second, because Little's law needs an arrival rate.
+**Baseline.** `status`: `measured`, `user-provided`, `documented`, `assumed` or `unknown` (missing: `unknown`); `measured` requires `source`. `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
 
-## Batch systems
+**Component evidence.** Optional `evidence` (`"path:line"` or `"path:start-end"` strings), `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row.
 
-When a scheduled job drives the load, make the load unit the records one run processes, and express each limit per run or per day so units match the load:
+**Rules.**
+- Use per-second arrival rates for concurrency math; never substitute records per run for arrivals per second.
+- Little's law needs mean residence/hold time; a p50 latency understates it under skew, so label a median-based hold as an assumption (`basis`) and name the measurement that replaces it (`verify_with`).
+- Separate traffic and storage scenario factors when appropriate (`{"name": "more data", "load_factor": 1, "data_factor": 10}`); disclose a shared linear multiplier when used.
+- Zero modelled demand means no demand in that scenario, not unlimited capacity.
 
-```json
-{
-  "name": "shiptrack",
-  "baseline": { "load": 2000, "load_unit": "shipments per daily run" },
-  "components": [
-    {
-      "name": "daily job time budget",
-      "type": "throughput",
-      "per_unit": 3.0,
-      "limit": 540,
-      "limit_source": "timeoutSeconds: 540, functions/index.js:76; 3.0 s per shipment is an assumption"
-    },
-    {
-      "name": "Gmail sends per day",
-      "type": "throughput",
-      "per_unit": 0.09,
-      "limit": 500,
-      "limit_source": "Gmail sending limits support page, checked <date>"
-    }
-  ]
-}
-```
+**First failure** ranks by the load at which each component breaks (`first_failure.break_load`), matching multiplier order when load > 0. With load 0, throughput and per-second concurrency rank by absolute break point; read storage from its rows.
 
-Here `per_unit: 3.0` means 3 seconds of job time per shipment, so the budget breaks at 540 / 3 = 180 shipments per run.
+**Batch systems.** Load unit is records per run (`"load_kind": "batch"`); limits are per run or per day. A 540 s job budget at `per_unit: 3.0` s per record breaks at 180 records per run. Concurrency needs `baseline.execution_rate_per_second` and `execution_rate_source`.
 
 ## plan.json
 
-The costs below are placeholders to show the format, not real prices. In a real plan every cost comes from `prices.json`.
-
-With the model above, gunicorn workers fail first, so step 1 removes that limit; the calculator then shows which component fails next.
+Costs come from `prices.json`; values below are placeholders.
 
 ```json
 {
+  "target": "100x",
   "steps": [
-    {
-      "title": "Run 4 app instances instead of 2",
-      "changes": { "gunicorn workers": { "limit": 16 } },
-      "monthly_cost_delta_usd": 30.0,
-      "price_refs": ["ec2-t4g.medium-ap-south-1"]
-    },
-    {
-      "title": "Move payment calls to a queue worker",
-      "changes": {
-        "payment API rate limit": { "per_request": 0.0 },
-        "gunicorn workers": { "hold_ms": 90 }
-      },
-      "add_components": [
-        { "name": "payment queue worker", "type": "throughput", "per_request": 0.05, "limit": 25, "limit_source": "same provider limit, now off the request path" }
-      ],
-      "monthly_cost_delta_usd": 0.4,
-      "price_refs": ["sqs-standard-requests"]
-    }
+    { "title": "Run 4 app instances", "changes": { "gunicorn workers": { "limit": 16 } },
+      "monthly_cost_delta_usd": 30.0, "price_refs": ["ec2-t4g.medium"] },
+    { "title": "Move payment calls to a queue", "status": "conditional",
+      "condition": "payment latency dominates request time",
+      "changes": { "gunicorn workers": { "hold_ms": 90 } },
+      "add_components": [ { "name": "queue worker", "type": "throughput", "per_request": 0.05, "limit": 25 } ],
+      "monthly_cost_delta_usd": null, "cost_status": "unknown" }
   ]
 }
 ```
 
-A step whose recurring cost is not yet known uses `"monthly_cost_delta_usd": null` with `"cost_status": "unknown"`. The calculator still applies its capacity changes; cumulative and total cost from that step on are reported as unknown, never zero.
+Steps accumulate in order: `changes` overrides fields, `add_components` adds, `remove_components` (names) deletes.
 
-Steps apply in order and accumulate. `changes` overrides fields on existing components. `add_components` adds new ones. `remove_components` (a list of names) deletes them.
+- Unknown cost: `null` with `"cost_status": "unknown"`; totals become unknown, never zero.
+- `"status": "conditional"` plus a non-empty `condition` (the evidence that triggers or confirms it) marks a step resting on missing evidence; it still applies.
+- Unknown baseline spend never stops a plan (`budget_status: unknown`).
+- Early stops are only `target_ready`, `budget_exceeded` or `baseline_over_budget`; otherwise `steps_exhausted`.
+- `plan_complete` is true on those stops, or when the final state covers `max_scenario` with headroom. Otherwise add steps, conditional when evidence is missing.
