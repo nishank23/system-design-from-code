@@ -117,4 +117,6 @@ With the model above, gunicorn workers fail first, so step 1 removes that limit;
 }
 ```
 
+A step whose recurring cost is not yet known uses `"monthly_cost_delta_usd": null` with `"cost_status": "unknown"`. The calculator still applies its capacity changes; cumulative and total cost from that step on are reported as unknown, never zero.
+
 Steps apply in order and accumulate. `changes` overrides fields on existing components. `add_components` adds new ones. `remove_components` (a list of names) deletes them.

@@ -1,0 +1,9 @@
+{
+  "source": "Cloud Monitoring export, production, busiest 1-minute window of October 2026",
+  "window": "2026-10-28T18:41:00Z/PT1M",
+  "endpoints": {
+    "GET /orders/{id}": {"requests_per_second": 100, "p50_latency_ms": 30, "db_connection_hold_ms": 20},
+    "POST /checkout": {"requests_per_second": 20, "p50_latency_ms": 400, "db_connection_hold_ms": 350, "payment_calls_per_request": 1}
+  },
+  "database": {"size_gb": 8, "peak_active_connections": 9}
+}

@@ -1,0 +1,13 @@
+{
+  "name": "batch-sync (reference)",
+  "baseline": {"load": 180000, "load_unit": "records per nightly run", "load_kind": "batch", "data_gb": 30},
+  "scenarios": [1, 10, 100],
+  "components": [
+    {"name": "vendor rate within run window", "type": "throughput", "per_unit": 0.1, "limit": 21600,
+     "limit_source": "jobs/nightly_sync.py VENDOR_RPS=10, RUN_WINDOW_SECONDS=21600"},
+    {"name": "vendor daily quota", "type": "throughput", "per_unit": 1, "limit": 1000000,
+     "limit_source": "jobs/nightly_sync.py VENDOR_DAILY_QUOTA"},
+    {"name": "state volume disk", "type": "storage", "per_gb": 1, "limit": 100,
+     "limit_source": "jobs/store.py comment; ops/run-log.json volume_gb"}
+  ]
+}

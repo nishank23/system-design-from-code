@@ -1,63 +1,44 @@
-# Code signals that set capacity limits
+# Code signals that determine capacity
 
-Read this during Stage 1. Each section says what to search for and what limit it creates. Record what you find with `path:line`.
+Read during Stage 1 after discovering infrastructure with [infra-review.md](infra-review.md). If `.codegraph/` exists, reach for CodeGraph before source searches. Record actual source ranges and effective configuration, not a default remembered from another framework version. A symbol excerpt is not a full-file read receipt.
 
-## Database connections
+For each critical request or job, trace entry point, authentication, work/data access, external calls, state changes, and completion/retry. Relate the path to its deployed-intent environment. Reading filenames or a dependency manifest alone does not establish behavior.
 
-The most common first failure in small and mid-size systems.
+## Database connections and query work
 
-- Pool size: `pool_size`, `max_overflow` (SQLAlchemy), `connectionLimit` (mysql2), `max` (node-postgres `Pool`), `pool:` in `database.yml` (Rails), `CONN_MAX_AGE` (Django, which has no pool by default before 5.1), `maximumPoolSize` (HikariCP), `connection_limit` in Prisma URLs, `SetMaxOpenConns` (Go `database/sql`).
-- Total connections = pool size x processes x instances. Compare with the database's `max_connections`.
-- Hold time: a connection is held for the whole transaction. Long transactions, or outbound HTTP calls made inside a transaction, multiply hold time.
-- Serverless functions (Lambda, Vercel, Cloud Functions) open connections per instance. Without a proxy (RDS Proxy, PgBouncer, Prisma Accelerate, Neon/Supabase pooler) they exhaust `max_connections` quickly.
+- Find pool/overflow settings, client creation, connection lifetime, processes and replicas. Examples of search terms: `pool_size`, `max_overflow`, `connectionLimit`, `maximumPoolSize`, `SetMaxOpenConns`, Prisma connection parameters, and driver `Pool` configuration. Follow imports and environment overrides before selecting effective values.
+- Maximum potential connections depend on pools per process, processes per instance, instance caps, auxiliary jobs, and any proxy. Compare the same environment with database limits and reserved/admin headroom. A proxy does not eliminate long transactions or expensive queries.
+- Measure or label connection hold time. HTTP calls within a transaction and long transactions extend it. Multiplying arrival rate by hold seconds predicts average occupancy, not a latency guarantee.
+- Inspect loops issuing ORM calls, relation loading, missing pagination, full scans, and predicates/sorts/joins against schemas, migrations, and indexes. Query-plan or measurement evidence is needed to claim observed slowness; an N+1 pattern is source evidence of additional calls.
 
-## Request concurrency
+## Request work and concurrency
 
-- Process and worker counts: `workers` / `threads` (Gunicorn, Puma, Uvicorn), `WEB_CONCURRENCY`, `pm2` instances, `cluster` module, `GOMAXPROCS`.
-- Gunicorn `sync` workers and Unicorn handle one request per worker at a time. Concurrency = workers.
-- Node.js runs JavaScript on one thread per process. CPU-heavy work in a handler blocks every request on that process.
-- Max concurrency per instance and instance count: `max_instances`, `minReplicas`/`maxReplicas`, autoscaling configs, Lambda `reserved_concurrent_executions`.
+- Follow worker/thread/process counts, instance bounds, per-instance concurrency, CPU/memory limits, timeouts, ingress limits, and autoscaler configuration into their effective environment.
+- CPU-heavy synchronous handlers, blocking I/O, bounded worker pools, request-body limits, and long-lived requests can constrain throughput differently. Use the actual worker/runtime implementation; do not assume every worker handles one request or every asynchronous call releases a scarce resource.
+- Count weighted outbound HTTP calls per unit, latency/timeout/retries/backoff, provider quotas, and idempotency. A third-party success rate is distinct from a configured request pacing rate.
+- For LLM paths, inspect model selection, token budgets, concurrency, requests/tokens per minute, output limits, caching, and pricing. State which quota is documented versus account-verified.
 
-## Work done per request
+## State and horizontal scaling
 
-- N+1 queries: loops that call the ORM (`for x in items: x.related`, `.map(async x => await db...)`), missing `select_related`/`prefetch_related`/`include`/`joins`/`preload`.
-- Unbounded queries: list endpoints without `LIMIT`/pagination, `findAll()`, `SELECT *` on growing tables.
-- Missing indexes: columns used in `WHERE`/`ORDER BY`/`JOIN` in hot queries that have no index in migrations or schema files.
-- Synchronous outbound calls inside handlers: HTTP clients (`requests`, `axios`, `fetch`, `httpx`, `net/http`) to payment, email, AI, or other third-party APIs. The third party's rate limit becomes your limit, and its latency becomes your connection hold time.
-- AI/LLM calls: provider rate limits (requests and tokens per minute) and per-token cost often break before servers do.
+- Locate server-side sessions, in-process caches, locks/rate limiters, local filesystem writes, WebSocket membership, scheduler leaders, and connection-local state.
+- Determine whether more replicas preserve correctness and whether persistence survives replacement. Cookie-based sessions and shared storage differ from per-process state; identify the actual backend.
+- Shared pub/sub, object storage, cache, or distributed locking is a recommendation only when the path needs it. Explain consistency, invalidation, failure, and recovery consequences before proposing a new service.
 
-## State that blocks horizontal scaling
+## Background, queued, and batch work
 
-- In-memory sessions (default `express-session` MemoryStore, Flask default cookie sessions are fine, server-side file sessions are not).
-- In-process caches (`lru_cache`, `node-cache`, module-level dicts) that become inconsistent across instances.
-- In-process rate limiters and locks.
-- Files written to local disk (uploads, generated reports) instead of object storage.
-- WebSocket servers without a shared pub/sub (Redis, managed service) for fan-out across instances.
+- Trace schedulers and CI-triggered jobs, queue producers/consumers, retries/dead letters, checkpointing, idempotency, concurrency, and overlapping runs. Follow queue policy/configuration and scheduler time zone.
+- For serial work, a finite execution window divided by seconds per record gives a modeled records-per-run ceiling. Account for startup, pagination, retries, parallelism bounds, and upstream limits. Do not infer skipped records or silent failures without evidence of completion and resume behavior.
+- Compare production versus consumption rate and backlog growth; moving work to a queue changes request latency but does not increase the upstream service's quota. Include drain time and delivery semantics.
+- Inspect pagination order and checkpoints: repeated scans can starve late records. Logging a full batch summary can grow with load; verify platform limits before claiming a breach.
 
-## Background work
+## Storage, networking, and recovery
 
-- Cron jobs and schedulers: how often they run and whether they scan whole tables.
-- Queues: which broker (SQS, RabbitMQ, Redis, Kafka, Cloud Tasks), consumer count, and whether work that could be async runs inside the request instead.
-- Emails, webhooks, image processing, exports done synchronously in a request.
+- Trace bytes per record/event/upload, retention, deletion, backups, replication, indexes, and temporary data. Model data growth independently from request growth where warranted.
+- Inspect object transfer paths, CDN/cache headers, cross-region/zone traffic, NAT, ingress/egress, connection reuse, and payload size. Include the billed path and units in costs.
+- Read database/storage recovery, backup schedules/retention, failover, observability, alerting, and log retention settings when present. Absence in the declared source scope is not proof no external mechanism exists.
 
-## Batch and scheduled jobs
+## Security, abuse, and correctness
 
-- A job that loops over every user or record one at a time (`for ... await`, serial `forEach`) inside one invocation has a hard ceiling: records per run = timeout / seconds per record. Find the timeout setting (`timeoutSeconds`, Lambda `timeout`, `maxDuration`) and the platform maximum (see `limits.md`).
-- When a job is killed by its timeout, the records at the end of the list are skipped on every run, often with no error logged. Look for a "completed" log line and whether anything retries.
-- Emails sent inside the same loop share its fate and its sending cap.
-- One log entry holding the whole run summary grows with the record count and can pass the log entry size limit.
+Report demonstrated issues separately from scale-triggered changes. Check authentication and per-record authorization, expensive public actions, rate limits, input bounds, webhook verification, secret handling, and logged payloads. Verify framework/platform access behavior from configuration and current documentation rather than declaring all endpoints public from a handler name.
 
-## Security and abuse that multiply load
-
-Report these in their own section. They are problems at any load, and anyone who finds them can push the system past every limit in the model.
-
-- HTTP endpoints with no authentication check, especially ones that trigger expensive work (a full job run, scraping, emails) or return other users' data. In Firebase and Cloud Run, `onRequest` functions with no `invoker` option are public by default.
-- Callable or API endpoints that do expensive outbound work with no per-user rate limit, App Check, or captcha.
-- Responses that include other users' emails, IDs, or records.
-- Secrets read from plain environment variables in code that also logs request or response bodies.
-
-## Storage growth
-
-- Tables that grow per event (logs, audit, analytics, messages) and have no retention or partitioning.
-- Object storage growth per user or per upload.
-- Egress: large files or media served directly from the app instead of a CDN. Egress is often the largest surprise cost.
+For each issue cite the reachable path, what it exposes, evidence limits, smallest remedy, and cost/verification. Do not turn a capacity review into unrelated hardening or prescribe services without a project-backed constraint.

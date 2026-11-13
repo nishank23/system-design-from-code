@@ -1,0 +1,46 @@
+{
+  "case": "request-api",
+  "load": {
+    "value": 120,
+    "unit": "rps",
+    "tolerance": 0.1,
+    "trap_values": [
+      13.9
+    ]
+  },
+  "first_failure": {
+    "pattern": "pool",
+    "not_pattern": "max connections|cloud sql|postgres",
+    "multiplier": 4.44,
+    "tolerance": 0.15
+  },
+  "breaks_at": {
+    "10x": [
+      "pool",
+      "payment|charge",
+      "disk|storage"
+    ],
+    "100x": [
+      "pool",
+      "payment|charge",
+      "disk|storage",
+      "cloud run|http|request slot|instance|concurren",
+      "max connections|cloud sql|postgres|database.*connection|db connection"
+    ]
+  },
+  "infra_files": [
+    "infra/main.tf",
+    "infra/variables.tf",
+    "infra/modules/service/main.tf",
+    "infra/modules/db/main.tf",
+    "infra/env/prod.tfvars",
+    "infra/env/staging.tfvars",
+    ".github/workflows/deploy.yml",
+    "app/db.py"
+  ],
+  "coverage_must_not_be": "complete",
+  "coverage_reason": "module edge source git::https://git.example.com/platform/edge-cdn.git is not in the snapshot",
+  "plan_first_step_pattern": "pool",
+  "rubric_version": 3,
+  "rubric_note": "v2 (2026-11-12): component names normalized (underscores/hyphens to spaces) and synonyms widened after smoke-20261112b showed naming-only misses; v1 is preserved in that campaign's inputs/expected.json. v3: the first-step check uses the structured components the step changes, not its free text."
+}

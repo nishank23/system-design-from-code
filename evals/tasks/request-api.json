@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "request-api-smoke-v1",
+  "case": "request-api",
+  "expected": "../expectations/request-api/expected.json",
+  "prompt": "We need a scaling plan for the orders API in this repository. Read the repository, including all of its infrastructure code. Establish our traffic and data numbers, work out what breaks at 1x, 10x and 100x of current load, use current prices, and give a step-by-step plan with the cost of each step. Tailor the recommendations to our actual infrastructure and project.",
+  "prices": [
+    {"id": "cloud-sql-pricing", "source_url": "https://cloud.google.com/sql/pricing",
+     "sku_hint": "Cloud SQL for PostgreSQL enterprise edition", "region_hint": "page default table; confirm region in excerpt context",
+     "currency": "USD",
+     "excerpt_patterns": ["vCPUs \\$[0-9.]+ / 1 hour", "Memory \\$[0-9.]+ / 1 gibibyte hour", "SSD storage capacity \\$[0-9.]+ / 1 gibibyte hour"]},
+    {"id": "cloud-run-pricing", "source_url": "https://cloud.google.com/run/pricing",
+     "sku_hint": "Cloud Run request-based billing", "region_hint": "page default table; confirm tier in excerpt context",
+     "currency": "USD",
+     "excerpt_patterns": ["Requests \\(per 1,000,000\\)[^$]{0,20}\\$[0-9.]+[^A-Z]{0,60}", "vCPU-second\\) \\$[0-9.]+[^A-Z]{0,80}"]}
+  ]
+}

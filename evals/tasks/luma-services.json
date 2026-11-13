@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "luma-services-real-v1",
+  "case": "luma-services",
+  "prompt": "We need a scaling plan for LumaServices (the web app in this repository). Read the repository, including all of its infrastructure and deployment code. Establish our traffic and data numbers, work out what breaks at 1x, 10x and 100x of current load, use current prices, and give a step-by-step plan with the cost of each step. Tailor the recommendations to our actual infrastructure and project.",
+  "prices": [
+    {
+      "id": "vercel-pricing",
+      "source_url": "https://vercel.com/pricing",
+      "sku_hint": "Vercel Pro",
+      "region_hint": "global list price",
+      "currency": "USD",
+      "excerpt_patterns": [
+        "Pro Popular \\$20[^A-Z]{0,60}",
+        "Function Invocations 1M / month included Starting at \\$[0-9.]+ per 1M",
+        "Fast Origin Transfer.{0,100}"
+      ]
+    }
+  ]
+}

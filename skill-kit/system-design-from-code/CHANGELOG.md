@@ -1,5 +1,14 @@
 # Changelog: system-design-from-code
 
+## Round 3 (2026-11-12): multi-agent runner and smoke campaign
+- **Five mandatory stages and full infrastructure coverage** (read repo + all infra, traffic numbers, 1x/10x/100x breaks, live prices, step plan with cost per step), with `infra-review.md`, `reporting.md`, `orchestration.md`, `evaluation.md`.
+- **Runner** `scripts/run_agents.py`: Codex, OpenCode and Antigravity trials in disposable workspaces, Codex integration and fresh Codex review, per-invocation token/time ledger, with/without comparisons, live preflight, resume, install, import.
+- **Calculator:** exact failure boundary, 70% readiness, independent traffic/storage factors, budget checks; a step with an unquoted price takes `monthly_cost_delta_usd: null` + `cost_status: "unknown"` and makes later totals unknown, never zero.
+- **From the smoke campaign:** `check-prices` helper (a skill-arm price entry had a wrong capture hash yet was described as verified); Little's law needs mean, not p50, residence time; unquoted steps stay in the plan.
+- **Harness fixes found live:** Antigravity headless denies unlisted tools (per-run allow-list); OpenCode used inherited `PWD`, not the process cwd, and left its workspace (now pinned, and escapes invalidate pairs); line-number stripping swallowed newlines; trial paths leaked condition labels; usage could be lost if artifact collection failed; token limit checked only between pairs.
+
+Result (n=1, Codex solo, request fixture): see `EVALS.md` "Multi-agent smoke".
+
 ## Round 2 (2026-11-10)
 Fixes from round-1 results:
 - **Security first.** Security problems get a "Fix first" section outside the capacity order; plan step 1 must fix the first break. All round-1 runs had put the security fix as step 1 of the capacity plan.

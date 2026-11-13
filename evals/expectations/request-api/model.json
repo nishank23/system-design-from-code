@@ -1,0 +1,18 @@
+{
+  "name": "orders-api (reference)",
+  "baseline": {"load": 120, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second", "data_gb": 8},
+  "scenarios": [1, 10, 100],
+  "warn_at": 0.7,
+  "components": [
+    {"name": "app DB connection pool", "type": "concurrency", "per_request": 1, "hold_ms": 75, "limit": 40,
+     "limit_source": "infra/env/prod.tfvars:2-3 max_instances=4 x db_pool_size=10; app/db.py:9"},
+    {"name": "Cloud SQL max_connections", "type": "concurrency", "per_request": 1, "hold_ms": 75, "limit": 100,
+     "limit_source": "infra/variables.tf db_max_connections default 100; infra/modules/db/main.tf"},
+    {"name": "Cloud Run concurrent requests", "type": "concurrency", "per_request": 1, "hold_ms": 91.667, "limit": 320,
+     "limit_source": "max_instances=4 (prod.tfvars) x container_concurrency=80 (variables.tf)"},
+    {"name": "payment provider rate limit", "type": "throughput", "per_request": 0.16667, "limit": 100,
+     "limit_source": "app/payments.py:5-6 contract 100 rps"},
+    {"name": "Cloud SQL disk", "type": "storage", "per_gb": 1, "limit": 50,
+     "limit_source": "db_disk_size_gb=50, disk_autoresize=false"}
+  ]
+}

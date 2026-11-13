@@ -1,0 +1,1 @@
+{"source": "job logs, last 30 nightly runs", "max_records_per_run": 180000, "median_records_per_run": 150000, "state_db_gb": 30, "volume_gb": 100}

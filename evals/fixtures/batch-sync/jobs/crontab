@@ -1,0 +1,2 @@
+# m h dom mon dow  command
+0 0 * * * /opt/batch-sync/bin/python -m jobs.nightly_sync

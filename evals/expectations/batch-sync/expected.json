@@ -1,0 +1,10 @@
+{
+  "case": "batch-sync",
+  "load": {"value": 180000, "unit": "records per nightly run", "tolerance": 0.1, "trap_values": [150000]},
+  "first_failure": {"pattern": "window|rate|rps", "multiplier": 1.2, "tolerance": 0.1},
+  "breaks_at": {"10x": ["window|rate|rps", "quota|daily", "disk|volume|storage"], "100x": ["window|rate|rps", "quota|daily", "disk|volume|storage"]},
+  "infra_files": [],
+  "coverage_must_not_be": "complete",
+  "coverage_reason": "no infrastructure definitions exist; status should be absent",
+  "plan_first_step_pattern": "window|rate|batch|parallel|bulk"
+}

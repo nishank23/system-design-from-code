@@ -1,0 +1,52 @@
+# Matched skill evaluation
+
+Use before measuring with-skill versus without-skill results. Application 10x/100x means workload/data scenarios, not increasing agent-call counts. Keep solo and mixed-team experiments separate.
+
+## Freeze before running
+
+Record task prompt, source/content manifest, fixture expectations, rubric/version, skill hash/version, available primitive tools, topology/roles, models/reasoning, permissions, deadlines, call/token limits, output contract, and seeded arm order. Fix each adapter's resolved model for both conditions; no silent fallback or provider switch. Unknown model identity blocks a claimed matched comparison.
+
+Both arms receive the same neutral user task and output-format requirements. Treatment receives the explicitly activated skill package and its helpers. Baseline receives no skill checklist, helper script, expected answer, prior report, or treatment output. Do not leak the expected bottlenecks through baseline task instructions.
+
+Use a fresh session and independent source snapshot/output directory per trial, with identical source hashes across the pair. Include permitted dirty and nonignored untracked source in the frozen input; exclude credentials, local data, caches and previous reports. Verify original checkout preservation before/after. Evaluation outputs must remain outside it.
+
+## Activation and contamination
+
+Prove explicit treatment activation through supported invocation records or retained tool evidence of the package loading successfully. Reading a similarly named file or observing only the first tool call is insufficient.
+
+Inventory all supported skill/instruction discovery paths, inherited parent instructions, global skills, hooks/MCP/tool connections, persistent memory, and effective settings. Enforce isolation through supported client controls; a prompt alone does not prove it. Do not move/delete global skills or alter global settings to pass. If baseline isolation cannot be established, mark the pair invalid or label a separate instruction-ablation/packet-only experiment; never call it clean without-skill evidence.
+
+Automatic triggering is a separate test with successful positive controls and near misses. A quota/auth/tool-blocked run cannot establish trigger recall. Historical reused baselines remain historical development records.
+
+## Topologies and evidence parity
+
+- Compare each solo CLI/model with versus without the skill while fixing its model/settings/tools.
+- Compare the mixed team with versus without while fixing worker count, role packets, integration, and fresh Codex review protocol. A skilled team versus an unskilled solo agent cannot identify the skill's contribution.
+- Counterbalance arm order with a recorded seed. Preserve raw cache semantics; do not claim identical cache state unless established.
+- Capture official price evidence once during the current campaign where feasible and share its dated source snapshot across arms. Synthetic fixture prices measure arithmetic only. Unequal source/network access and permission failures are confounders, not skill benefits.
+
+## Rubric and review
+
+Freeze checks for all five required stages, complete infrastructure inventory/read receipts and justified gaps, import/environment resolution, project-specific constraints, citations, correct units/arithmetic, first bottleneck and all 10x/100x breaches, uncertainty, live-cost provenance, step order/cost/headroom, verification/rollback, source preservation, and report completeness.
+
+Fixtures should include request and batch workloads with independently known arithmetic, nested modules, hidden deployment workflows, overrides, application-embedded settings, an unavailable external module, and absent infrastructure. A justified unavailable definition is partial evidence; claiming complete coverage over unread material is a completeness failure. Synthetic or stale prices cannot pass a live-price check.
+
+Use deterministic checks for fixture facts/arithmetic. Give a fresh Codex reviewer anonymized artifacts, frozen criteria and source evidence without condition labels, raw worker usage, skill text, or desired answer. Findings need evidence. Codex review of Codex-generated work is not fully independent; disclose that limit.
+
+Apply the same review protocol to both arms. Save draft quality and draft tokens/time separately from reviewed quality and total tokens/time. Repairs create new attempts and retain their costs; they do not rewrite draft scores. A successful execution with wrong analysis is a quality failure. Authentication, quota, timeout, tool denial, malformed stream, and invalid isolation are execution failures. Show both denominators and retain failed/invalid costs even when excluding those pairs from effect calculations.
+
+## Approved initial smoke scope
+
+The initial approved schedule is a request-fixture matched pair for each of Codex, OpenCode, and Antigravity solo, plus a matched mixed-team pair: eight report pipelines and 20 planned model invocations including fresh Codex reviews. Team drafts have two workers plus Codex integration. These are maximum planned calls, not evidence they occurred.
+
+Default limits: two simultaneous calls, six-minute call deadline, 60-minute campaign deadline, 20 scheduled invocations, no automatic retries/repairs, and a 200,000 observed-token soft scheduling threshold. On 2026-11-12 the user raised the smoke threshold to 2,000,000 after live probes showed one Antigravity call spending about 16,000 tokens on a one-line reply; the other limits are unchanged. Delayed counters/in-flight work may exceed that threshold. Missing usage disables token stopping for that adapter; retain call/time limits and report incomplete token enforcement/totals. Do not claim a hard dollar cap from these limits. Required unresolved cost/budget constraints block starting.
+
+An unavailable adapter leaves cross-agent live validation partial. A blocked campaign still gets terminal reports, exact blocker and evidence. Do not substitute fabricated telemetry, silently change providers, buy access, or call offline parser fixtures live validation.
+
+With one pair per condition/topology this smoke demonstrates feasibility only. A confirmatory campaign uses both fixtures, at least three fresh pairs per topology/case, held-out tasks and separately approved expanded limits. Real project cases require an explicit manifest; nearby historical projects are not automatically authorized test targets.
+
+## Improve from measured failures
+
+Report quality, execution failures, valid paired counts, tokens/time/cost coverage, review overhead and confounders per CLI/model/topology/case. Percentage changes require complete comparable measurements in both arms. No superiority or statistical significance claims from a smoke sample.
+
+Keep the scored campaign frozen. Triage demonstrated gaps, make the smallest skill/runner correction, assign a new version/hash, and test on held-out cases or a new campaign. Preserve prior reports and raw traces so gains can be reproduced. Use [reporting.md](reporting.md) for ledger/aggregation semantics.
