@@ -1,5 +1,13 @@
 # Changelog: system-design-from-code
 
+## Round 4 (2026-11-13): lean skill, honesty in code, harness outside the package
+Matched trials showed no consistent quality gain, 12-24% more tokens, assumed traffic reported as measured, host/tier/$0 spend assumed from config, unproven "complete" coverage, a plan stopping before 100x, and skill-arm agents probing the harness.
+- **No harness knowledge in the skill.** `run_agents.py`, `scale_agents/`, `evaluation.md` and `orchestration.md` moved to `evals/harness/`; SKILL.md has no evaluation, runner or provider references; a test fails if the copied package contains harness terms.
+- **Honesty enforced in code.** New `scripts/check_artifacts.py` checks `path:line` citations per component, traffic provenance wording, the new `deployment.json` (configured intent vs verified deployment, spend unknown by default), computes infrastructure coverage itself, requires a plan that reaches the largest scenario, and requires `verify_with` for theoretical contention limits. New `scripts/check_prices.py` replaces the runner's `check-prices`; the harness reuses it.
+- **Calculator.** `baseline.status`/`source`; zero baseline allowed with absolute break points (`break_load`, `break_arrival_rate`, `break_data_gb`) and labelled multipliers; conditional steps; unknown spend no longer stops a plan; `plan_complete`, `reaches_max_scenario`, `max_scenario_ready`.
+- **Leaner.** SKILL.md 75 to ~44 lines; detailed rules moved into the matching references; every reference opens with "Read when ...".
+- **Harness measurement.** Expectation-free honesty checks for every case, probing counts per arm, unverifiable reads excluded instead of scored 0, per-arm medians over repeats.
+
 ## Round 3 (2026-11-12): multi-agent runner and smoke campaign
 - **Five mandatory stages and full infrastructure coverage** (read repo + all infra, traffic numbers, 1x/10x/100x breaks, live prices, step plan with cost per step), with `infra-review.md`, `reporting.md`, `orchestration.md`, `evaluation.md`.
 - **Runner** `scripts/run_agents.py`: Codex, OpenCode and Antigravity trials in disposable workspaces, Codex integration and fresh Codex review, per-invocation token/time ledger, with/without comparisons, live preflight, resume, install, import.

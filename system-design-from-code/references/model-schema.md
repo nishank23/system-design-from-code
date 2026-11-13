@@ -1,6 +1,6 @@
-Read when writing model.json or plan.json.
-
 # model.json and plan.json
+
+Read when writing `model.json` or `plan.json`.
 
 ## model.json
 

@@ -523,15 +523,25 @@ HARNESS_TERMS = __import__("re").compile(
     r"\b(eval|campaign|trial|manifest|expected|runner|capture|score|codex|antigravity|opencode)", 2)
 
 
+# Justified hits: Google's own name for its Workspace trial accounts in the limits table.
+ALLOWED_TERM_TEXT = ("trial accounts",)
+
+
 def harness_term_hits(root: Path) -> dict:
     hits = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         rel = path.relative_to(root).as_posix()
         found = sorted({m.group(1).lower() for m in HARNESS_TERMS.finditer(rel)}
-                       | {m.group(1).lower() for m in HARNESS_TERMS.finditer(path.read_text(errors="replace"))})
+                       | {m.group(1).lower() for m in HARNESS_TERMS.finditer(_without_allowed(path.read_text(errors="replace")))})
         if found:
             hits[rel] = found
     return hits
+
+
+def _without_allowed(text: str) -> str:
+    for allowed in ALLOWED_TERM_TEXT:
+        text = text.replace(allowed, "")
+    return text
 
 
 class RelocationTests(unittest.TestCase):
@@ -565,7 +575,6 @@ class RelocationTests(unittest.TestCase):
         self.assertIn("scripts/capacity_calc.py", copied)
         self.assertFalse([p for p in copied if p.endswith((".pyc",)) or "scale_agents" in p or "run_agents" in p])
 
-    @unittest.expectedFailure  # SKILL.md and references/*.md still mention trials/Codex; other workers clean them
     def test_copied_skill_package_has_no_harness_terms(self):
         dest = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, dest, True)
