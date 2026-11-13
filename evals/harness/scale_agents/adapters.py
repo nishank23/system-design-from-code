@@ -20,6 +20,10 @@ TOKEN_FIELDS = ("input_tokens", "output_tokens", "reasoning_tokens",
                 "cache_read_tokens", "cache_write_tokens", "total_tokens",
                 "reported_total_tokens")
 ADAPTERS = ("codex", "opencode", "antigravity")
+# Whether a file read through the CLI's native tools leaves the file's content in the event stream,
+# so the harness can prove a whole-file read. Antigravity's read_file/view_file events carry only a
+# size summary ("Read N bytes"), so its reads cannot be verified in either arm.
+READ_VERIFIABLE = {"codex": True, "opencode": True, "antigravity": False}
 _BLOCKERS = re.compile(r"authentication required|not authenticated|unauthorized|invalid api.key|"
                        r"quota|rate.limit|insufficient.credits|usage.limit|permission.denied|"
                        r"tool.{0,60}denied|denied.{0,60}tool|waiting.for.input", re.I)
@@ -33,6 +37,10 @@ def _adapter(value: str) -> str:
     if value not in ADAPTERS:
         raise ValueError("adapter must be codex, opencode, or antigravity")
     return value
+
+
+def read_verifiable(adapter: str) -> bool:
+    return READ_VERIFIABLE[_adapter(adapter)]
 
 
 def _dict(value: Any) -> dict:

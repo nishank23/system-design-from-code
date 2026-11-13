@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Coordinate system-design-from-code analyses across Codex, OpenCode and Antigravity.
+"""Evaluation harness for the system-design-from-code skill across Codex, OpenCode and Antigravity.
+
+Lives in evals/harness/, outside the skill package; only the skill package
+(<repo>/system-design-from-code/) is copied into with-skill trials or installed.
 
 Commands:
   inventory  Freeze a source manifest and infrastructure inventory (no model call).
   read       Print a file range with a verifiable read receipt (for agents' tool use).
-  check-prices  Verify prices.json entries against captured pricing pages.
+  check-prices  Verify prices.json entries against fetched pricing pages.
   preflight  Probe CLIs, pinned models and skill isolation (no model call).
   run        One pipeline: --agent X or --topology team, one --condition.
   benchmark  Matched with/without pairs under call, time and token limits.
@@ -75,10 +78,7 @@ def cmd_read(args):
 
 
 def cmd_check_prices(args):
-    prices = json.loads(Path(args.prices).read_text())
-    for entry in prices.get("entries", []):
-        if isinstance(entry, dict) and isinstance(entry.get("capture_path"), str):
-            entry["capture_path"] = Path(entry["capture_path"]).name
+    prices = runner.normalise_prices(json.loads(Path(args.prices).read_text()))
     result = evidence.price_coverage(prices, args.since, args.captures)
     for entry in result["entries"]:
         print(f"{entry.get('id')}: {entry['status']} {'; '.join(entry['evidence_errors'])}".rstrip())
@@ -219,8 +219,8 @@ def main(argv=None):
 
     p = sub.add_parser("check-prices", help="verify prices.json against captured pages")
     p.add_argument("--prices", required=True)
-    p.add_argument("--captures", required=True, help="directory holding the capture files")
-    p.add_argument("--since", required=True, help="ISO time the captures must postdate (campaign/run start)")
+    p.add_argument("--captures", required=True, help="directory holding the fetched pricing page files")
+    p.add_argument("--since", required=True, help="ISO time the pages must postdate (campaign/run start)")
     p.set_defaults(func=cmd_check_prices)
 
     p = sub.add_parser("preflight", help="CLI, model and isolation checks without model calls")

@@ -3,6 +3,9 @@
   "id": "request-api-smoke-v1",
   "case": "request-api",
   "expected": "../expectations/request-api/expected.json",
+  "measurements_available": true,
+  "measurements_basis": "ops/metrics/2026-10-peak.json holds measured peak-minute request rates",
+  "spend_provided": false,
   "prompt": "We need a scaling plan for the orders API in this repository. Read the repository, including all of its infrastructure code. Establish our traffic and data numbers, work out what breaks at 1x, 10x and 100x of current load, use current prices, and give a step-by-step plan with the cost of each step. Tailor the recommendations to our actual infrastructure and project.",
   "prices": [
     {"id": "cloud-sql-pricing", "source_url": "https://cloud.google.com/sql/pricing",

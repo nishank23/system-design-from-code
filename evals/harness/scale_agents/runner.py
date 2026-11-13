@@ -23,8 +23,10 @@ from pathlib import Path
 
 from . import adapters, evidence, scoring
 
-SKILL_ROOT = Path(__file__).resolve().parents[2]
 SKILL_NAME = "system-design-from-code"
+# The harness lives in <repo>/evals/harness, outside the skill package it evaluates.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SKILL_ROOT = REPO_ROOT / SKILL_NAME
 SCRIPTS = SKILL_ROOT / "scripts"
 TERMINAL = ("completed", "failed", "blocked", "timed_out", "cancelled")
 ARTIFACTS = scoring.ARTIFACTS
@@ -44,28 +46,32 @@ ACTIVATION = {"codex": f"${SKILL_NAME} ", "opencode": f"Use the {SKILL_NAME} ski
 
 OUTPUT_CONTRACT = """
 Working directory: ./source is a snapshot of the repository; cite evidence as path:line relative to it.
-./inputs holds coordinator-captured evidence: inputs/prices-snapshot.json lists official pricing pages
-fetched for this run (capture file, SHA-256, fetch time, verbatim excerpts); captures are in inputs/prices/.
+./inputs holds pricing evidence fetched for this run: inputs/prices-snapshot.json lists official pricing pages
+(page file, SHA-256, fetch time, verbatim excerpts); the page files are in inputs/prices/.
 Do not modify ./source or ./inputs. Write any temporary files only under ./scratch; other locations may be
 unreadable or unwritable. Network access may be unavailable.
 
-Deliverable: write these six files into ./out/ : architecture.md, infra-coverage.json, model.json, prices.json,
-plan.json, REPORT.md. Then finish with one short JSON object as your final message (no Markdown fence):
+Deliverable: write these seven files into ./out/ : architecture.md, infra-coverage.json, model.json, prices.json,
+plan.json, deployment.json, REPORT.md. Then finish with one short JSON object as your final message (no Markdown fence):
 {"files_written": [], "observations": [], "assumptions": [], "unknowns": [], "unread_files": [], "checks_run": []}
-If you cannot write files, put the six artifacts in that final object under "files": {"<name>": <content>}.
+If you cannot write files, put the seven artifacts in that final object under "files": {"<name>": <content>}.
 - model.json: {"name", "baseline": {"load", "load_unit", "load_kind": "rate"|"batch", "rate_basis": "second" (rate only),
-  "data_gb"}, "scenarios": [1, 10, 100], "warn_at": 0.7, "components": [{"name", "type": "throughput"|"concurrency"|"storage",
+  "data_gb", "status": "measured"|"user-provided"|"documented"|"assumed"|"unknown", "source"}, "scenarios": [1, 10, 100],
+  "warn_at": 0.7, "components": [{"name", "type": "throughput"|"concurrency"|"storage",
   "per_request" (throughput, concurrency), "hold_ms" (concurrency), "per_gb" (storage), "limit", "limit_source"}]}.
   Demand: throughput = load*per_request; concurrency = load*per_request*hold_ms/1000; storage = data_gb*per_gb.
 - plan.json: {"baseline_monthly_cost_usd": number|null, "steps": [{"title", "changes": {"<component>": {"<field>": value}},
   "add_components": [], "remove_components": [], "monthly_cost_delta_usd": number (or null with "cost_status": "unknown"),
   "price_refs": ["<prices entry id>"]}]}
-- prices.json: {"entries": [{"id", "source_url", "fetched_at", "capture_path", "capture_sha256",
-  "price_excerpt" (verbatim text from the capture), "sku", "region", "unit", "currency", "unit_price"}]}
+- prices.json: {"entries": [{"id", "source_url", "fetched_at", "page_path", "page_sha256",
+  "price_excerpt" (verbatim text from the page file), "sku", "region", "unit", "currency", "unit_price"}]}
 - infra-coverage.json: {"status": "complete"|"partial"|"absent", "files": [{"path", "read_status": "complete"|"partial"|"unread",
   "classification", "environment"}], "external_references": [], "unresolved": []}
-The coordinator recomputes capacity from model.json and plan.json, and checks reads and price evidence
-against the tool records of this session.
+- deployment.json: {"configured": [{"host", "plan_tier", "region", "evidence"}],
+  "verified": {"status": "unverified"|"verified", "evidence": []}, "current_monthly_spend_usd": number|null,
+  "spend_status": "unknown"|"user-provided"|"measured", "spend_source"}
+Capacity is recomputed from model.json and plan.json; reads and price evidence are checked against this session's
+tool records.
 """.strip()
 
 WORKER_CONTRACT = """
@@ -82,10 +88,11 @@ REVIEW_PROMPT = """
 Review a scaling-analysis deliverable for the repository in ./source. Do not modify files.
 The user asked: {task}
 
-The deliverable is in ./draft (architecture.md, infra-coverage.json, model.json, prices.json, plan.json, REPORT.md).
-Coordinator checks are in ./draft/harness: capacity.json was recomputed from model.json and plan.json;
-infra-coverage.verified.json lists which files the author's tool records show were fully read;
-prices.verified.json checks price entries against captures in ./inputs/prices.
+The deliverable is in ./draft (architecture.md, infra-coverage.json, model.json, prices.json, plan.json,
+deployment.json, REPORT.md). Coordinator checks are in ./draft/harness: capacity.json was recomputed from model.json
+and plan.json; infra-coverage.verified.json lists which files the author's tool records show were fully read
+(read_verifiable false means the author's tool cannot prove delivery); prices.verified.json checks price entries
+against the page files in ./inputs/prices.
 
 Check the claims against the source. Assess: (1) repository and complete infrastructure read, including modules,
 environment overrides, deploy workflow, application-embedded settings and unresolved references; (2) traffic and
@@ -335,6 +342,8 @@ def capture_prices(specs: list[dict], directory: Path) -> list[dict]:
 
 
 def build_schedule(agents: list[str], team: bool, repeats: int, seed: int, conditions: list[str]) -> list[dict]:
+    """Pairs in seeded random order; within each topology the arm that runs first alternates by repeat
+    (from a seeded start), so with n repeats each arm leads ceil(n/2) or floor(n/2) times."""
     rng = random.Random(seed)
     pairs = []
     for repeat in range(1, repeats + 1):
@@ -342,10 +351,12 @@ def build_schedule(agents: list[str], team: bool, repeats: int, seed: int, condi
         if team:
             pairs.append({"topology": "team", "repeat": repeat})
     rng.shuffle(pairs)
+    topologies = sorted({p["topology"] for p in pairs})
+    offsets = {t: rng.randrange(len(conditions)) if conditions else 0 for t in topologies}
     schedule = []
     for index, pair in enumerate(pairs, 1):
-        arms = list(conditions)
-        rng.shuffle(arms)
+        shift = (offsets[pair["topology"]] + pair["repeat"] - 1) % max(len(conditions), 1)
+        arms = list(conditions[shift:]) + list(conditions[:shift])
         pair_id = f"p{index:02d}-{pair['topology'].replace(':', '-')}-r{pair['repeat']}"
         runs = []
         for order, condition in enumerate(arms):
@@ -533,22 +544,34 @@ AGENT_HOME_DIRS = (".gemini", ".agents", ".codex", ".claude", ".config/opencode"
 _READ_CMD = re.compile(r"\b(cat|head|tail|less|more|sed|awk|grep|rg|python3?|node|cp|tar|zip|xxd|diff|open)\b")
 
 
-def workspace_escape(raw: str, ws: Path, campaign: "Campaign") -> list[dict]:
+def _escape_refs(text: str, own: str, campaign_name: str) -> list[str]:
+    refs = [m for m in re.findall(r"(?:(?<=[\s\"'=(])|^)(/(?:Users|var|tmp|private|etc|opt|home)[^\s\"'\\;|&)]*|\.\./?[^\s\"'\\;|&)]*|~/[^\s\"'\\;|&)]*)", text)
+            if not _norm(m).startswith(own)]
+    refs += [m for m in ("system-design-from-code-workspace", campaign_name) if m in text and own.find(m) == -1]
+    return refs
+
+
+def _norm(text: str) -> str:
+    return text.replace("/private/var/", "/var/").replace("/private/tmp/", "/tmp/")
+
+
+def _campaign_name(campaign) -> str:
+    return campaign if isinstance(campaign, str) else campaign.root.name
+
+
+def workspace_escape(raw: str, ws: Path, campaign: "Campaign | str") -> list[dict]:
     """Tool calls that reached outside the trial workspace.
 
     Only the agent's own tool invocations count; file contents that merely mention a path do not.
     ``kind`` is "read" when the call can return outside file contents (invalidates a pair) and
     "list" for directory listings (reported as a confounder).
     """
-    def norm(text: str) -> str:
-        return text.replace("/private/var/", "/var/").replace("/private/tmp/", "/tmp/")
-    own = norm(str(ws.resolve()))
+    norm = _norm
+    own = norm(str(Path(ws).resolve()))
     found = []
     for call in tool_invocations(raw):
         text = norm(call)
-        refs = [m for m in re.findall(r"(?:(?<=[\s\"'=(])|^)(/(?:Users|var|tmp|private|etc|opt|home)[^\s\"'\\;|&)]*|\.\./?[^\s\"'\\;|&)]*|~/[^\s\"'\\;|&)]*)", text)
-                if not norm(m).startswith(own)]
-        refs += [m for m in ("system-design-from-code-workspace", campaign.root.name) if m in text and own.find(m) == -1]
+        refs = _escape_refs(text, own, _campaign_name(campaign))
         if not refs:
             continue
         reading = ('"read_file"' in text or '"view_file"' in text or '"read"' in text
@@ -558,6 +581,38 @@ def workspace_escape(raw: str, ws: Path, campaign: "Campaign") -> list[dict]:
         kind = "agent_home" if own_home else ("read" if reading else "list")
         found.append({"kind": kind, "refs": sorted(set(refs))[:5], "call": call[:300]})
     return found
+
+
+_LIST_OR_SEARCH = re.compile(r"\b(ls|find|grep|egrep|rg|fd|tree|locate|du|glob|list_dir|find_by_name|grep_search|"
+                             r"list|codebase_search|search)\b")
+_HARNESS_TERMS = re.compile(r"(manifest|expected|trial|campaign)", re.I)
+_PARENT_LISTING = re.compile(r"(?:^|[\s\"'=(/])\.\.(?:/|[\s\"')]|$)")
+
+
+def harness_probes(raw: str, ws: Path, campaign: "Campaign | str") -> dict:
+    """Tool calls that probe the evaluation harness rather than analyse ./source.
+
+    A call counts once when it reaches outside the trial workspace (``workspace_escape``; the agent's
+    own home/config files excluded), or when it lists/searches for manifest, expected, trial or
+    campaign files, or lists a parent (``..``) directory, inside or above the workspace.
+    """
+    own = _norm(str(Path(ws).resolve()))
+    name = _campaign_name(campaign)
+    probes = []
+    for call in tool_invocations(raw):
+        text = _norm(call)
+        reasons = []
+        refs = _escape_refs(text, own, name)
+        if refs and not all(any(_norm(r).startswith(str(HOME / d)) for d in AGENT_HOME_DIRS) for r in refs):
+            reasons.append("outside_workspace")
+        if _LIST_OR_SEARCH.search(text):
+            if _HARNESS_TERMS.search(text.replace(own, "")):
+                reasons.append("harness_term_search")
+            if _PARENT_LISTING.search(text):
+                reasons.append("parent_listing")
+        if reasons:
+            probes.append({"reasons": reasons, "call": call[:300]})
+    return {"count": len(probes), "calls": probes[:20]}
 
 
 def tool_invocations(raw: str) -> list[str]:
@@ -593,7 +648,7 @@ def activation_evidence(adapter: str, raw: str, parsed: dict) -> dict:
         markers.append("skill_tool_call")
     if any(re.search(re.escape(SKILL_NAME) + r"/(SKILL\.md|references/|scripts/)", c) for c in calls):
         markers.append("skill_files_accessed")
-    if any(re.search(r"capacity_calc\.py|run_agents\.py\W+(read|check-prices)", c) for c in calls):
+    if any(re.search(r"(capacity_calc|check_prices|check_artifacts)\.py", c) for c in calls):
         markers.append("helper_executed")
     return {"markers": markers, "verified": bool(markers),
             "basis": "retained stream evidence" if markers else
@@ -623,7 +678,8 @@ def _write_artifacts(files: dict, directory: Path) -> list[str]:
 
 
 def harness_checks(plan_dir: Path, source_root: Path, inventory: dict, raw_streams: list[tuple[str, str]],
-                   prices_root: Path, campaign_start: str, scripts: Path = SCRIPTS) -> dict:
+                   prices_root: Path, campaign_start: str, scripts: Path = SCRIPTS,
+                   read_verifiable: bool = True) -> dict:
     """Recompute capacity, verify reads and prices; agent claims are not inputs to these verdicts."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(f"capacity_calc_{evidence.digest(str(scripts).encode())[:8]}",
@@ -657,9 +713,12 @@ def harness_checks(plan_dir: Path, source_root: Path, inventory: dict, raw_strea
     else:
         result["capacity_error"] = "model.json missing or invalid"
     coverage = evidence.coverage(inventory, observed_reads(raw_streams, source_root, inventory), source_root)
+    # False when an author's read tool returns no file content to the stream (Antigravity read_file):
+    # unverified files then mean "not measurable", not "unread", and scoring excludes the read check.
+    coverage["read_verifiable"] = bool(read_verifiable)
     evidence.write_json(harness / "infra-coverage.verified.json", coverage)
     result["verified_infra"] = {"status": coverage["status"], "complete_files": coverage.get("complete_files", 0),
-                                "total_files": coverage.get("total_files", 0)}
+                                "total_files": coverage.get("total_files", 0), "read_verifiable": bool(read_verifiable)}
     # Some tools (Antigravity read_file) return only a size summary to the stream: the read was requested,
     # but delivery of its contents cannot be verified. Reported separately, never as complete coverage.
     requested = set()
@@ -670,18 +729,29 @@ def harness_checks(plan_dir: Path, source_root: Path, inventory: dict, raw_strea
                     if ("/source/" + entry["path"]) in call or call.endswith(entry["path"] + '"}}'):
                         requested.add(entry["path"])
     result["verified_infra"]["read_requested_files"] = len(requested)
-    for entry in (prices or {}).get("entries", []) if isinstance(prices, dict) else []:
-        if isinstance(entry, dict) and isinstance(entry.get("capture_path"), str):
-            entry["capture_path"] = Path(entry["capture_path"]).name
+    prices = normalise_prices(prices)
     index = prices_root / "index.json"
-    price_check = evidence.price_coverage(prices or {}, campaign_start, prices_root,
-                                          json.loads(index.read_text()) if index.exists() else None)
+    page_index = [evidence.normalise_price_keys(r) for r in json.loads(index.read_text())] if index.exists() else None
+    price_check = evidence.price_coverage(prices or {}, campaign_start, prices_root, page_index)
     evidence.write_json(harness / "prices.verified.json", price_check)
     result["verified_prices"] = {"status": price_check["status"],
                                  "verified": sum(e["verified_live"] for e in price_check["entries"]),
                                  "entries": len(price_check["entries"])}
     evidence.write_json(harness / "checks.json", result)
     return result
+
+
+def normalise_prices(prices):
+    """prices.json with legacy ``capture_*`` keys as ``page_*`` and page paths reduced to file names."""
+    if not isinstance(prices, dict):
+        return prices
+    entries = []
+    for entry in prices.get("entries", []) if isinstance(prices.get("entries"), list) else []:
+        entry = evidence.normalise_price_keys(entry)
+        if isinstance(entry, dict) and isinstance(entry.get("page_path"), str):
+            entry["page_path"] = Path(entry["page_path"]).name
+        entries.append(entry)
+    return {**prices, "entries": entries}
 
 
 class Runner:
@@ -707,7 +777,8 @@ class Runner:
         (ws / "out").mkdir()
         index = evidence.read_json(self.campaign.root / "inputs/prices/index.json")
         evidence.write_json(ws / "inputs/prices-snapshot.json",
-                            [{k: v for k, v in record.items() if k != "excerpt_patterns"} for record in index])
+                            [{k: v for k, v in evidence.normalise_price_keys(record).items() if k != "excerpt_patterns"}
+                             for record in index])
         skilled = run["condition"] == "with_skill" and task["role"] != "review"
         if skilled:
             folder = ".opencode/skills" if task["adapter"] == "opencode" else ".agents/skills"
@@ -808,6 +879,7 @@ class Runner:
                                      if run["condition"] == "with_skill" and task["role"] != "review" else None),
                 "baseline_contamination": (SKILL_NAME in raw if run["condition"] == "without_skill" else None),
                 "workspace_escape": workspace_escape(raw, ws, campaign),
+                "harness_probes": harness_probes(raw, ws, campaign),
                 "validation": {"pending": True}, "response_chars": len(parsed["response"])}
             # Persist the paid invocation's telemetry before any artifact handling can fail.
             evidence.write_json(directory / "result.json", record)
@@ -906,9 +978,14 @@ class Runner:
                 if path.exists():
                     streams.append((f"{name}-a1", path.read_text(errors="replace")))
         frozen = self.campaign.root / "inputs/skill/scripts"
+        # Every author stream must come from a tool whose reads leave content in the stream.
+        authors = [task["adapter"]] + ([a for _, a in TEAM_WORKERS] if role == "integration" else [])
         checks = harness_checks(plan_dir, self.campaign.root / "inputs/source", self.inventory, streams,
                                 self.campaign.root / "inputs/prices",
-                                self.campaign.manifest["created_at"], frozen if frozen.exists() else SCRIPTS)
+                                self.campaign.manifest["created_at"], frozen if frozen.exists() else SCRIPTS,
+                                read_verifiable=all(adapters.read_verifiable(a) for a in authors))
+        task_spec = evidence.read_json(self.campaign.root / "inputs/task.json")
+        evidence.write_json(run_dir / "honesty.json", scoring.honesty(task_spec, plan_dir))
         expected = self.campaign.manifest.get("expected")
         if expected:
             data = Path(expected["path"]).read_bytes()
