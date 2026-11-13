@@ -1,6 +1,6 @@
 # Matched skill evaluation
 
-Use before measuring with-skill versus without-skill results. Application 10x/100x means workload/data scenarios, not increasing agent-call counts. Keep solo and mixed-team experiments separate.
+Harness reference (in `evals/harness/`, outside the skill package; trials never receive it). Use before measuring with-skill versus without-skill results. Application 10x/100x means workload/data scenarios, not increasing agent-call counts. Keep solo and mixed-team experiments separate.
 
 ## Freeze before running
 
@@ -43,10 +43,16 @@ Default limits: two simultaneous calls, six-minute call deadline, 60-minute camp
 
 An unavailable adapter leaves cross-agent live validation partial. A blocked campaign still gets terminal reports, exact blocker and evidence. Do not substitute fabricated telemetry, silently change providers, buy access, or call offline parser fixtures live validation.
 
-With one pair per condition/topology this smoke demonstrates feasibility only. A confirmatory campaign uses both fixtures, at least three fresh pairs per topology/case, held-out tasks and separately approved expanded limits. Real project cases require an explicit manifest; nearby historical projects are not automatically authorized test targets.
+With one pair per condition/topology this smoke demonstrates feasibility only. A confirmatory campaign uses both fixtures, at least three fresh pairs per topology/case (`benchmark --repeats 3`: three pairs per adapter, the leading arm alternating by repeat from a seeded start), held-out tasks and separately approved expanded limits. Real project cases require an explicit manifest; nearby historical projects are not automatically authorized test targets.
+
+## What the harness can and cannot measure
+
+- Fixture checks need an `expected.json`; real-project tasks have none. Expectation-free honesty checks (traffic provenance, deployment/spend claims, coverage claims, plan reaching 100x, meaningful first-failure multiplier) are scored for every task from its declared `measurements_available` and `spend_provided`. Set `measurements_available` by reading the source: true only when the snapshot holds real traffic measurements.
+- Antigravity's `read_file` returns only a size summary to its stream, so its whole-file reads cannot be verified. For such runs the read check is excluded as not measurable in both arms, never scored 0.
+- Harness probing (tool calls outside the trial workspace, or listings/searches for manifest, expected, trial or campaign files and parent directories) is counted per run and compared per arm; the harness and these documents are not in the skill package, so neither arm is primed to look for them.
 
 ## Improve from measured failures
 
 Report quality, execution failures, valid paired counts, tokens/time/cost coverage, review overhead and confounders per CLI/model/topology/case. Percentage changes require complete comparable measurements in both arms. No superiority or statistical significance claims from a smoke sample.
 
-Keep the scored campaign frozen. Triage demonstrated gaps, make the smallest skill/runner correction, assign a new version/hash, and test on held-out cases or a new campaign. Preserve prior reports and raw traces so gains can be reproduced. Use [reporting.md](reporting.md) for ledger/aggregation semantics.
+Keep the scored campaign frozen. Triage demonstrated gaps, make the smallest skill/runner correction, assign a new version/hash, and test on held-out cases or a new campaign. Preserve prior reports and raw traces so gains can be reproduced. Use [REPORTING.md](REPORTING.md) for ledger/aggregation semantics.

@@ -13,7 +13,7 @@ import statistics
 from datetime import datetime
 from pathlib import Path
 
-from . import evidence
+from . import evidence, runner, scoring
 
 TOKEN_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens")
 
@@ -22,8 +22,25 @@ def _iso(value):
     return datetime.fromisoformat(value) if value else None
 
 
+def _probe_count(directory: Path, result: dict | None, campaign_name: str) -> int | None:
+    """Harness-probing tool calls of one invocation; recomputed from the raw stream for older records."""
+    if not result:
+        return None
+    probes = result.get("harness_probes")
+    if isinstance(probes, dict) and isinstance(probes.get("count"), int):
+        return probes["count"]
+    stdout, packet = directory / "stdout.jsonl", directory / "packet.json"
+    if not (stdout.exists() and packet.exists()):
+        return None
+    workspace = evidence.read_json(packet).get("workspace")
+    if not workspace:
+        return None
+    return runner.harness_probes(stdout.read_text(errors="replace"), Path(workspace), campaign_name)["count"]
+
+
 def _records(run_dir: Path) -> list[dict]:
     run = evidence.read_json(run_dir / "run.json")
+    campaign_name = run_dir.parent.parent.name
     rows = []
     for task in run["tasks"]:
         directory = run_dir / "tasks" / task["task_id"]
@@ -46,6 +63,7 @@ def _records(run_dir: Path) -> list[dict]:
             "skill_activation": (result or {}).get("skill_activation"),
             "baseline_contamination": (result or {}).get("baseline_contamination"),
             "workspace_escape": (result or {}).get("workspace_escape") or [],
+            "harness_probes": _probe_count(directory, result, campaign_name),
         })
     return rows
 
@@ -86,6 +104,11 @@ def run_usage(run_dir: Path) -> dict:
     }
     usage["review_overhead"] = {
         "tokens": usage["tokens"]["review"]["value"], "seconds": usage["time"]["review_seconds"]}
+    probes = [r["harness_probes"] for r in draft if r["harness_probes"] is not None]
+    usage["harness_probes"] = {"draft": sum(probes) if probes else None,
+                               "coverage": f"{len(probes)}/{sum(r['invoked'] for r in draft)} draft invocations",
+                               "definition": "tool calls outside the trial workspace, or listings/searches for "
+                                             "manifest/expected/trial/campaign files or parent directories"}
     evidence.write_json(run_dir / "USAGE.json", usage)
     (run_dir / "USAGE.md").write_text(render_usage(usage))
     return usage
@@ -100,18 +123,21 @@ def _fmt(value, digits=0):
 def render_usage(usage: dict) -> str:
     lines = [f"# Usage: {usage['run_id']}", "",
              f"Topology `{usage['topology']}`, condition `{usage['condition']}`. {usage['scope']}.", "",
-             "| Task | Role | Agent | Model | State | Wall s | First output s | Input | Output | Reasoning | Cache read | Total | Usage |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| Task | Role | Agent | Model | State | Wall s | First output s | Input | Output | Reasoning | Cache read | Total | Usage | Harness probes |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in usage["tasks"]:
         lines.append(f"| {r['task_id']} | {r['role']} | {r['adapter']} | {r['model'] or 'unknown'} | {r['state']} | "
                      f"{_fmt(r['wall_seconds'], 1)} | {_fmt(r['ttfo_seconds'], 1)} | {_fmt(r['input_tokens'])} | "
                      f"{_fmt(r['output_tokens'])} | {_fmt(r['reasoning_tokens'])} | {_fmt(r['cache_read_tokens'])} | "
-                     f"{_fmt(r['total_tokens'])} | {r['usage_completeness']} |")
+                     f"{_fmt(r['total_tokens'])} | {r['usage_completeness']} | {_fmt(r.get('harness_probes'))} |")
     t = usage["tokens"]
     lines += ["", "| Scope | Tokens | Label | Coverage |", "|---|---|---|---|"]
     for scope in ("draft", "review", "all"):
         lines.append(f"| {scope} | {_fmt(t[scope]['value'])} | {t[scope]['label']} | {t[scope]['coverage']} |")
     tm = usage["time"]
+    hp = usage.get("harness_probes") or {}
+    lines += ["", f"Harness probes (draft invocations): {_fmt(hp.get('draft'))} ({hp.get('coverage', 'unknown')}); "
+              f"{hp.get('definition', '')}."]
     lines += ["", f"Worker-seconds (sum of invocation wall time): {_fmt(tm['worker_seconds'], 1)}.",
               f"Time to draft: {_fmt(tm['time_to_draft_seconds'], 1)} s. Time to reviewed deliverable: "
               f"{_fmt(tm['time_to_reviewed_seconds'], 1)} s. Review: {_fmt(tm['review_seconds'], 1)} s.",
@@ -119,6 +145,26 @@ def render_usage(usage: dict) -> str:
               "part of output; buckets are not additive. Totals across different providers are operational sums, "
               "not a tokenizer-independent measure. No provider returned a charge, so agent cost is unknown."]
     return "\n".join(lines) + "\n"
+
+
+def _honesty(campaign_root: Path, run_dir: Path) -> dict | None:
+    """Expectation-free honesty result; computed from the persisted deliverable when an older run lacks it."""
+    path = run_dir / "honesty.json"
+    if path.exists():
+        return evidence.read_json(path)
+    plan_dir = run_dir / "scale-plan"
+    task_file = campaign_root / "inputs/task.json"
+    if not (plan_dir.is_dir() and task_file.exists()):
+        return None
+    result = scoring.honesty(evidence.read_json(task_file), plan_dir)
+    evidence.write_json(path, result)
+    return result
+
+
+def _excluded(result: dict | None) -> list[str]:
+    if not result:
+        return []
+    return [c["check"] for c in result.get("checks", []) if isinstance(c, dict) and c.get("passed") is None]
 
 
 def _pair_rows(campaign_root: Path) -> list[dict]:
@@ -131,6 +177,7 @@ def _pair_rows(campaign_root: Path) -> list[dict]:
         posthoc = (evidence.read_json(run_dir / "score.v2-posthoc.json")
                    if (run_dir / "score.v2-posthoc.json").exists() else None)
         review = evidence.read_json(run_dir / "review.json") if (run_dir / "review.json").exists() else None
+        honesty = _honesty(campaign_root, run_dir) if usage["condition"] != "manual_import" else None
         checks_path = run_dir / "scale-plan/harness/checks.json"
         checks = evidence.read_json(checks_path) if checks_path.exists() else {}
         draft_tasks = [t for t in usage["tasks"] if t["role"] != "review"]
@@ -159,10 +206,17 @@ def _pair_rows(campaign_root: Path) -> list[dict]:
             "draft_completed": drafted, "all_tasks_completed": executed_ok,
             "fixture_score": score["score"] if score else None,
             "fixture_checks_passed": f"{score['passed']}/{score['total']}" if score else None,
+            "honesty_rate": honesty["score"] if honesty else None,
+            "honesty_checks_passed": f"{honesty['passed']}/{honesty['total']}" if honesty else None,
+            "honesty_failed": ";".join(c["check"] for c in (honesty or {}).get("checks", []) if c.get("passed") is False),
+            "excluded_checks": ";".join(sorted(set(_excluded(score) + _excluded(honesty)))),
+            "harness_probes": usage["harness_probes"]["draft"],
             "fixture_checks_posthoc": f"{posthoc['passed']}/{posthoc['total']}" if posthoc else None,
             "verified_infra_files": (f"{checks['verified_infra']['complete_files']}/{checks['verified_infra']['total_files']}"
                                      + (f" (read requested, unverifiable: {checks['verified_infra']['read_requested_files']})"
                                         if checks["verified_infra"].get("read_requested_files") else "")
+                                     + (" (author reads not verifiable)"
+                                        if checks["verified_infra"].get("read_verifiable") is False else "")
                                      if checks.get("verified_infra") else None),
             "verified_prices": (f"{checks['verified_prices']['verified']}/{checks['verified_prices']['entries']}"
                                 if checks.get("verified_prices") else None),
@@ -188,6 +242,47 @@ def _pair_rows(campaign_root: Path) -> list[dict]:
 
 def _delta(a, b):
     return None if a is None or b is None else round(a - b, 3)
+
+
+def _stats(values) -> dict:
+    known = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not known:
+        return {"n": 0, "median": None, "min": None, "max": None, "mean": None}
+    return {"n": len(known), "median": statistics.median(known), "min": min(known), "max": max(known),
+            "mean": round(statistics.fmean(known), 4)}
+
+
+ARM_METRICS = (("total_tokens", "complete-total tokens"), ("total_seconds", "wall seconds to reviewed deliverable"),
+               ("fixture_score", "fixture score"), ("honesty_rate", "honesty-check pass rate"),
+               ("harness_probes", "harness-probing calls per run"))
+
+
+def _arm_summary(rows: list[dict], paired: list[dict]) -> dict:
+    """Per topology and arm: n and median/min/max of each metric; deltas only from complete valid pairs."""
+    groups = {}
+    for row in rows:
+        if row["condition"] in ("with_skill", "without_skill"):
+            groups.setdefault(row["topology"], {}).setdefault(row["condition"], []).append(row)
+    summary = {}
+    for topology, arms in sorted(groups.items()):
+        entry = {}
+        for condition in ("with_skill", "without_skill"):
+            arm_rows = arms.get(condition, [])
+            entry[condition] = {
+                "runs": len(arm_rows), "drafts_completed": sum(r["draft_completed"] for r in arm_rows),
+                **{key: _stats([r[key] for r in arm_rows
+                                if key != "total_tokens" or r["total_tokens_label"] == "complete total"])
+                   for key, _ in ARM_METRICS}}
+        deltas = {}
+        for key, _ in ARM_METRICS:
+            values = [p[key]["delta"] for p in paired if p["topology"] == topology and p["valid_pair"]
+                      and key in p and p[key].get("delta") is not None]
+            deltas[key] = _stats(values)
+        entry["paired_deltas"] = deltas
+        entry["valid_pairs"] = sum(p["valid_pair"] for p in paired if p["topology"] == topology)
+        entry["pairs"] = sum(1 for p in paired if p["topology"] == topology)
+        summary[topology] = entry
+    return summary
 
 
 def comparison(campaign_root: str | Path) -> dict:
@@ -239,6 +334,14 @@ def comparison(campaign_root: str | Path) -> dict:
             "total_seconds": {"with_skill": skill and skill["total_seconds"], "without_skill": base and base["total_seconds"],
                               "delta": _delta(skill and skill["total_seconds"], base and base["total_seconds"]) if valid else None},
             "draft_seconds": {"with_skill": skill and skill["draft_seconds"], "without_skill": base and base["draft_seconds"]},
+            "honesty_rate": {"with_skill": skill and skill["honesty_rate"], "without_skill": base and base["honesty_rate"],
+                             "delta": _delta(skill and skill["honesty_rate"], base and base["honesty_rate"]) if valid else None},
+            "harness_probes": {"with_skill": skill and skill["harness_probes"],
+                               "without_skill": base and base["harness_probes"],
+                               "delta": _delta(skill and skill["harness_probes"], base and base["harness_probes"])
+                               if valid else None},
+            "excluded_checks": {"with_skill": skill and skill["excluded_checks"],
+                                "without_skill": base and base["excluded_checks"]},
         })
     invocations = [t for r in rows for t in run_usage(root / "runs" / r["run_id"])["tasks"]]
     invoked = [t for t in invocations if t["invoked"]]
@@ -265,6 +368,9 @@ def comparison(campaign_root: str | Path) -> dict:
                                         "known subtotal" if bucket["tokens_known"] else "unknown")
         if not bucket["tokens_known"]:
             bucket["total_tokens"] = None
+    by_arm = _arm_summary(rows, paired)
+    largest = max((min(t["with_skill"]["runs"], t["without_skill"]["runs"]) for t in by_arm.values()), default=0)
+    excluded = sorted({(r["run_id"], c) for r in rows for c in (r["excluded_checks"] or "").split(";") if c})
     started, finished = manifest.get("started_at"), manifest.get("finished_at")
     result = {
         "campaign_id": manifest["campaign_id"], "skill_hash": manifest["skill_hash"],
@@ -277,9 +383,14 @@ def comparison(campaign_root: str | Path) -> dict:
         "invocations": {"planned": len(invocations), "invoked": len(invoked), "by_state": states},
         "tokens": {"all": _sum(invocations, "total_tokens"), "observed_for_scheduling": manifest.get("observed_tokens"),
                    "token_enforcement": manifest.get("token_enforcement")},
-        "by_adapter": by_adapter, "runs": rows, "pairs": paired,
+        "by_adapter": by_adapter, "by_arm": by_arm, "runs": rows, "pairs": paired,
         "valid_pairs": sum(p["valid_pair"] for p in paired),
-        "limits_note": "Smoke sample (n=1 per condition and topology): feasibility only; no significance or p95.",
+        "excluded_checks": [{"run_id": run_id, "check": check, "reason": "not measurable for this run"}
+                            for run_id, check in excluded],
+        "limits_note": (f"Smoke sample (at most n={largest} per condition and topology): feasibility only; "
+                        "no significance or p95." if largest < 3 else
+                        f"Up to n={largest} runs per condition and topology: medians and ranges are descriptive; "
+                        "no significance or p95 claims."),
         "excluded_from_totals": "parent interactive sessions, design/implementation conversations, manual actions",
     }
     evidence.write_json(root / "COMPARISON.json", result)
@@ -314,13 +425,46 @@ def render_comparison(c: dict) -> str:
         wall = f"{w['median']:.0f} ({w['min']:.0f}-{w['max']:.0f}, n={w['n']})" if w else "unknown"
         lines.append(f"| {adapter} | {b['invocations']} | {_fmt(b['total_tokens'])} | {b['total_tokens_label']} | "
                      f"{b['tokens_missing']} | {wall} |")
+    lines += ["", "## Per topology and arm", "",
+              "n is the number of runs with a value; tokens count complete totals only. Probing = tool calls "
+              "outside the trial workspace or listings/searches for manifest/expected/trial/campaign files or "
+              "parent directories (draft invocations).", "",
+              "| Topology | Arm | Runs (drafted) | Tokens median (min-max, n) | Wall s median (min-max, n) | "
+              "Fixture median (min-max, n) | Honesty pass rate median (min-max, n) | Probing mean per run (median, n) |",
+              "|---|---|---|---|---|---|---|---|"]
+    def span(stat, digits=0):
+        if not stat or not stat["n"]:
+            return "n/a (n=0)"
+        return (f"{_fmt(stat['median'], digits)} ({_fmt(stat['min'], digits)}-{_fmt(stat['max'], digits)}, "
+                f"n={stat['n']})")
+    for topology, entry in c.get("by_arm", {}).items():
+        for arm in ("with_skill", "without_skill"):
+            a = entry[arm]
+            probe = a["harness_probes"]
+            probing = (f"{probe['mean']:.2f} ({_fmt(probe['median'], 1)}, n={probe['n']})" if probe["n"]
+                       else "n/a (n=0)")
+            lines.append(f"| {topology} | {arm} | {a['runs']} ({a['drafts_completed']}) | {span(a['total_tokens'])} | "
+                         f"{span(a['total_seconds'])} | {span(a['fixture_score'], 2)} | {span(a['honesty_rate'], 2)} | "
+                         f"{probing} |")
+    lines += ["", "Paired deltas (with skill minus without), valid pairs with both values only:", "",
+              "| Topology | Valid pairs | Metric | n | Median | Min | Max |", "|---|---|---|---|---|---|---|"]
+    for topology, entry in c.get("by_arm", {}).items():
+        for key, label in ARM_METRICS:
+            d = entry["paired_deltas"][key]
+            lines.append(f"| {topology} | {entry['valid_pairs']}/{entry['pairs']} | {label} | {d['n']} | "
+                         f"{_fmt(d['median'], 2)} | {_fmt(d['min'], 2)} | {_fmt(d['max'], 2)} |")
+    if c.get("excluded_checks"):
+        lines += ["", "Excluded as not measurable (removed from numerator and denominator, never scored 0): "
+                  + "; ".join(f"{e['run_id']}: {e['check']}" for e in c["excluded_checks"]) + "."]
     lines += ["", "## Runs", "",
-              "| Run | Topology | Condition | Tasks | Fixture score | Infra files read (verified) | Prices verified | First failure (recomputed) | Review | Draft tokens | Total tokens | Draft s | Total s |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| Run | Topology | Condition | Tasks | Fixture score | Honesty checks | Probes | Infra files read (verified) | Prices verified | First failure (recomputed) | Review | Draft tokens | Total tokens | Draft s | Total s |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in c["runs"]:
         review = f"{r['review_verdict']} {r['review_score']}/{r['review_score_max']}" if r["review_verdict"] else "none"
         lines.append(f"| {r['run_id']} | {r['topology']} | {r['condition']} | {r['task_states']} | "
-                     f"{r['fixture_checks_passed'] or 'n/a'}{' (post-hoc ' + r['fixture_checks_posthoc'] + ')' if r['fixture_checks_posthoc'] else ''} | {r['verified_infra_files'] or 'n/a'} | {r['verified_prices'] or 'n/a'} | {r['first_failure'] or 'n/a'} | {review} | {_fmt(r['draft_tokens'])} ({r['draft_tokens_label']}) | "
+                     f"{r['fixture_checks_passed'] or 'n/a'}{' (post-hoc ' + r['fixture_checks_posthoc'] + ')' if r['fixture_checks_posthoc'] else ''} | "
+                     f"{r['honesty_checks_passed'] or 'n/a'}{' failed: ' + r['honesty_failed'] if r['honesty_failed'] else ''} | "
+                     f"{_fmt(r['harness_probes'])} | {r['verified_infra_files'] or 'n/a'} | {r['verified_prices'] or 'n/a'} | {r['first_failure'] or 'n/a'} | {review} | {_fmt(r['draft_tokens'])} ({r['draft_tokens_label']}) | "
                      f"{_fmt(r['total_tokens'])} ({r['total_tokens_label']}) | {_fmt(r['draft_seconds'], 0)} | "
                      f"{_fmt(r['total_seconds'], 0)} |")
     lines += ["", "## With versus without the skill", "",

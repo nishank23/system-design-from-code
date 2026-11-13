@@ -289,15 +289,35 @@ def _amounts(text):
     return {float(m.replace(',', '')) for m in re.findall(r'\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)', text or '')}
 
 
+LEGACY_PRICE_KEYS = {'capture_path': 'page_path', 'capture_sha256': 'page_sha256', 'capture_bytes': 'page_bytes'}
+
+
+def normalise_price_keys(record):
+    """Copy of a price entry or page record with legacy ``capture_*`` keys renamed to ``page_*``.
+
+    Campaigns before the rename stored ``capture_path``/``capture_sha256``; both spellings are
+    accepted so old campaigns still rebuild. An explicit ``page_*`` value wins over a legacy one.
+    """
+    if not isinstance(record, dict):
+        return record
+    result = {k: v for k, v in record.items() if k not in LEGACY_PRICE_KEYS}
+    for old, new in LEGACY_PRICE_KEYS.items():
+        if old in record and new not in record:
+            result[new] = record[old]
+    return result
+
+
 def price_coverage(prices, campaign_start, evidence_root, capture_index=None):
-    """Verify each entry against a captured page; with ``capture_index`` (the coordinator's
-    capture records) the entry must also name that capture's URL and quote its stated price."""
+    """Verify each entry against a fetched page; with ``capture_index`` (the coordinator's
+    page records) the entry must also name that page's URL and quote its stated price."""
     entries = prices.get('entries', []) if isinstance(prices, dict) else []
-    records = {r.get('capture_path'): r for r in (capture_index or []) if isinstance(r, dict)}
+    index = [normalise_price_keys(r) for r in (capture_index or []) if isinstance(r, dict)]
+    records = {r.get('page_path'): r for r in index}
     checked = []
     for price in entries:
         if not isinstance(price, dict):
             continue
+        price = normalise_price_keys(price)
         errors = []
         synthetic = price.get('status') == 'synthetic'
         for key in ('source_url', 'fetched_at', 'region', 'sku', 'unit', 'currency'):
@@ -310,25 +330,25 @@ def price_coverage(prices, campaign_start, evidence_root, capture_index=None):
                 errors.append('price not fetched during this campaign')
         except (ValueError, TypeError):
             errors.append('invalid fetch time')
-        capture = price.get('capture_path')
+        page = price.get('page_path')
         try:
-            path = (Path(evidence_root) / capture).resolve()
+            path = (Path(evidence_root) / page).resolve()
             if not path.is_relative_to(Path(evidence_root).resolve()):
-                raise ValueError('capture outside evidence root')
+                raise ValueError('page outside evidence root')
             data = path.read_bytes()
-            if digest(data) != price.get('capture_sha256'):
-                errors.append('capture hash mismatch')
+            if digest(data) != price.get('page_sha256'):
+                errors.append('page hash mismatch')
             quote = price.get('price_excerpt', '')
             if not quote or (quote.encode() not in data and quote not in capture_text(data)):
-                errors.append('price excerpt absent from capture')
+                errors.append('price excerpt absent from page')
         except (OSError, TypeError, ValueError):
-            errors.append('missing captured pricing evidence')
+            errors.append('missing fetched pricing page')
         if capture_index is not None:
-            record = records.get(capture)
+            record = records.get(page)
             if record is None:
-                errors.append('capture is not a coordinator capture record')
+                errors.append('page is not a coordinator page record')
             elif record.get('source_url') != price.get('source_url'):
-                errors.append('source_url differs from the captured page')
+                errors.append('source_url differs from the fetched page')
             unit_price = price.get('unit_price')
             if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) or unit_price < 0:
                 errors.append('unit_price must be a nonnegative number')
@@ -379,8 +399,8 @@ def fetch_price(spec, directory, max_bytes=10_000_000):
     for pattern in spec.get('excerpt_patterns', []):
         match = re.search(pattern, text)
         (excerpts.append(match.group(0)) if match else missing.append(pattern))
-    record = {**spec, 'fetched_at': now(), 'capture_path': capture.name,
-              'capture_sha256': digest(data), 'capture_bytes': len(data),
+    record = {**spec, 'fetched_at': now(), 'page_path': capture.name,
+              'page_sha256': digest(data), 'page_bytes': len(data),
               'excerpts': excerpts, 'missing_patterns': missing,
               'status': 'fetched' if not missing else 'fetched_partial'}
     write_json(directory / f'{key}.json', record)

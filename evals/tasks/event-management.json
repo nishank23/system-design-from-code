@@ -2,6 +2,9 @@
   "schema_version": 1,
   "id": "event-management-real-v1",
   "case": "event-management",
+  "measurements_available": false,
+  "measurements_basis": "source snapshot has no traffic metrics, logs or analytics exports (checked 2026-11-13)",
+  "spend_provided": false,
   "prompt": "We need a scaling plan for our event management and ticketing app in this repository. Read the repository, including all of its infrastructure and deployment code. Establish our traffic and data numbers, work out what breaks at 1x, 10x and 100x of current load, use current prices, and give a step-by-step plan with the cost of each step. Tailor the recommendations to our actual infrastructure and project.",
   "prices": [
     {

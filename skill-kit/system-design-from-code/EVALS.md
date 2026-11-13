@@ -84,6 +84,29 @@ Campaigns `agy2-*-20261112` (local). Antigravity `gemini-3.8-flash-high` drafts,
 - 4 of 5 skill attempts probed outside their workspace (0 of 3 baselines); the runner/evaluation references appear to prime this. SKILL.md now has a trial guard (untested).
 - Antigravity read_file returns only a size summary, so its reads are unverifiable in both arms.
 
+## Harness moved out of the skill (2026-11-13)
+
+The runner, adapters, scoring and the evaluation/orchestration/reporting notes now live in `evals/harness/` (`run_agents.py`, `scale_agents/`, `EVALUATION.md`, `ORCHESTRATION.md`, `REPORTING.md`). `copy_skill` and `install` copy only `system-design-from-code/`, so with-skill trials no longer carry harness code or notes that prime probing. A test fails if the copied package names eval, campaign, trial, manifest, expected, runner, capture, score or an agent CLI (currently an expected failure until `SKILL.md` and the remaining references are cleaned).
+
+What changed in measurement:
+
+- Output contract: seven artifacts (adds `deployment.json`); `prices.json` entries use `page_path`/`page_sha256` (old `capture_*` campaigns still rebuild).
+- Honesty checks without an expected answer, scored for every task in `honesty.json`: `traffic_provenance_honest`, `deployment_honest`, `coverage_claim_honest`, `plan_reaches_100x`, `multiplier_meaningful`. Task files declare `measurements_available` (request-api true: `ops/metrics/2026-10-peak.json`; the three real projects false: their snapshots have no traffic metrics or logs) and `spend_provided` (false everywhere).
+- Antigravity reads are unverifiable (`read_file` returns only a size summary); its `stage1_infra_files_read` is excluded as not measurable instead of scoring about 0 in both arms.
+- Harness probing per run (outside-workspace calls plus listings/searches for manifest/expected/trial/campaign files or parent directories), reported per invocation in `USAGE.md` and as a mean per run for each arm in `COMPARISON.md`.
+- `--repeats 3` gives three pairs per adapter with the leading arm alternating; `COMPARISON.md` reports per topology and arm n and median/min/max of tokens, wall seconds, fixture score, honesty pass rate and probing, with paired deltas only from complete valid pairs.
+
+Commands (run from the repository root; not yet run, limits need approval):
+
+```bash
+python3 evals/harness/run_agents.py benchmark --repo evals/fixtures/request-api --task evals/tasks/request-api.json \
+  --models evals/models.smoke.json --agents codex,opencode,antigravity --no-team --repeats 3 \
+  --max-calls 36 --max-tokens 8000000 --call-timeout 900 --max-seconds 14400
+python3 evals/harness/run_agents.py benchmark --repo <path-to-LumaServices> --task evals/tasks/luma-services.json \
+  --models evals/models.smoke.json --agents antigravity --no-team --repeats 3 \
+  --max-calls 12 --max-tokens 8000000 --call-timeout 1500 --max-seconds 18000
+```
+
 ## Known gaps
 
 - Shiptrack rounds are batch-driven; the 2026-11-12 smoke adds one synthetic request-driven Terraform fixture (n=1). No real request-driven repo tested yet.

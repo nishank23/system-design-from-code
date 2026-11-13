@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-MODULE_PATH = Path(__file__).resolve().parents[2] / "system-design-from-code/scripts/scale_agents/adapters.py"
+MODULE_PATH = Path(__file__).resolve().parents[2] / "evals/harness/scale_agents/adapters.py"
 SPEC = importlib.util.spec_from_file_location("scale_agent_adapters_test", MODULE_PATH)
 adapters = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(adapters)
