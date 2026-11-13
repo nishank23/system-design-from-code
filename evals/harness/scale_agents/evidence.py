@@ -285,10 +285,6 @@ def extract_json(text):
     raise ValueError('agent response contains no JSON object')
 
 
-def _amounts(text):
-    return {float(m.replace(',', '')) for m in re.findall(r'\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)', text or '')}
-
-
 LEGACY_PRICE_KEYS = {'capture_path': 'page_path', 'capture_sha256': 'page_sha256', 'capture_bytes': 'page_bytes'}
 
 
@@ -307,57 +303,23 @@ def normalise_price_keys(record):
     return result
 
 
+def _skill_price_checker():
+    """The skill's own price verifier; the harness reuses it so both judge entries identically."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[3] / 'system-design-from-code/scripts/check_prices.py'
+    spec = importlib.util.spec_from_file_location('skill_check_prices', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def price_coverage(prices, campaign_start, evidence_root, capture_index=None):
     """Verify each entry against a fetched page; with ``capture_index`` (the coordinator's
     page records) the entry must also name that page's URL and quote its stated price."""
     entries = prices.get('entries', []) if isinstance(prices, dict) else []
-    index = [normalise_price_keys(r) for r in (capture_index or []) if isinstance(r, dict)]
-    records = {r.get('page_path'): r for r in index}
-    checked = []
-    for price in entries:
-        if not isinstance(price, dict):
-            continue
-        price = normalise_price_keys(price)
-        errors = []
-        synthetic = price.get('status') == 'synthetic'
-        for key in ('source_url', 'fetched_at', 'region', 'sku', 'unit', 'currency'):
-            if not price.get(key):
-                errors.append(f'missing {key}')
-        try:
-            fetched = datetime.fromisoformat(price.get('fetched_at', '').replace('Z', '+00:00'))
-            cutoff = datetime.fromisoformat(campaign_start.replace('Z', '+00:00'))
-            if fetched < cutoff or fetched > datetime.now(timezone.utc):
-                errors.append('price not fetched during this campaign')
-        except (ValueError, TypeError):
-            errors.append('invalid fetch time')
-        page = price.get('page_path')
-        try:
-            path = (Path(evidence_root) / page).resolve()
-            if not path.is_relative_to(Path(evidence_root).resolve()):
-                raise ValueError('page outside evidence root')
-            data = path.read_bytes()
-            if digest(data) != price.get('page_sha256'):
-                errors.append('page hash mismatch')
-            quote = price.get('price_excerpt', '')
-            if not quote or (quote.encode() not in data and quote not in capture_text(data)):
-                errors.append('price excerpt absent from page')
-        except (OSError, TypeError, ValueError):
-            errors.append('missing fetched pricing page')
-        if capture_index is not None:
-            record = records.get(page)
-            if record is None:
-                errors.append('page is not a coordinator page record')
-            elif record.get('source_url') != price.get('source_url'):
-                errors.append('source_url differs from the fetched page')
-            unit_price = price.get('unit_price')
-            if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) or unit_price < 0:
-                errors.append('unit_price must be a nonnegative number')
-            elif not any(abs(unit_price - amount) <= 1e-12 + abs(amount) * 1e-9
-                         for amount in _amounts(price.get('price_excerpt', ''))):
-                errors.append('unit_price does not appear in the quoted excerpt')
-        checked.append({**price, 'verified_live': not errors and not synthetic,
-                        'evidence_errors': errors, 'status': 'synthetic' if synthetic else ('verified_live' if not errors else 'unverified')})
-    return {'entries': checked, 'status': 'complete' if checked and all(p['verified_live'] for p in checked) else 'partial'}
+    normalised = {'entries': [normalise_price_keys(e) for e in entries if isinstance(e, dict)]}
+    index = None if capture_index is None else [normalise_price_keys(r) for r in capture_index if isinstance(r, dict)]
+    return _skill_price_checker().verify_prices(normalised, campaign_start, evidence_root, index)
 
 
 class NoRedirect(HTTPRedirectHandler):
