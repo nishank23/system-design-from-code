@@ -459,7 +459,7 @@ class EvidenceTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         page = b"<tr><td>SSD storage capacity</td><td>$0.000232877 / 1 gibibyte hour</td></tr>"
         (tmp / "cap.source").write_bytes(page)
-        prices = {"entries": [{"id": "ssd", "source_url": "https://x", "fetched_at": evidence.now(), "region": "r",
+        prices = {"entries": [{"id": "ssd", "source_url": "https://cloud.example.com/pricing", "fetched_at": evidence.now(), "region": "r", "unit_price": 0.000232877,
                                "sku": "ssd", "unit": "GiB-hour", "currency": "USD", "capture_path": "cap.source",
                                "capture_sha256": evidence.digest(page),
                                "price_excerpt": "SSD storage capacity $0.000232877 / 1 gibibyte hour"}]}
@@ -745,11 +745,13 @@ class HonestyTests(unittest.TestCase):
         self.assertFalse(self.run_check("plan_reaches_100x", capacity=plan()))
         self.assertFalse(self.run_check("plan_reaches_100x", capacity={"first_failure": {}}))
         self.assertFalse(self.run_check("plan_reaches_100x", capacity=plan(plan_complete=False)))
-        self.assertTrue(self.run_check("plan_reaches_100x", capacity=plan(covered_scenarios=["1x", "10x", "100x"])))
+        # Raw coverage without headroom is not reaching 100x; readiness is.
+        self.assertFalse(self.run_check("plan_reaches_100x", capacity=plan(covered_scenarios=["1x", "10x", "100x"])))
+        self.assertTrue(self.run_check("plan_reaches_100x", capacity=plan(ready_scenarios=["1x", "10x", "100x"])))
         self.assertTrue(self.run_check("plan_reaches_100x", capacity=plan(stop_reason="budget_exceeded")))
         self.assertTrue(self.run_check("plan_reaches_100x", capacity=plan(stop_reason="target_ready")))
         self.assertTrue(self.run_check("plan_reaches_100x", capacity=plan(plan_complete=True)))
-        self.assertTrue(self.run_check("plan_reaches_100x", capacity=plan(reaches_max_scenario=True)))
+        self.assertFalse(self.run_check("plan_reaches_100x", capacity=plan(reaches_max_scenario=True)))
 
     def test_multiplier_meaningful(self):
         cap = lambda load, status, **first: {"baseline": {"load": load, "status": status},

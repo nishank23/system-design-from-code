@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import html
 import json
+import math
 import re
 import sys
 from datetime import datetime, timezone
@@ -66,17 +67,20 @@ def _check_entry(price, since, pages_root, records):
             errors.append("price excerpt absent from saved page")
     except (OSError, TypeError, ValueError):
         errors.append("missing saved pricing page")
+    if not re.match(r"https?://[^\s/]+\.[^\s]+$", str(price.get("source_url") or "")):
+        errors.append("source_url is not an http(s) URL")
+    unit_price = price.get("unit_price")
+    if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) \
+            or not math.isfinite(unit_price) or unit_price < 0:
+        errors.append("unit_price must be a finite nonnegative number")
+    elif not any(abs(unit_price - a) <= 1e-12 + abs(a) * 1e-9 for a in _amounts(price.get("price_excerpt", ""))):
+        errors.append("unit_price does not appear in the quoted excerpt")
     if records is not None:
         record = records.get(page)
         if record is None:
             errors.append("page is not in the page index")
         elif record.get("source_url") != price.get("source_url"):
             errors.append("source_url differs from the saved page")
-        unit_price = price.get("unit_price")
-        if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) or unit_price < 0:
-            errors.append("unit_price must be a nonnegative number")
-        elif not any(abs(unit_price - a) <= 1e-12 + abs(a) * 1e-9 for a in _amounts(price.get("price_excerpt", ""))):
-            errors.append("unit_price does not appear in the quoted excerpt")
     return errors
 
 

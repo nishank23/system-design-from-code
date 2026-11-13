@@ -71,16 +71,33 @@ def citation_error(repo, cite):
     return None
 
 
-def check_citations(repo, model):
+def check_citations(repo, model, where="model.json"):
     failures = []
     for c in model.get("components", []):
         name = c.get("name", "?")
         if not c.get("evidence"):
-            failures.append(f"model.json component '{name}' has no evidence citation")
+            failures.append(f"{where} component '{name}' has no evidence citation")
         for cite in c.get("evidence") or []:
             error = citation_error(repo, cite)
             if error:
-                failures.append(f"model.json component '{name}': {error}")
+                failures.append(f"{where} component '{name}': {error}")
+    return failures
+
+
+def check_steps(repo, plan):
+    """Components a step adds or edits keep citations; unsupported ones belong in a conditional step."""
+    failures = []
+    for i, step in enumerate(plan.get("steps", []), 1):
+        if not isinstance(step, dict):
+            continue
+        conditional = step.get("status") == "conditional"
+        added = [c for c in step.get("add_components") or [] if isinstance(c, dict)]
+        if not conditional:
+            failures += check_citations(repo, {"components": added}, f"plan.json step {i} add_components")
+        failures += check_contention({"components": added}, f"plan.json step {i} add_components")
+        for name, fields in (step.get("changes") or {}).items():
+            if isinstance(fields, dict) and "evidence" in fields and not fields["evidence"]:
+                failures.append(f"plan.json step {i} removes the evidence of '{name}'")
     return failures
 
 
@@ -106,16 +123,29 @@ def check_traffic(repo, model, docs):
             failures.append(f"model.json {label} status '{status}' is not one of {PROVENANCE}")
         if status == "measured" and not source_resolves(repo, item.get("source")):
             failures.append(f"model.json {label} is measured but source is not a repo path or http(s) URL")
-    if any(item.get("status") == "measured" for _, item in inputs):
-        return failures
+    measured = [item for _, item in inputs if item.get("status") == "measured"]
+    tokens = set()
+    for item in measured:
+        for value in (item.get("name"), item.get("source")):
+            if value:
+                tokens.add(str(value).lower())
+                tokens.add(Path(CITATION.sub(r"\1", str(value))).name.lower())
     for name, text in docs.items():
         for n, line in enumerate(text.splitlines(), 1):
-            if TRAFFIC_CLAIM.search(line) and not QUALIFIER.search(line):
-                failures.append(f"{name}:{n} describes traffic as measured but no model input is measured")
+            low = line.lower()
+            if TRAFFIC_CLAIM.search(line) and not QUALIFIER.search(line) and not any(t and t in low for t in tokens):
+                failures.append(f"{name}:{n} describes traffic as measured without naming a measured input or its source")
     return failures
 
 
-def check_deployment(repo, deployment, plan, model):
+def external_evidence(out, ref):
+    ref = str(ref or "")
+    if re.match(r"https?://\S+$", ref) or ref.lower().startswith("user:"):
+        return True
+    return resolve(out, ref) is not None
+
+
+def check_deployment(repo, out, deployment, plan, model):
     if deployment is None:
         return ["deployment.json is missing"]
     failures = []
@@ -129,8 +159,12 @@ def check_deployment(repo, deployment, plan, model):
         evidence = verified.get("evidence") or []
         if not evidence:
             failures.append("deployment.json verified without evidence")
-        elif all(repo_file(repo, e) for e in evidence):
-            failures.append("deployment.json verified evidence is only repo config (configured intent, not a live deployment)")
+        elif not any(external_evidence(out, e) for e in evidence):
+            failures.append("deployment.json verified evidence has no URL, 'user:' statement or saved output file "
+                            "(repo config shows configured intent, not a live deployment)")
+        for e in evidence:
+            if not repo_file(repo, e) and not external_evidence(out, e):
+                failures.append(f"deployment.json verified evidence '{e}' does not resolve")
     spend = deployment.get("current_monthly_spend_usd")
     status = deployment.get("spend_status") or "unknown"
     if status not in ("unknown", "user-provided", "measured"):
@@ -154,7 +188,8 @@ def discover_infra(repo, out):
     for directory, dirs, names in os.walk(repo):
         here = Path(directory)
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (here / d).is_symlink()
-                         and (here / d).resolve() != out and not (here / d / "pyvenv.cfg").exists())
+                         and (here / d).resolve() != out and not (here / d / "pyvenv.cfg").exists()
+                         and not d.startswith(".scale-plan") and not (here / d / "checks.json").exists())
         for name in sorted(names):
             path = here / name
             rel = path.relative_to(repo)
@@ -221,11 +256,15 @@ def check_coverage(repo, out, coverage, report):
 def check_plan(model, plan):
     failures = []
     for i, step in enumerate(plan.get("steps", []), 1):
-        if step.get("status") == "conditional" and not step.get("condition"):
+        if isinstance(step, dict) and step.get("status") == "conditional" and not step.get("condition"):
             failures.append(f"plan.json step {i} is conditional without a condition")
     try:
+        if not plan.get("steps"):
+            initial = capacity_calc.analyze(model)
+            if all(s["ready"] for s in initial["scenarios"]):
+                return failures, {"plan_complete": True, "stop_reason": "already_ready"}
         result = capacity_calc.analyze(model, plan)["plan"]
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return failures + [f"capacity_calc rejected model/plan: {exc}"], {}
     complete = result.get("plan_complete")
     if complete is None:  # older calculator: infer from the stop reason and last scenario
@@ -236,8 +275,8 @@ def check_plan(model, plan):
     return failures, {"plan_complete": complete, "stop_reason": result.get("stop_reason")}
 
 
-def check_contention(model):
-    return [f"model.json concurrency component '{c.get('name', '?')}' is not measured and has no verify_with load test"
+def check_contention(model, where="model.json"):
+    return [f"{where} concurrency component '{c.get('name', '?')}' is not measured and has no verify_with load test"
             for c in model.get("components", [])
             if c.get("type") == "concurrency" and c.get("basis") != "measured" and not c.get("verify_with")]
 
@@ -283,16 +322,22 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2
-    model, plan = art["model.json"] or {}, art["plan.json"] or {}
-    failures = [f"{n} is missing" for n in ("model.json", "plan.json", "REPORT.md") if art[n] is None]
+    failures = [f"{n} is missing" for n in ("model.json", "plan.json", "REPORT.md", "architecture.md",
+                                              "prices.json") if art[n] is None]
+    failures += [f"{n} must be a JSON object" for n in ("model.json", "plan.json", "deployment.json",
+                                                         "infra-coverage.json", "prices.json")
+                 if art[n] is not None and not isinstance(art[n], dict)]
+    model = art["model.json"] if isinstance(art["model.json"], dict) else {}
+    plan = art["plan.json"] if isinstance(art["plan.json"], dict) else {}
     docs = {n: art[n] for n in ("REPORT.md", "architecture.md") if art[n]}
     failures += check_citations(repo, model)
     failures += check_traffic(repo, model, docs)
-    failures += check_deployment(repo, art["deployment.json"], plan, model)
+    failures += check_steps(repo, plan)
+    failures += check_deployment(repo, out, art["deployment.json"], plan, model)
     coverage_failures, computed_coverage = check_coverage(repo, out, art["infra-coverage.json"],
                                                           art["REPORT.md"] or "")
     failures += coverage_failures
-    plan_failures, computed_plan = check_plan(model, plan) if model and plan else ([], {})
+    plan_failures, computed_plan = check_plan(model, plan)
     failures += plan_failures + check_contention(model)
     cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
     failures += cost_failures

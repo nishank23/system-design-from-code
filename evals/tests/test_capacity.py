@@ -383,5 +383,20 @@ class CapacityTests(unittest.TestCase):
             self.assertNotIn("Traceback", run.stderr)
 
 
+class DataScenarioCompletenessTests(unittest.TestCase):
+    def test_plan_complete_requires_every_scenario_ready(self):
+        m = {"baseline": {"load": 10, "load_unit": "rps", "data_gb": 10, "status": "assumed"},
+             "scenarios": [1, {"name": "traffic 100x", "load_factor": 100},
+                           {"name": "data 100x", "load_factor": 1, "data_factor": 100}],
+             "components": [{"name": "api", "type": "throughput", "per_request": 1, "limit": 100},
+                            {"name": "disk", "type": "storage", "per_gb": 1, "limit": 1000}]}
+        p = {"steps": [{"title": "Scale API", "changes": {"api": {"limit": 10000}},
+                        "monthly_cost_delta_usd": None, "cost_status": "unknown"}]}
+        self.assertFalse(capacity.analyze(m, p)["plan"]["plan_complete"])
+        p["steps"].append({"title": "Grow disk", "changes": {"disk": {"limit": 10000}},
+                           "monthly_cost_delta_usd": None, "cost_status": "unknown"})
+        self.assertTrue(capacity.analyze(m, p)["plan"]["plan_complete"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -66,4 +66,4 @@ Steps accumulate in order: `changes` overrides fields, `add_components` adds, `r
 - `"status": "conditional"` plus a non-empty `condition` (the evidence that triggers or confirms it) marks a step resting on missing evidence; it still applies.
 - Unknown baseline spend never stops a plan (`budget_status: unknown`).
 - Early stops are only `target_ready`, `budget_exceeded` or `baseline_over_budget`; otherwise `steps_exhausted`.
-- `plan_complete` is true on those stops, or when the final state covers `max_scenario` with headroom. Otherwise add steps, conditional when evidence is missing.
+- `plan_complete` is true on those stops, or when every scenario has headroom in the final state. Otherwise add steps, conditional when evidence is missing.

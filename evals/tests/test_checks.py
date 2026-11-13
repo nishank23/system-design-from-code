@@ -126,8 +126,13 @@ class ArtifactChecks(unittest.TestCase):
 
     def test_measured_input_allows_claim(self):
         self.model["baseline"].update(status="measured", source="app.py:1")
-        self.ws.art["REPORT.md"] += "Current traffic peaks at 40 rps.\n"
+        self.ws.art["REPORT.md"] += "Current traffic peaks at 40 rps (app.py).\n"
         self.assertEqual(self.ws.run()[0], 0)
+
+    def test_measured_claim_must_name_a_measured_source(self):
+        self.model["baseline"].update(status="measured", source="app.py:1")
+        self.ws.art["REPORT.md"] += "Current traffic peaks at 40 rps.\n"
+        self.assertFails("without naming a measured input")
 
     def test_measured_without_source(self):
         self.model["baseline"].update(status="measured", source="dashboard")
@@ -143,7 +148,11 @@ class ArtifactChecks(unittest.TestCase):
 
     def test_verified_by_repo_config_only(self):
         self.dep["verified"] = {"status": "verified", "evidence": ["infra/main.tf:1"]}
-        self.assertFails("only repo config")
+        self.assertFails("configured intent")
+
+    def test_verified_by_unresolvable_evidence(self):
+        self.dep["verified"] = {"status": "verified", "evidence": ["invented-console-export.txt"]}
+        self.assertFails("does not resolve")
 
     def test_verified_with_external_evidence(self):
         self.dep["verified"] = {"status": "verified", "evidence": ["https://console.example.com/svc"]}
@@ -192,6 +201,29 @@ class ArtifactChecks(unittest.TestCase):
         (self.ws.repo / "node_modules/x").mkdir(parents=True)
         (self.ws.repo / "node_modules/x/Dockerfile").write_text("FROM x\n")
         self.assertEqual(self.ws.run()[0], 0)
+
+    def test_empty_plan_still_validates_model(self):
+        self.ws.art["model.json"] = {"baseline": {"status": "assumed"}}
+        self.ws.art["plan.json"] = {}
+        self.assertFails("capacity_calc rejected")
+
+    def test_no_steps_needed_when_already_ready(self):
+        self.model["components"][0]["limit"] = 10000
+        self.ws.art["plan.json"] = {"steps": []}
+        self.assertEqual(self.ws.run()[0], 0)
+
+    def test_step_adding_uncited_component(self):
+        self.plan["steps"][0]["add_components"] = [{"name": "cache", "type": "throughput", "per_request": 1,
+                                                    "limit": 5000}]
+        self.assertFails("add_components component 'cache' has no evidence citation")
+        self.plan["steps"][0].update(status="conditional", condition="cache hit rate measured above 80%")
+        self.assertEqual(self.ws.failures("has no evidence citation")[1], [])
+
+    def test_step_adding_unverified_concurrency(self):
+        self.plan["steps"][0].update(status="conditional", condition="pool test")
+        self.plan["steps"][0]["add_components"] = [{"name": "pool", "type": "concurrency", "per_request": 1,
+                                                    "hold_ms": 10, "limit": 500, "basis": "theoretical"}]
+        self.assertFails("step 1 add_components concurrency component 'pool' is not measured")
 
     def test_incomplete_plan(self):
         result = {"plan": {"plan_complete": False, "stop_reason": "steps_exhausted"}}
@@ -257,6 +289,13 @@ class PriceChecks(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["entries"][0]["status"], "verified_live")
+
+    def test_negative_or_missing_price_never_verified(self):
+        for bad in ({"unit_price": -10.0}, {"unit_price": None}, {"unit_price": float("inf")}, {"unit_price": 99.0}):
+            self.assertFalse(self.verify(**bad)["entries"][0]["verified_live"], bad)
+
+    def test_invalid_source_url_never_verified(self):
+        self.assertFalse(self.verify(source_url="not a url")["entries"][0]["verified_live"])
 
     def test_excerpt_from_visible_text(self):
         self.assertEqual(self.verify(price_excerpt="Standard tier: $10.00 per month")["status"], "complete")

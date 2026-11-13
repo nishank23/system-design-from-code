@@ -462,7 +462,8 @@ def _plan_result(model, plan, scenarios):
     final = state()
     biggest = max(scenarios, key=lambda s: (s["load_factor"], s["data_factor"]))["name"]
     outcome = next(s for s in final["scenarios"] if s["name"] == biggest)
-    complete = stop in COMPLETE_STOPS or (outcome["covered"] and outcome["ready"])
+    # Every scenario, not only the largest load factor: independent data scenarios can fail on their own.
+    complete = stop in COMPLETE_STOPS or all(s["ready"] for s in final["scenarios"])
     if not complete:
         warnings.append(f"Plan ends before {biggest}; add steps, marked conditional when evidence is missing.")
     return {"initial": initial, "steps": applied, "applied_step_count": len(applied),
