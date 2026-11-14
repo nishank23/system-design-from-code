@@ -24,12 +24,22 @@ Read when writing `model.json` or `plan.json`.
 | `throughput` (rate limits, job budgets, daily caps) | `load * per_request` | `break_load` |
 | `concurrency` (pools, workers) | `arrivals/s * per_request * hold_ms / 1000` | `break_arrival_rate` |
 | `storage` | `data_gb * per_gb` | `break_data_gb` |
+| `memory` (MB on one instance) | `arrivals/s * hold_ms / 1000 * per_request_mb / instances` | `break_arrival_rate` |
+| `cache` (a rate limit behind a cache) | `load * per_request * (1 - hit_ratio)` | `break_load` |
 
 `per_request` (alias `per_unit`) is mix-weighted: used by 5% of requests means `0.05`.
 
-**Baseline.** `status`: `measured`, `user-provided`, `documented`, `assumed` or `unknown` (missing: `unknown`); `measured` requires `source`. `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
+**Memory.** `limit` is the MB one instance can give to requests (instance memory minus idle footprint); `per_request_mb` is the MB one in-flight request holds for `hold_ms`; `instances` (default 1) shares the in-flight requests evenly. Arrival-rate rules are the same as for `concurrency`.
 
-**Component evidence.** Optional `evidence` (`"path:line"` or `"path:start-end"` strings), `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row.
+**Cache.** `limit` is the downstream limit and `hit_ratio` (0 to 1) the share of requests that never reach it; `1` means no downstream demand. A hit ratio is `assumed` unless measured, and a cold or flushed cache sends the full load downstream: model that case with `hit_ratio: 0`. For a pool behind a cache, use `concurrency` and fold the miss ratio into `per_request`.
+
+**Curve.** Optional on any component: `"curve": { "by": "data_gb", "exponent": 1 }` multiplies demand by `data_factor ** exponent` (`"by": "load"` uses `load_factor`), so the per-unit fields are the values at baseline. Example: a query that scans a growing table costs `per_request` now and 10x that at 10x data, so 10x load and data is 100x demand. `exponent` is 0 or more (0 is linear); the baseline value of `by` must be positive. `break_multiplier` and first failure solve `multiplier ** (1 + exponent)`, assuming load and data grow together. The absolute break point solves a curve on the component's own driver and holds the other driver at baseline.
+
+**Baseline.** Set `status` and `source`. `status`: `measured`, `user-provided`, `documented`, `assumed` or `unknown` (missing: `unknown`); `measured` requires `source`. `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
+
+**Users.** Optional `baseline.users`: `{ "active_users": 21600, "requests_per_user_per_day": 10, "peak_to_average": 2, "status": "measured", "source": "ops/analytics.csv:4" }`. Peak load in rps = `active_users * requests_per_user_per_day / 86400 * peak_to_average`; omit `load`, or give one within 1% of it (anything else is rejected). The model must be per second, not batch. `status` and `source` follow the baseline rules. `peak_to_average` (at least 1) is `assumed` unless `peak_to_average_status` says otherwise, and the derived load takes the weaker of the two statuses, so an assumed ratio makes the baseline `assumed`. Every component row and `first_failure` then report `break_users` = `active_users * break_multiplier`, which assumes users, load and data grow together.
+
+**Component evidence.** Optional `evidence` (`"path:line"` or `"path:start-end"` strings), `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row. Contention limits (pools, workers, locks, concurrency) derived from configuration are `"basis": "theoretical"`; `verify_with` names the load test that would confirm each.
 
 **Rules.**
 - Use per-second arrival rates for concurrency math; never substitute records per run for arrivals per second.
@@ -37,9 +47,27 @@ Read when writing `model.json` or `plan.json`.
 - Separate traffic and storage scenario factors when appropriate (`{"name": "more data", "load_factor": 1, "data_factor": 10}`); disclose a shared linear multiplier when used.
 - Zero modelled demand means no demand in that scenario, not unlimited capacity.
 
-**First failure** ranks by the load at which each component breaks (`first_failure.break_load`), matching multiplier order when load > 0. With load 0, throughput and per-second concurrency rank by absolute break point; read storage from its rows.
+**First failure** ranks by the load at which each component breaks (`first_failure.break_load`), matching multiplier order when load > 0. With load 0, throughput, cache and per-second concurrency or memory rank by absolute break point; read storage from its rows.
 
 **Batch systems.** Load unit is records per run (`"load_kind": "batch"`); limits are per run or per day. A 540 s job budget at `per_unit: 3.0` s per record breaks at 180 records per run. Concurrency needs `baseline.execution_rate_per_second` and `execution_rate_source`.
+
+## Usage costs
+
+Optional `usage_costs` price what grows with load. Plan step deltas stay fixed monthly amounts and are never mixed with them.
+
+```json
+"usage_costs": [
+  { "name": "function invocations", "price_ref": "fn-per-million", "per_request": 0.000001, "free_units_per_month": 2 },
+  { "name": "table storage", "price_ref": "table-gb-month", "per_gb": 1 }
+]
+```
+
+- Exactly one of `per_request` (alias `per_unit`: billed units per unit of load) or `per_gb` (billed units per GB of `data_gb`). `price_ref` is a `prices.json` `id`; its `unit_price` is per billed unit, and `free_units_per_month` (default 0) is in billed units. One rate per entry: tiers are not modelled.
+- Units per month = load per month x `per_request`, at 730 hours per month (`rate_basis` second x 2,628,000, minute x 43,800, hour x 730, day x 30.42). Batch models need `baseline.runs_per_month`. `load` is taken as the month's average, so a peak baseline overstates the cost. With `baseline.users`, units come from average load instead: `active_users * requests_per_user_per_day * 30.42` (730 / 24 days) x `per_request`; `peak_to_average` does not affect cost.
+- Cost = `max(0, units - free) x unit_price`. Every scenario row gets `usage_costs` and `monthly_usage_cost`, before and after each plan step.
+- Unknown is `null`, never 0: `baseline.status` `unknown`, no `runs_per_month`, rate basis or `data_gb`, or a missing or `null` price. A total is `null` when any entry is unknown or entries cite more than one currency.
+- Pass prices with `--prices <out>/prices.json` (or `analyze(model, plan, prices)`); without them every usage cost is unknown.
+- In a plan step, `usage_costs` replaces entries of the same name or adds new ones, and `remove_usage_costs` (names) deletes. Budget checks cover fixed cost only.
 
 ## plan.json
 
@@ -47,23 +75,24 @@ Costs come from `prices.json`; values below are placeholders.
 
 ```json
 {
-  "target": "100x",
+  "target": "100x", "currency": "USD",
   "steps": [
     { "title": "Run 4 app instances", "changes": { "gunicorn workers": { "limit": 16 } },
-      "monthly_cost_delta_usd": 30.0, "price_refs": ["ec2-t4g.medium"] },
+      "monthly_cost_delta": 30.0, "price_refs": ["ec2-t4g.medium"] },
     { "title": "Move payment calls to a queue", "status": "conditional",
       "condition": "payment latency dominates request time",
       "changes": { "gunicorn workers": { "hold_ms": 90 } },
       "add_components": [ { "name": "queue worker", "type": "throughput", "per_request": 0.05, "limit": 25 } ],
-      "monthly_cost_delta_usd": null, "cost_status": "unknown" }
+      "monthly_cost_delta": null, "cost_status": "unknown" }
   ]
 }
 ```
 
 Steps accumulate in order: `changes` overrides fields, `add_components` adds, `remove_components` (names) deletes.
 
+- `currency` (ISO code, default `USD`) is the currency of `monthly_cost_delta`, `baseline_monthly_cost` and `monthly_budget`, and must match every cited price; nothing is converted. Each `*_usd` name (`monthly_cost_delta_usd`, ...) is a legacy alias: a field given in both forms with different values is rejected, and USD results repeat each money key under its `*_usd` name.
 - Unknown cost: `null` with `"cost_status": "unknown"`; totals become unknown, never zero.
-- `"status": "conditional"` plus a non-empty `condition` (the evidence that triggers or confirms it) marks a step resting on missing evidence; it still applies.
+- `"status": "conditional"` plus a non-empty `condition` (the evidence that triggers or confirms it) marks a step resting on missing evidence; it still applies. Missing evidence never ends a plan: add such a step with `"monthly_cost_delta": null` and `"cost_status": "unknown"` when its cost is unknown too.
 - Unknown baseline spend never stops a plan (`budget_status: unknown`).
-- Early stops are only `target_ready`, `budget_exceeded` or `baseline_over_budget`; otherwise `steps_exhausted`.
+- Early stops are only `target_ready` (target met), `budget_exceeded` or `baseline_over_budget`; otherwise `steps_exhausted`.
 - `plan_complete` is true on those stops, or when every scenario has headroom in the final state. Otherwise add steps, conditional when evidence is missing.

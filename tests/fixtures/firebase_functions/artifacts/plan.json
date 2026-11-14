@@ -1,0 +1,9 @@
+{
+  "currency": "USD",
+  "target": "10x",
+  "steps": [
+    {"title": "Upgrade the SMS plan to 100 messages per second",
+     "changes": {"sms provider rate limit": {"limit": 100}},
+     "monthly_cost_delta": 25, "price_refs": ["sms-plan-pro"]}
+  ]
+}

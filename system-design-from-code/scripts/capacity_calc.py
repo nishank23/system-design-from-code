@@ -3,9 +3,9 @@
 
 Usage:
   capacity_calc.py model.json
-  capacity_calc.py model.json --plan plan.json --format json
+  capacity_calc.py model.json --plan plan.json --prices prices.json --format json
 
-The import API is analyze(model, plan=None). It returns JSON-serializable data
+The import API is analyze(model, plan=None, prices=None). It returns JSON-serializable data
 and raises ValueError for invalid inputs. Standard library only.
 """
 import argparse
@@ -14,13 +14,23 @@ import json
 import math
 import sys
 
-TYPES = ("throughput", "concurrency", "storage")
+TYPES = ("throughput", "concurrency", "storage", "memory", "cache")
+LOAD_TYPES = ("throughput", "cache")  # driven by baseline.load
+ARRIVAL_TYPES = ("concurrency", "memory")  # driven by arrivals/second and hold_ms
+CURVE_DRIVERS = ("load", "data_gb")
 SECOND_UNITS = ("rps", "requests/s", "requests/second", "requests per second")
 RATE_BASES = ("second", "minute", "hour", "day")
 BASELINE_STATUSES = ("measured", "user-provided", "documented", "assumed", "unknown")
 BASES = ("measured", "documented", "theoretical", "assumed")
 STEP_STATUSES = ("planned", "conditional")
 COMPLETE_STOPS = ("target_ready", "budget_exceeded", "baseline_over_budget")
+HOURS_PER_MONTH = 730  # billing convention used for usage costs
+# Money fields. Each also has a legacy "<name>_usd" form: accepted as input, and written to the
+# output next to the neutral key when the plan currency is USD.
+MONEY_KEYS = ("monthly_cost_delta", "cumulative_delta", "total_monthly_cost", "proposed_total_monthly_cost",
+              "baseline_monthly_cost", "monthly_budget")
+LOAD_PER_MONTH = {"second": HOURS_PER_MONTH * 3600, "minute": HOURS_PER_MONTH * 60, "hour": HOURS_PER_MONTH,
+                  "day": HOURS_PER_MONTH / 24}
 
 
 def fail(msg):
@@ -39,6 +49,30 @@ def _number(value, where, *, positive=False, allow_negative=False):
     if not allow_negative and (value < 0 or (positive and value == 0)):
         fail(f"{where} must be {'positive' if positive else 'nonnegative'}")
     return value
+
+
+def _power(base, exponent, where):
+    try:
+        return _number(float(base) ** float(exponent), where)
+    except OverflowError:
+        fail(f"{where} must be a finite number")
+
+
+def _money_field(obj, name, where=""):
+    """(value, key used) of a money field; the legacy *_usd form may not disagree with the neutral one."""
+    legacy = f"{name}_usd"
+    if name in obj and legacy in obj and obj[name] != obj[legacy]:
+        fail(f"{where}{name} and {legacy} conflict")
+    return (obj[name], name) if name in obj else (obj.get(legacy), legacy if legacy in obj else name)
+
+
+def _add_legacy_keys(value):
+    """Add the *_usd alias of every money key, throughout a USD plan result."""
+    if isinstance(value, dict):
+        value.update({f"{k}_usd": value[k] for k in MONEY_KEYS if k in value})
+        value = list(value.values())
+    for item in value if isinstance(value, list) else ():
+        _add_legacy_keys(item)
 
 
 def _text(value, where):
@@ -69,14 +103,26 @@ def validate_component(c, where):
         fail(f"{where} '{c['name']}': type must be one of {TYPES}")
     _number(c["limit"], f"{where} '{c['name']}'.limit", positive=True)
     normalize_per_unit(c)
-    field = "per_gb" if c["type"] == "storage" else "per_request"
+    field = {"storage": "per_gb", "memory": "per_request_mb"}.get(c["type"], "per_request")
     if field not in c:
         fail(f"{where} '{c['name']}': needs '{field}'")
     _number(c[field], f"{where} '{c['name']}'.{field}")
-    if c["type"] == "concurrency":
+    if c["type"] in ARRIVAL_TYPES:
         if "hold_ms" not in c:
-            fail(f"{where} '{c['name']}': concurrency needs 'hold_ms'")
+            fail(f"{where} '{c['name']}': {c['type']} needs 'hold_ms'")
         _number(c["hold_ms"], f"{where} '{c['name']}'.hold_ms")
+    if c["type"] == "memory" and "instances" in c:
+        _number(c["instances"], f"{where} '{c['name']}'.instances", positive=True)
+    if c["type"] == "cache":
+        if "hit_ratio" not in c:
+            fail(f"{where} '{c['name']}': cache needs 'hit_ratio'")
+        if _number(c["hit_ratio"], f"{where} '{c['name']}'.hit_ratio") > 1:
+            fail(f"{where} '{c['name']}'.hit_ratio must be at most 1")
+    if c.get("curve") is not None:
+        curve = c["curve"]
+        if not isinstance(curve, dict) or curve.get("by") not in CURVE_DRIVERS:
+            fail(f"{where} '{c['name']}'.curve needs 'by', one of {CURVE_DRIVERS}")
+        _number(curve.get("exponent"), f"{where} '{c['name']}'.curve.exponent")
     ev = c.get("evidence", [])
     if not isinstance(ev, list) or not all(isinstance(e, str) and e.strip() for e in ev):
         fail(f"{where} '{c['name']}'.evidence must be a list of 'path:line' strings")
@@ -84,6 +130,19 @@ def validate_component(c, where):
         fail(f"{where} '{c['name']}'.basis must be one of {BASES}")
     if c.get("verify_with") is not None and not isinstance(c["verify_with"], str):
         fail(f"{where} '{c['name']}'.verify_with must be a string")
+
+
+def validate_usage_cost(u, where):
+    if not isinstance(u, dict):
+        fail(f"{where} must be an object")
+    _text(u.get("name"), f"{where}.name")
+    _text(u.get("price_ref"), f"{where} '{u['name']}'.price_ref")
+    normalize_per_unit(u)
+    if ("per_request" in u) == ("per_gb" in u):
+        fail(f"{where} '{u['name']}': needs exactly one of 'per_request' or 'per_gb'")
+    field = "per_request" if "per_request" in u else "per_gb"
+    _number(u[field], f"{where} '{u['name']}'.{field}")
+    _number(u.get("free_units_per_month", 0), f"{where} '{u['name']}'.free_units_per_month")
 
 
 def _scenario(value, where):
@@ -114,11 +173,58 @@ def _target(value, scenarios):
     return _scenario(value, "target")
 
 
+def _users(base):
+    """Validate baseline.users, derive the peak per-second load from it and fill unset baseline fields."""
+    users = base["users"]
+    if not isinstance(users, dict):
+        fail("baseline.users must be an object")
+    for key in ("active_users", "requests_per_user_per_day", "peak_to_average"):
+        if key not in users:
+            fail(f"baseline.users needs '{key}'")
+        _number(users[key], f"baseline.users.{key}")
+    if users["peak_to_average"] < 1:
+        fail("baseline.users.peak_to_average must be at least 1")
+    # The peak ratio is assumed unless stated otherwise: a daily average is not a peak.
+    statuses = [users.setdefault("status", "unknown"), users.setdefault("peak_to_average_status", "assumed")]
+    if not all(isinstance(s, str) and s in BASELINE_STATUSES for s in statuses):
+        fail(f"baseline.users status and peak_to_average_status must be one of {BASELINE_STATUSES}")
+    if users.get("source") is not None and not isinstance(users["source"], str):
+        fail("baseline.users.source must be a string")
+    if users["status"] == "measured" and not (users.get("source") or "").strip():
+        fail("baseline.users.status 'measured' needs a non-empty baseline.users.source")
+    if base.get("load_kind", "rate") != "rate" or base.get("rate_basis", "second") != "second" \
+            or str(base.get("load_unit", "rps")).lower() not in SECOND_UNITS:
+        fail("baseline.users derives a per-second load; load_kind, rate_basis and load_unit must be per second")
+    peak = _number(users["active_users"] * users["requests_per_user_per_day"] / 86400 * users["peak_to_average"],
+                   "load derived from baseline.users")
+    # The derived load is only as good as its weakest input.
+    status = "unknown" if "unknown" in statuses else "assumed" if "assumed" in statuses else users["status"]
+    explicit = base.get("load", base.get("rps"))
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool):
+        if not math.isclose(explicit, peak, rel_tol=0.01):  # 1% leaves room for a rounded explicit load
+            fail(f"baseline load {explicit:g} conflicts with the {peak:.6g} rps derived from baseline.users")
+    elif explicit is None:
+        base["load"] = peak
+        if base.get("status", status) != status:
+            fail(f"baseline.status conflicts with baseline.users, whose derived load is '{status}'")
+    base.setdefault("status", status)
+    if base.get("source") is None and users.get("source"):
+        base["source"] = users["source"]
+    users.update(peak_load=peak, load_status=status)
+
+
+def _break_users(base, multiplier):
+    """Active users at a break point, assuming users, load and data grow together; None when undefined."""
+    return None if multiplier is None else _number(base["users"]["active_users"] * multiplier, "computed break users")
+
+
 def validate_model(model):
     """Validate and normalize a model in place (the legacy import contract)."""
     if not isinstance(model, dict):
         fail("model must be an object")
     base = model.get("baseline")
+    if isinstance(base, dict) and "users" in base:
+        _users(base)
     if not isinstance(base, dict) or not ("load" in base or "rps" in base):
         fail("model needs baseline.load (or baseline.rps)")
     if "rps" in base:
@@ -155,6 +261,8 @@ def validate_model(model):
         _number(base["execution_rate_per_second"],
                 "baseline.execution_rate_per_second", positive=True)
         _text(base.get("execution_rate_source"), "baseline.execution_rate_source")
+    if "runs_per_month" in base:
+        _number(base["runs_per_month"], "baseline.runs_per_month")
     comps = model.get("components")
     if not isinstance(comps, list) or not comps:
         fail("model needs a non-empty components list")
@@ -166,8 +274,12 @@ def validate_model(model):
         names.add(c["name"])
     if any(c["type"] == "storage" for c in comps) and "data_gb" not in base:
         fail("storage components need baseline.data_gb")
-    if any(c["type"] == "concurrency" for c in comps):
+    if any(c["type"] in ARRIVAL_TYPES for c in comps):
         _arrival_rate(base)
+    for c in comps:
+        by = (c.get("curve") or {}).get("by")
+        if by and not base.get(by):  # the curve multiplies demand by growth relative to this baseline
+            fail(f"component '{c['name']}': curve by {by} needs a positive baseline.{by}")
     for field in ("warn_at", "headroom_threshold"):
         if field in model:
             _number(model[field], field, positive=True)
@@ -180,9 +292,17 @@ def validate_model(model):
     if len({s["name"] for s in normalized}) != len(normalized):
         fail("scenario names must be unique")
     _target(model.get("target"), normalized)
-    for field in ("baseline_monthly_cost_usd", "monthly_budget_usd"):
-        if field in model and model[field] is not None:
-            _number(model[field], field)
+    for field in ("baseline_monthly_cost", "monthly_budget"):
+        value, key = _money_field(model, field)
+        if value is not None:
+            _number(value, key)
+    usage = model.get("usage_costs", [])
+    if not isinstance(usage, list):
+        fail("usage_costs must be a list")
+    for i, u in enumerate(usage):
+        validate_usage_cost(u, f"usage_costs[{i}]")
+    if len({u["name"] for u in usage}) != len(usage):
+        fail("usage_costs names must be unique")
 
 
 def _arrival_rate(base):
@@ -213,35 +333,59 @@ def _load_is_arrival(base):
         or base.get("load_unit", "rps").lower() in SECOND_UNITS)
 
 
-def demand(c, load, data_gb, arrival_rate=None):
+def demand(c, load, data_gb, arrival_rate=None, factor=1):
+    """Demand in the limit's unit; factor is the component's curve multiplier for the scenario."""
     if c["type"] == "throughput":
         value = load * c["per_request"]
     elif c["type"] == "concurrency":
         value = (load if arrival_rate is None else arrival_rate) * c["per_request"] * (c["hold_ms"] / 1000.0)
+    elif c["type"] == "memory":  # MB held on one instance by its share of the in-flight requests
+        value = ((load if arrival_rate is None else arrival_rate) * c["per_request_mb"] * (c["hold_ms"] / 1000.0)
+                 / c.get("instances", 1))
+    elif c["type"] == "cache":  # only misses reach the downstream limit
+        value = load * c["per_request"] * (1 - c["hit_ratio"])
     else:
         value = data_gb * c["per_gb"]
-    return _number(value, f"computed demand for '{c['name']}'")
+    return _number(value * factor, f"computed demand for '{c['name']}'")
 
 
-BREAK_KEYS = {"throughput": "break_load", "concurrency": "break_arrival_rate", "storage": "break_data_gb"}
+BREAK_KEYS = {"throughput": "break_load", "concurrency": "break_arrival_rate", "storage": "break_data_gb",
+              "memory": "break_arrival_rate", "cache": "break_load"}
 
 
-def break_point(c):
-    """Absolute break point, independent of baseline: load units, arrivals/s or GB; None without unit demand."""
+def break_point(c, base=None):
+    """Absolute break point: load units, arrivals/s or GB; None without unit demand.
+    Independent of baseline unless the component has a curve. A curve on the component's own driver is
+    solved (needs base); a curve on the other driver is held at its baseline value."""
     per = {"throughput": lambda: c["per_request"], "storage": lambda: c["per_gb"],
-           "concurrency": lambda: c["per_request"] * c["hold_ms"] / 1000.0}[c["type"]]()
-    return None if per == 0 else _number(c["limit"] / per, f"computed break point for '{c['name']}'")
+           "concurrency": lambda: c["per_request"] * c["hold_ms"] / 1000.0,
+           "memory": lambda: c["per_request_mb"] * c["hold_ms"] / 1000.0 / c.get("instances", 1),
+           "cache": lambda: c["per_request"] * (1 - c["hit_ratio"])}[c["type"]]()
+    if per == 0:
+        return None
+    point = _number(c["limit"] / per, f"computed break point for '{c['name']}'")
+    curve = c.get("curve")
+    if curve and base is not None and curve["by"] == ("data_gb" if c["type"] == "storage" else "load"):
+        own = (base["data_gb"] if c["type"] == "storage" else
+               _arrival_rate(base) if c["type"] in ARRIVAL_TYPES else base["load"])
+        # own * (x / own) ** (1 + exponent) * per == limit, solved for the growth x / own
+        point = own * _power(point / own, 1 / (1 + curve["exponent"]), f"computed break point for '{c['name']}'")
+    return point
 
 
 def break_multiplier(c, base):
-    """Break point relative to baseline: inf without unit demand, None when the baseline driver is 0."""
+    """Break point relative to baseline: inf without unit demand, None when the baseline driver is 0.
+    With a curve, load and data grow together, so demand grows as multiplier ** (1 + exponent)."""
     if break_point(c) is None:
         return math.inf
-    rate = _arrival_rate(base) if c["type"] == "concurrency" else None
+    rate = _arrival_rate(base) if c["type"] in ARRIVAL_TYPES else None
     d = demand(c, base["load"], base.get("data_gb", 0), rate)
     if d == 0:
         return None
-    return _number(c["limit"] / d, f"computed break multiplier for '{c['name']}'")
+    m = _number(c["limit"] / d, f"computed break multiplier for '{c['name']}'")
+    if c.get("curve"):
+        m = _power(m, 1 / (1 + c["curve"]["exponent"]), f"computed break multiplier for '{c['name']}'")
+    return m
 
 
 def _rank(c, base):
@@ -251,7 +395,7 @@ def _rank(c, base):
     m, load = break_multiplier(c, base), base["load"]
     if load > 0:
         return math.inf if m is None else m * load
-    if m is None and (c["type"] == "throughput" or (c["type"] == "concurrency" and _load_is_arrival(base))):
+    if m is None and (c["type"] in LOAD_TYPES or (c["type"] in ARRIVAL_TYPES and _load_is_arrival(base))):
         return break_point(c)
     return math.inf
 
@@ -275,17 +419,78 @@ def _failure(components, base, threshold):
     out = {"component": None, "multiplier": None, "safe_multiplier": None,
            "break_load": None, "break_load_unit": base["load_unit"],
            "multiplier_basis": f"{base['status']} baseline"}
+    if "users" in base:
+        out["break_users"] = None
     if math.isinf(key):
         return {**out, "status": "no baseline load; no load-driven component to rank" if zero
                 else "no demand under this scenario"}
     out.update(component=c["name"], break_load=key)
     if zero:
         return {**out, "status": "no baseline load; break_load is the absolute break point, multipliers are undefined"}
+    if "users" in base:
+        out["break_users"] = _break_users(base, multiplier)
     return {**out, "multiplier": multiplier, "safe_multiplier": multiplier * threshold,
             "status": "modeled linear break point"}
 
 
-def _scenario_result(model, scenario):
+def _usage(model, scenario, prices):
+    """Monthly usage cost per entry and in total for one scenario. An unknown baseline or price
+    gives None, never 0; a total is None unless every entry is priced in one currency."""
+    base = model["baseline"]
+    if base.get("load_kind") == "batch":
+        per_month = base.get("runs_per_month")
+    else:  # mirrors _arrival_rate: an explicit rate_basis, else a per-second load_unit
+        per_month = LOAD_PER_MONTH.get(base.get("rate_basis") or
+                                       ("second" if base.get("load_unit", "rps").lower() in SECOND_UNITS else None))
+    rows = []
+    for u in model["usage_costs"]:
+        if "per_gb" in u:
+            volume = None if "data_gb" not in base else base["data_gb"] * scenario["data_factor"]
+        elif "users" in base:  # average load, not the peak-derived baseline.load
+            users = base["users"]
+            volume = (users["active_users"] * users["requests_per_user_per_day"] * (HOURS_PER_MONTH / 24)
+                      * scenario["load_factor"])
+        else:
+            volume = None if per_month is None else base["load"] * per_month * scenario["load_factor"]
+        entry = prices.get(u["price_ref"], {})
+        price = entry.get("unit_price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
+            price = None
+        status = ("unknown baseline" if volume is None or base["status"] == "unknown"
+                  else "unknown price" if price is None else "priced")
+        units = billable = cost = None
+        if status != "unknown baseline":
+            units = _number(volume * u["per_gb" if "per_gb" in u else "per_request"], f"usage units for '{u['name']}'")
+            billable = max(0, units - u.get("free_units_per_month", 0))
+        if status == "priced":
+            cost = _number(billable * price, f"usage cost for '{u['name']}'")
+        rows.append({"name": u["name"], "price_ref": u["price_ref"], "units_per_month": units,
+                     "free_units_per_month": u.get("free_units_per_month", 0), "billable_units": billable,
+                     "unit_price": price, "currency": str(entry.get("currency") or "").upper() or None,
+                     "monthly_cost": cost, "status": status})
+    currencies = sorted({r["currency"] for r in rows if r["currency"]})
+    known = all(r["status"] == "priced" for r in rows) and len(currencies) <= 1
+    return {"usage_costs": rows, "usage_currency": currencies[0] if len(currencies) == 1 else None,
+            "monthly_usage_cost": _number(sum(r["monthly_cost"] for r in rows), "monthly usage cost") if known else None}
+
+
+def apply_usage(costs, step, idx):
+    """Usage costs after a step: remove_usage_costs deletes by name, usage_costs replaces by name or adds."""
+    removes, changes = step.get("remove_usage_costs", []), step.get("usage_costs", [])
+    if not isinstance(removes, list) or not isinstance(changes, list):
+        fail(f"step {idx}: usage_costs and remove_usage_costs must be lists")
+    items = {u["name"]: u for u in costs}
+    for name in removes:
+        if not isinstance(name, str) or name not in items:
+            fail(f"step {idx}: remove_usage_costs names unknown usage cost '{name}'")
+        del items[name]
+    for j, u in enumerate(copy.deepcopy(changes)):
+        validate_usage_cost(u, f"step {idx} usage_costs[{j}]")
+        items[u["name"]] = u
+    return list(items.values())
+
+
+def _scenario_result(model, scenario, prices=None):
     base = model["baseline"]
     warn = model.get("warn_at", 0.7)
     threshold = model.get("headroom_threshold", warn)
@@ -295,8 +500,11 @@ def _scenario_result(model, scenario):
     rows = []
     for c in model["components"]:
         rate = (_number(_arrival_rate(base) * scenario["load_factor"], "scenario arrival rate")
-                if c["type"] == "concurrency" else None)
-        d = demand(c, load, data if data is not None else 0, rate)
+                if c["type"] in ARRIVAL_TYPES else None)
+        curve = c.get("curve")
+        factor = (_power(scenario["load_factor" if curve["by"] == "load" else "data_factor"], curve["exponent"],
+                         f"curve factor for '{c['name']}'") if curve else 1)
+        d = demand(c, load, data if data is not None else 0, rate, factor)
         u = _number(d / c["limit"], f"utilization for '{c['name']}'")
         m = break_multiplier(c, base)
         m = None if m is None or math.isinf(m) else m
@@ -306,13 +514,15 @@ def _scenario_result(model, scenario):
                      "status": "fail" if u >= 1 else ("warn" if u >= warn else "ok"),
                      "demand_status": "no demand under this scenario" if d == 0 else "modeled demand",
                      "break_multiplier": m, "safe_multiplier": None if m is None else m * threshold,
-                     BREAK_KEYS[c["type"]]: break_point(c),
+                     **({"break_users": _break_users(base, m)} if "users" in base else {}),
+                     BREAK_KEYS[c["type"]]: break_point(c, base),
                      "evidence": c.get("evidence", []), "basis": c.get("basis"),
                      "verify_with": c.get("verify_with")})
     return {**scenario, "load": load, "load_unit": base["load_unit"], "data_gb": data,
             "components": rows, "failed_components": [c["name"] for c in rows if c["status"] == "fail"],
             "covered": all(c["utilization"] < 1 for c in rows),
-            "ready": all(c["ready"] for c in rows)}
+            "ready": all(c["ready"] for c in rows),
+            **(_usage(model, scenario, prices or {}) if "usage_costs" in model else {})}
 
 
 def apply_step(components, step, idx):
@@ -358,16 +568,22 @@ def apply_step(components, step, idx):
     return [comps[n] for n in order]
 
 
-def _plan_result(model, plan, scenarios):
+def _plan_result(model, plan, scenarios, prices=None):
     if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list) or not plan["steps"]:
         fail("plan needs a non-empty steps list")
     target = _target(plan.get("target", model.get("target")), scenarios)
-    spend = plan.get("baseline_monthly_cost_usd", model.get("baseline_monthly_cost_usd"))
-    budget = plan.get("monthly_budget_usd", model.get("monthly_budget_usd"))
-    if spend is not None:
-        _number(spend, "baseline_monthly_cost_usd")
-    if budget is not None:
-        _number(budget, "monthly_budget_usd")
+    currency = plan.get("currency", "USD")
+    if not isinstance(currency, str) or not (len(currency) == 3 and currency.isascii() and currency.isalpha()):
+        fail("plan currency must be a 3-letter ISO code")
+    currency = currency.upper()
+    amounts = []
+    for field in ("baseline_monthly_cost", "monthly_budget"):  # the plan's value wins over the model's
+        value, key = _money_field(plan if field in plan or f"{field}_usd" in plan else model, field)
+        if value is not None:
+            _number(value, key)
+        amounts.append(value)
+    spend, budget = amounts
+    deltas = []
     # Validate every supplied change, even if a target or budget stops execution early.
     candidates = []
     candidate = copy.deepcopy(model)
@@ -379,15 +595,18 @@ def _plan_result(model, plan, scenarios):
             fail(f"step {i}.status must be one of {STEP_STATUSES}")
         if step.get("status") == "conditional" or step.get("condition") is not None:
             _text(step.get("condition"), f"step {i}.condition")
-        if step.get("monthly_cost_delta_usd") is None:
+        delta, key = _money_field(step, "monthly_cost_delta", f"step {i}.")
+        deltas.append(delta)
+        if delta is None:
             # Unknown cost is allowed only when declared; it is never treated as zero.
             if step.get("cost_status") != "unknown":
-                fail(f"step {i}.monthly_cost_delta_usd must be a finite number, "
+                fail(f"step {i}.{key} must be a finite number, "
                      "or null with cost_status 'unknown'")
         else:
-            _number(step.get("monthly_cost_delta_usd"),
-                    f"step {i}.monthly_cost_delta_usd", allow_negative=True)
+            _number(delta, f"step {i}.{key}", allow_negative=True)
         candidate["components"] = apply_step(candidate["components"], step, i)
+        if "usage_costs" in candidate or "usage_costs" in step or "remove_usage_costs" in step:
+            candidate["usage_costs"] = apply_usage(candidate.get("usage_costs", []), step, i)
         validate_model(candidate)
         candidates.append(copy.deepcopy(candidate))
 
@@ -407,15 +626,15 @@ def _plan_result(model, plan, scenarios):
         return "within_budget" if total <= budget else "over_budget"
 
     def state():
-        results = [_scenario_result(current, s) for s in scenarios]
-        target_result = _scenario_result(current, target) if target else None
+        results = [_scenario_result(current, s, prices) for s in scenarios]
+        target_result = _scenario_result(current, target, prices) if target else None
         return {"scenarios": results,
                 "covered_scenarios": [s["name"] for s in results if s["covered"]],
                 "ready_scenarios": [s["name"] for s in results if s["ready"]],
                 "first_failure": _failure(current["components"], current["baseline"], threshold),
                 "target": target_result,
                 "target_ready": target_result["ready"] if target_result else None,
-                "total_monthly_cost_usd": total, "cumulative_delta_usd": cumulative,
+                "total_monthly_cost": total, "cumulative_delta": cumulative,
                 "budget_status": budget_state()}
 
     initial = state()
@@ -423,14 +642,15 @@ def _plan_result(model, plan, scenarios):
         # Unknown spend never ends a plan: steps still apply and budget_status stays unknown.
         warnings.append("Total monthly budget cannot be checked without baseline operating spend; "
                         "steps are applied and budget_status is unknown.")
+    if budget is not None and "usage_costs" in candidate:
+        warnings.append("monthly_budget is checked against fixed cost only; usage cost is reported per scenario.")
     if budget is not None and spend is not None and spend > budget:
         stop = "baseline_over_budget"
     elif initial["target_ready"]:
         stop = "target_ready"
     else:
         stop = "steps_exhausted"
-        for i, (step, candidate) in enumerate(zip(plan["steps"], candidates), 1):
-            delta = step.get("monthly_cost_delta_usd")
+        for i, (step, candidate, delta) in enumerate(zip(plan["steps"], candidates, deltas), 1):
             next_cumulative = None if delta is None or cumulative is None else cumulative + delta
             if next_cumulative is not None and not math.isfinite(next_cumulative):
                 fail(f"step {i}: cumulative monthly cost is not finite")
@@ -442,13 +662,13 @@ def _plan_result(model, plan, scenarios):
             if budget is not None and next_total is not None and next_total > budget:
                 stop = "budget_exceeded"
                 blocked = {"index": i, "title": step["title"],
-                           "proposed_total_monthly_cost_usd": next_total,
-                           "monthly_cost_delta_usd": delta}
+                           "proposed_total_monthly_cost": next_total,
+                           "monthly_cost_delta": delta}
                 break
             current = candidate
             cumulative, total = next_cumulative, next_total
             record = {"index": i, "title": step["title"], "status": step.get("status", "planned"),
-                      "condition": step.get("condition"), "monthly_cost_delta_usd": delta, "price_refs": step.get("price_refs", []), **state()}
+                      "condition": step.get("condition"), "monthly_cost_delta": delta, "price_refs": step.get("price_refs", []), **state()}
             applied.append(record)
             if delta not in (0, None) and not step.get("price_refs"):
                 warnings.append(f"Step {i} has a cost but no price_refs; pricing is unverified.")
@@ -466,19 +686,27 @@ def _plan_result(model, plan, scenarios):
     complete = stop in COMPLETE_STOPS or all(s["ready"] for s in final["scenarios"])
     if not complete:
         warnings.append(f"Plan ends before {biggest}; add steps, marked conditional when evidence is missing.")
-    return {"initial": initial, "steps": applied, "applied_step_count": len(applied),
-            "planned_step_count": len(plan["steps"]), "stop_reason": stop,
-            "conditional_step_count": sum(s.get("status") == "conditional" for s in plan["steps"]),
-            "baseline_monthly_cost_usd": spend, "monthly_budget_usd": budget,
-            "blocked_step": blocked, "warnings": warnings, "max_scenario": biggest,
-            "reaches_max_scenario": outcome["covered"], "max_scenario_ready": outcome["ready"],
-            "plan_complete": complete, **final}
+    result = {"initial": initial, "steps": applied, "applied_step_count": len(applied),
+              "planned_step_count": len(plan["steps"]), "stop_reason": stop,
+              "conditional_step_count": sum(s.get("status") == "conditional" for s in plan["steps"]),
+              "currency": currency, "baseline_monthly_cost": spend, "monthly_budget": budget,
+              "blocked_step": blocked, "warnings": warnings, "max_scenario": biggest,
+              "reaches_max_scenario": outcome["covered"], "max_scenario_ready": outcome["ready"],
+              "plan_complete": complete, **final}
+    if currency == "USD":
+        _add_legacy_keys(result)
+    return result
 
 
-def analyze(model, plan=None):
-    """Return validated modeled capacity; never mutate supplied input dictionaries."""
+def analyze(model, plan=None, prices=None):
+    """Return validated modeled capacity; never mutate supplied input dictionaries.
+    prices is a prices.json object; without it every usage cost is unknown (None)."""
     model = copy.deepcopy(model)
-    no_status = isinstance(model, dict) and isinstance(model.get("baseline"), dict) and "status" not in model["baseline"]
+    entries = prices.get("entries") if isinstance(prices, dict) else None
+    prices = {e["id"]: e for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)} \
+        if isinstance(entries, list) else {}
+    no_status = isinstance(model, dict) and isinstance(model.get("baseline"), dict) and "status" not in model["baseline"] \
+        and "users" not in model["baseline"]
     validate_model(model)
     scenarios = [_scenario(s, f"scenarios[{i}]")
                  for i, s in enumerate(model.get("scenarios", [1, 10, 100]))]
@@ -496,6 +724,10 @@ def analyze(model, plan=None):
     if unverified:
         warnings.append(f"Concurrency {', '.join(unverified)}: hold time basis is not measured and no verify_with "
                         "names the measurement that would confirm it.")
+    curved = [f"'{c['name']}'" for c in model["components"] if c.get("curve")]
+    if curved:
+        warnings.append(f"Curve on {', '.join(curved)}: multipliers assume load and data grow together; "
+                        "an absolute break point holds the curve's driver at baseline unless it is the component's own.")
     shared = any(s["shared_multiplier"] for s in scenarios)
     if not all(s["shared_multiplier"] for s in scenarios):
         warnings.append("first_failure assumes load and data grow together; with independent scenario factors, "
@@ -507,14 +739,26 @@ def analyze(model, plan=None):
     result = {"schema_version": 1, "name": model.get("name", "system"),
               "baseline": model["baseline"], "warn_at": model.get("warn_at", 0.7),
               "headroom_threshold": threshold, "scaling_assumption": assumption,
-              "scenarios": [_scenario_result(model, s) for s in scenarios],
+              "scenarios": [_scenario_result(model, s, prices) for s in scenarios],
               "first_failure": _failure(model["components"], model["baseline"], threshold),
               "warnings": warnings}
     target = _target(model.get("target"), scenarios)
-    result["target"] = _scenario_result(model, target) if target else None
+    result["target"] = _scenario_result(model, target, prices) if target else None
     result["target_ready"] = result["target"]["ready"] if target else None
     if plan is not None:
-        result["plan"] = _plan_result(model, copy.deepcopy(plan), scenarios)
+        result["plan"] = _plan_result(model, copy.deepcopy(plan), scenarios, prices)
+    if "usage_costs" in model:
+        if "users" in model["baseline"]:
+            warnings.append(f"Usage cost uses {HOURS_PER_MONTH} hours per month and the average load from "
+                            "baseline.users (active_users x requests_per_user_per_day), not the peak load.")
+        else:
+            warnings.append(f"Usage cost uses {HOURS_PER_MONTH} hours per month and treats baseline.load as the "
+                            "month's average; a peak baseline overstates it.")
+        unknown = [f"{u['name']} ({u['status']})" for u in result["scenarios"][0]["usage_costs"] if u["status"] != "priced"]
+        if unknown:
+            warnings.append("Usage cost is unknown, not zero, for: " + ", ".join(unknown) + ".")
+        if len({u["currency"] for u in result["scenarios"][0]["usage_costs"] if u["currency"]}) > 1:
+            warnings.append("Usage costs cite more than one currency; they are not summed or converted.")
     return result
 
 
@@ -530,7 +774,8 @@ def _fmt_failure(f):
 
 def _render_scenarios(result):
     base = result["baseline"]
-    units = {"throughput": base["load_unit"], "concurrency": "arrivals/s", "storage": "GB"}
+    units = {"throughput": base["load_unit"], "concurrency": "arrivals/s", "storage": "GB",
+             "memory": "arrivals/s", "cache": base["load_unit"]}
     out = [f"# Capacity: {result['name']}", "",
            f"Baseline: {base['load']:g} {base['load_unit']}" +
            (f", {base['data_gb']:g} GB data" if "data_gb" in base else "") +
@@ -552,28 +797,47 @@ def _render_scenarios(result):
     failure = result["first_failure"]
     out.extend(["", (f"First to fail: **{failure['component']}** at {_fmt_failure(failure)}."
                      if failure["component"] else f"All components: {failure['status']}.")])
+    if failure.get("break_users") is not None:
+        out.append(f"First modeled failure at about {failure['break_users']:,.0f} active users "
+                   f"({base['users']['load_status']}).")
     for s in result["scenarios"]:
         out.append(f"{s['name']}: raw capacity {'covered' if s['covered'] else 'failed'}; headroom {'ready' if s['ready'] else 'not ready'}.")
+    if "usage_costs" in result["scenarios"][0]:
+        out.extend(["", "| Usage cost per month | " + " | ".join(s["name"] for s in result["scenarios"]) + " |",
+                    "|" + "---|" * (1 + len(result["scenarios"]))])
+        for i, u in enumerate(result["scenarios"][0]["usage_costs"]):
+            out.append(f"| {u['name']} | " + " | ".join(
+                _usage_money(s["usage_costs"][i]["monthly_cost"], u["currency"]) for s in result["scenarios"]) + " |")
+        out.append("| Total | " + " | ".join(_usage_money(s["monthly_usage_cost"], s["usage_currency"])
+                                             for s in result["scenarios"]) + " |")
     out.extend(["", *result["warnings"]])
     return "\n".join(out).rstrip()
 
 
-def _money(value):
-    return "unknown" if value is None else f"${value:,.2f}"
+def _money(value, currency, sign=""):
+    return "unknown" if value is None else f"{currency} {value:{sign},.2f}"
+
+
+def _usage_money(value, currency):
+    return "unknown" if value is None else f"{currency or '?'} {value:,.2f}"
 
 
 def _render_plan(plan):
     out = ["# Plan check", "",
            "| Step | Monthly delta | Cumulative delta | Total monthly cost | First to fail after | Breaks at |",
            "|---|---|---|---|---|---|"]
-    for row in [{"index": 0, "title": "Current", "monthly_cost_delta_usd": 0, **plan["initial"]}, *plan["steps"]]:
+    cur = plan["currency"]
+    for row in [{"index": 0, "title": "Current", "monthly_cost_delta": 0, **plan["initial"]}, *plan["steps"]]:
         f = row["first_failure"]
         if row.get("status") == "conditional":
             row = {**row, "title": f"{row['title']} (conditional: {row['condition']})"}
-        delta = row["monthly_cost_delta_usd"]
-        out.append(f"| {row['index']}. {row['title']} | {'unknown' if delta is None else f'${delta:+,.2f}'} | "
-                   f"{_money(row['cumulative_delta_usd'])} | {_money(row['total_monthly_cost_usd'])} | "
+        out.append(f"| {row['index']}. {row['title']} | {_money(row['monthly_cost_delta'], cur, '+')} | "
+                   f"{_money(row['cumulative_delta'], cur)} | {_money(row['total_monthly_cost'], cur)} | "
                    f"{f['component'] or 'none modeled'} | {_fmt_failure(f) if f['component'] else fmt_mult(None)} |")
+    for row in [{"index": 0, "title": "Current", **plan["initial"]}, *plan["steps"]]:
+        if "usage_costs" in row["scenarios"][0]:
+            out.append(f"Usage cost per month after {row['index']}. {row['title']}: " + ", ".join(
+                f"{s['name']} {_usage_money(s['monthly_usage_cost'], s['usage_currency'])}" for s in row["scenarios"]) + ".")
     out.extend(["", f"Stop reason: {plan['stop_reason']}.",
                 f"Target ready: {str(plan['target_ready']).lower() if plan['target_ready'] is not None else 'unknown'}.",
                 f"Budget status: {plan['budget_status']}.",
@@ -585,7 +849,7 @@ def _render_plan(plan):
                 f"{'ready' if plan['max_scenario_ready'] else 'not ready'})."])
     if plan["blocked_step"]:
         b = plan["blocked_step"]
-        out.append(f"Step {b['index']} ({b['title']}) not applied: proposed monthly total {_money(b['proposed_total_monthly_cost_usd'])} exceeds budget {_money(plan['monthly_budget_usd'])}.")
+        out.append(f"Step {b['index']} ({b['title']}) not applied: proposed monthly total {_money(b['proposed_total_monthly_cost'], cur)} exceeds budget {_money(plan['monthly_budget'], cur)}.")
     out.extend(plan["warnings"])
     return "\n".join(out)
 
@@ -610,10 +874,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("model")
     parser.add_argument("--plan")
+    parser.add_argument("--prices", help="prices.json; without it usage costs are unknown")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args()
     try:
-        result = analyze(load(args.model), load(args.plan) if args.plan else None)
+        result = analyze(load(args.model), load(args.plan) if args.plan else None,
+                         load(args.prices) if args.prices else None)
         if args.format == "json":
             print(json.dumps(result, indent=2, allow_nan=False))
         else:

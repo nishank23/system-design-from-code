@@ -48,6 +48,11 @@ COVERAGE_CLAIM = re.compile(r"coverage\W{0,3}(?:status\W{0,3})?complete|complete
                             r"all infrastructure (?:files )?(?:were |was |is )?(?:fully )?read", re.I)
 
 
+def money(obj, name, default=None):
+    """A plan or model money field; the *_usd form is a legacy alias."""
+    return obj.get(name, obj.get(f"{name}_usd", default))
+
+
 def resolve(repo, path):
     """Repo file for a relative path, or None if absent or escaping the repo."""
     if not path or Path(path).is_absolute():
@@ -148,6 +153,8 @@ def external_evidence(out, ref):
 def check_deployment(repo, out, deployment, plan, model):
     if deployment is None:
         return ["deployment.json is missing"]
+    if not isinstance(deployment, dict):  # main() already recorded "must be a JSON object"
+        deployment = {}
     failures = []
     for i, entry in enumerate(deployment.get("configured", [])):
         for cite in entry.get("evidence") or [None]:
@@ -173,12 +180,12 @@ def check_deployment(repo, out, deployment, plan, model):
         failures.append("deployment.json has a spend number but spend_status is unknown")
     if status != "unknown" and not deployment.get("spend_source"):
         failures.append(f"deployment.json spend_status '{status}' has no spend_source")
-    baseline = plan.get("baseline_monthly_cost_usd", model.get("baseline_monthly_cost_usd"))
+    baseline = money(plan, "baseline_monthly_cost", money(model, "baseline_monthly_cost"))
     if isinstance(baseline, (int, float)) and not isinstance(baseline, bool):
         if spend is None:
-            failures.append("plan baseline_monthly_cost_usd is set but deployment spend is unknown (null)")
+            failures.append("plan baseline_monthly_cost is set but deployment spend is unknown (null)")
         elif baseline != spend:
-            failures.append(f"plan baseline_monthly_cost_usd {baseline} differs from deployment spend {spend}")
+            failures.append(f"plan baseline_monthly_cost {baseline} differs from deployment spend {spend}")
     return failures
 
 
@@ -228,10 +235,11 @@ def module_sources(text):
 
 def check_coverage(repo, out, coverage, report):
     discovered, refs = discover_infra(repo, out)
-    listed = {f.get("path"): f for f in (coverage or {}).get("files", []) if isinstance(f, dict)}
+    known = coverage if isinstance(coverage, dict) else {}  # main() records a non-object file as a failure
+    listed = {f.get("path"): f for f in known.get("files", []) if isinstance(f, dict)}
     missing = [p for p in discovered if p not in listed]
     unread = [p for p in discovered if p in listed and listed[p].get("read_status") != "complete"]
-    unresolved = (coverage or {}).get("unresolved") or []
+    unresolved = known.get("unresolved") or []
     status = ("absent" if not discovered else
               "complete" if not missing and not unread and not refs and not unresolved else "partial")
     computed = {"status": status, "discovered_files": discovered, "missing_files": missing,
@@ -240,7 +248,7 @@ def check_coverage(repo, out, coverage, report):
     failures = []
     if coverage is None:
         failures.append("infra-coverage.json is missing")
-    else:
+    elif isinstance(coverage, dict):
         declared = coverage.get("declared_status", coverage.get("status")) \
             if coverage.get("computed_by") else coverage.get("status")
         coverage.update(computed, declared_status=declared, computed_by="check_artifacts.py")
@@ -283,19 +291,31 @@ def check_contention(model, where="model.json"):
 
 def check_costs(prices, plan, pages, since):
     computed, verified = {"freshness": "checked" if since else "not checked (no --since)"}, set()
+    currency = {}
     if prices is not None:
         result = check_prices.verify_prices(prices, since, pages)
         verified = {e.get("id") for e in result["entries"] if e["verified_live"]}
+        currency = {e.get("id"): str(e.get("currency") or "").upper() for e in result["entries"]}
         computed.update(status=result["status"], unverified=[e.get("id") for e in result["entries"]
                                                                if not e["verified_live"]])
     failures = []
     for i, step in enumerate(plan.get("steps", []), 1):
-        delta = step.get("monthly_cost_delta_usd")
+        delta = money(step, "monthly_cost_delta")
         if isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta != 0 \
                 and not verified.intersection(step.get("price_refs") or []) \
                 and step.get("cost_status") not in ("unverified", "unknown"):
             failures.append(f"plan.json step {i} costs {delta} but cites no verified price "
                             "and cost_status is not unverified/unknown")
+    cited = sorted({currency[ref] for step in plan.get("steps", []) if isinstance(step, dict)
+                    for ref in step.get("price_refs") or [] if isinstance(ref, str) and currency.get(ref)})
+    if len(cited) > 1:
+        failures.append(f"plan.json cites prices in mixed currencies ({', '.join(cited)}); "
+                        "step costs cannot be summed and are never converted")
+    plan_currency = str(plan.get("currency") or "USD").upper()
+    other = [c for c in cited if c != plan_currency]
+    if other:
+        failures.append(f"plan.json currency {plan_currency} differs from cited price currency "
+                        f"{', '.join(other)}; costs are never converted")
     return failures, computed
 
 

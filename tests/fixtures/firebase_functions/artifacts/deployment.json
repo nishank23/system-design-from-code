@@ -1,0 +1,9 @@
+{
+  "configured": [
+    {"host": "Firebase Cloud Functions", "plan_tier": "unknown", "region": "unknown",
+     "evidence": ["firebase.json:2-4", "functions/index.js:9-10"]}
+  ],
+  "verified": {"status": "unverified", "evidence": []},
+  "current_monthly_spend_usd": null,
+  "spend_status": "unknown"
+}

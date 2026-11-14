@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "id": "wcu-month",
+      "source_url": "https://cloud.example.com/tables/pricing",
+      "region": "us-east-1",
+      "sku": "provisioned-write-capacity-unit",
+      "unit": "unit-month",
+      "unit_price": 0.5,
+      "price_excerpt": "Provisioned write capacity: $0.50 per unit per month",
+      "page_path": "table-pricing.html",
+      "currency": "USD",
+      "fetched_at": "2026-11-01T12:00:00Z",
+      "page_sha256": "35ed14c7b04782aab23939b8c6b0475f3ea961d5cf8757c03ffe823d5bfd0ab1"
+    }
+  ]
+}

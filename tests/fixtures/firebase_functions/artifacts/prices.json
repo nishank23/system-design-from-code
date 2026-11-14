@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "id": "sms-plan-pro",
+      "source_url": "https://sms.example.com/pricing",
+      "region": "global",
+      "sku": "pro-100-messages-per-second",
+      "unit": "month",
+      "unit_price": 25.0,
+      "price_excerpt": "Pro plan, 100 messages per second: $25.00 per month",
+      "page_path": "sms-pricing.html",
+      "currency": "USD",
+      "fetched_at": "2026-11-01T12:00:00Z",
+      "page_sha256": "5d3721138c87371876a5926ac2d1dd1a83f20523cd7e4713bf970307a000f439"
+    }
+  ]
+}

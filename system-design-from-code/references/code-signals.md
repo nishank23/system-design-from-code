@@ -2,7 +2,7 @@
 
 Read when tracing request and job paths in Stage 1, after discovering infrastructure with [infra-review.md](infra-review.md). Record actual source ranges and effective configuration, not defaults remembered from another framework version.
 
-For each critical request or job, trace entry point, authentication, data access, external calls, state changes and completion/retry, in its deployed-intent environment. Filenames or a dependency file alone do not establish behavior. Model only components the code uses, and cite each with `path:line` in `model.json` `evidence`.
+For each critical request or job, trace entry point, authentication, data access, external calls, state changes and completion/retry, in its deployed-intent environment. Filenames or a dependency file alone do not establish behavior.
 
 ## Database connections and queries
 
@@ -16,7 +16,6 @@ For each critical request or job, trace entry point, authentication, data access
 - Follow worker/thread/process counts, instance bounds, per-instance concurrency, CPU/memory, timeouts and autoscaler settings into the effective environment.
 - Do not assume one request per worker or that every async call releases a scarce resource; read the runtime.
 - Count outbound calls per unit, timeouts, retries and provider quotas. For LLM paths: model, token budgets, requests/tokens per minute, caching; say which quota is documented versus account-verified.
-- Contention limits from code are `basis: theoretical` until a load test confirms them; set `verify_with` to that test.
 
 ## State and horizontal scaling
 

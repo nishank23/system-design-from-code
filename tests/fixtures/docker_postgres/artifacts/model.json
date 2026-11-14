@@ -1,0 +1,17 @@
+{
+  "name": "items-api (fixture)",
+  "baseline": {"load": 20, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+               "status": "user-provided", "source": "user: about 20 requests per second at peak"},
+  "scenarios": [1, 10, 100],
+  "warn_at": 0.7,
+  "components": [
+    {"name": "app DB connection pool", "type": "concurrency", "per_request": 1, "hold_ms": 40, "limit": 40,
+     "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
+     "evidence": ["Dockerfile:6", "app/db.py:6", "app/main.py:11-12"], "basis": "assumed",
+     "verify_with": "load test GET /items and sample pool checkout time"},
+    {"name": "Postgres max_connections", "type": "concurrency", "per_request": 1, "hold_ms": 40, "limit": 50,
+     "limit_source": "max_connections=50 (docker-compose.yml:12)",
+     "evidence": ["docker-compose.yml:12"], "basis": "assumed",
+     "verify_with": "load test GET /items and sample pg_stat_activity"}
+  ]
+}

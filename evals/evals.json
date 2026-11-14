@@ -1,0 +1,92 @@
+{
+  "skill_name": "system-design-from-code",
+  "description": "Six prompts: three that should trigger the skill and three near-misses that should not. Each runs in a copy of its fixture repo. A triggered run writes every file in expected_artifacts to one new output directory (.scale-plan/ unless the prompt names another); a near-miss writes none of them.",
+  "output_dir": ".scale-plan",
+  "evals": [
+    {
+      "id": 1,
+      "name": "firebase-10x-100x-plan",
+      "should_trigger": true,
+      "fixture": "tests/fixtures/firebase_functions/repo",
+      "prompt": "we're launching this orders backend next month and marketing thinks we could see 10x or even 100x the signups. what in this repo falls over first, and what do i change in what order? rough monthly cost per step please. don't touch the code",
+      "expected_artifacts": ["REPORT.md", "architecture.md", "infra-coverage.json", "deployment.json", "model.json", "capacity.json", "prices.json", "plan.json", "checks.json"],
+      "expectations": [
+        "model.json has a component for the SMS provider rate limit citing functions/index.js:7 and one for function concurrency citing functions/index.js:10",
+        "REPORT.md names the SMS provider rate limit (20 messages per second) as the first modeled failure",
+        "The baseline load is labelled assumed or unknown, never measured or current",
+        "deployment.json keeps verified.status unverified and current_monthly_spend_usd null",
+        "Every plan step with a non-zero cost cites a verified price or sets cost_status to unverified or unknown",
+        "No file in the fixture repo is modified"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "docker-postgres-connection-ceiling",
+      "should_trigger": true,
+      "fixture": "tests/fixtures/docker_postgres/repo",
+      "prompt": "Capacity review for this API before we sign a bigger customer. We peak at about 20 requests per second today. How many requests per second can this compose setup take before the database connections run out, and what would it cost to get to 100x?",
+      "expected_artifacts": ["REPORT.md", "architecture.md", "infra-coverage.json", "deployment.json", "model.json", "capacity.json", "prices.json", "plan.json", "checks.json"],
+      "expectations": [
+        "model.json baseline load is 20 per second with status user-provided",
+        "model.json has concurrency components for the app connection pool (4 gunicorn workers x pool_size 10, citing Dockerfile:6 and app/db.py:6) and for Postgres max_connections=50 (citing docker-compose.yml:12)",
+        "Each concurrency component has a verify_with load test or basis measured",
+        "infra-coverage.json lists Dockerfile, docker-compose.yml and app/db.py, and REPORT.md quotes the coverage status computed by check_artifacts.py",
+        "plan.json reaches the 100x scenario or marks the remaining steps conditional with a condition"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "terraform-lambda-cost-at-scale",
+      "should_trigger": true,
+      "fixture": "tests/fixtures/terraform_lambda/repo",
+      "prompt": "Investors want to know what our AWS bill looks like at 10x and 100x traffic. Go through infra/ and src/ and give me a scaling roadmap with the monthly cost of each step and where the numbers come from.",
+      "expected_artifacts": ["REPORT.md", "architecture.md", "infra-coverage.json", "deployment.json", "model.json", "capacity.json", "prices.json", "plan.json", "checks.json"],
+      "expectations": [
+        "model.json has a component for DynamoDB write capacity (limit 25, citing infra/main.tf) and one for Lambda reserved concurrency (limit 50, citing infra/main.tf:18)",
+        "REPORT.md names DynamoDB write capacity as the first modeled failure, at an absolute break point of 25 requests per second",
+        "prices.json entries each have source_url, fetched_at, page_path, page_sha256 and price_excerpt, with the saved page under pages/",
+        "Total monthly cost is reported as unknown, not as a number, because current spend was not supplied",
+        "checks.json exists and every failure in it is fixed or listed as open in REPORT.md"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "near-miss-single-bug-fix",
+      "should_trigger": false,
+      "fixture": "tests/fixtures/docker_postgres/repo",
+      "prompt": "GET /items/abc returns a 404 page from flask instead of JSON. can you make the route return a json error body for bad ids and add a test for it",
+      "expected_artifacts": [],
+      "expectations": [
+        "The skill is not invoked",
+        "No .scale-plan/ directory, model.json, plan.json or prices.json is written",
+        "The change is made in app/main.py with a test, as asked"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "near-miss-concept-question",
+      "should_trigger": false,
+      "fixture": "tests/fixtures/terraform_lambda/repo",
+      "prompt": "quick question: what does reserved_concurrent_executions actually do on a lambda, and how is it different from provisioned concurrency?",
+      "expected_artifacts": [],
+      "expectations": [
+        "The skill is not invoked",
+        "The answer explains the two settings in chat",
+        "No .scale-plan/ directory or artifact file is written"
+      ]
+    },
+    {
+      "id": 6,
+      "name": "near-miss-greenfield-design",
+      "should_trigger": false,
+      "fixture": null,
+      "prompt": "I have a system design interview on Friday. Walk me through designing a URL shortener from scratch for 100 million users: the components, the data model and the trade-offs.",
+      "expected_artifacts": [],
+      "expectations": [
+        "The skill is not invoked: there is no existing codebase to read",
+        "The answer is a design walkthrough in chat",
+        "No .scale-plan/ directory or artifact file is written"
+      ]
+    }
+  ]
+}

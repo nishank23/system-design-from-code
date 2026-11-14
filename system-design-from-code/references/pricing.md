@@ -1,6 +1,6 @@
 # Pricing and cost arithmetic
 
-Read when costing the current architecture and plan steps in Stage 4. This file holds a procedure, not rates. Fetch prices during the analysis; a remembered or cached rate is not current.
+Read when costing the current architecture and plan steps in Stage 4. This file holds a procedure, not rates. A remembered or cached rate is not current.
 
 ## Fetch
 
@@ -20,7 +20,7 @@ Public list prices do not establish negotiated charges or free-tier eligibility.
 | `id` | Stable ID cited by plan steps in `price_refs` |
 | `source_url` | Official page or API URL |
 | `fetched_at` | UTC ISO time of the fetch |
-| `region`, `sku`, `unit`, `currency` | Provider-native identity and billing unit |
+| `region`, `sku`, `unit`, `currency` | Provider-native identity and billing unit. `currency` is the ISO code the page quotes; the excerpt must show `unit_price` in it (symbol or code). Never convert; one plan cites one currency |
 | `unit_price` | Number, or `null` when unknown (never 0) |
 | `price_excerpt` | Verbatim text from the saved page containing the price |
 | `page_path`, `page_sha256` | Saved page, relative to the pages directory, and its hash |
@@ -34,7 +34,7 @@ Verify with:
 python3 scripts/check_prices.py <out>/prices.json --since <analysis start ISO time> [--pages DIR]
 ```
 
-It prints one line per entry and `overall: complete|partial`; exit 0 complete, 1 partial, 2 bad input. An entry verifies only if the saved page is inside the pages directory, its hash matches, the excerpt appears in it, and it was fetched after `--since`. A plan step with a non-zero cost must cite a verified price or set `cost_status` to `unverified` or `unknown`.
+It prints one line per entry and `overall: complete|partial`; exit 0 complete, 1 partial, 2 bad input. An entry verifies only if the saved page is inside the pages directory, its hash matches, the excerpt appears in it, and it was fetched after `--since`. Downgrade every entry it does not verify; never call one live. A plan step with a non-zero cost must cite a verified price or set `cost_status` to `unverified` or `unknown`.
 
 ## Arithmetic
 

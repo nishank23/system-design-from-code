@@ -1,0 +1,8 @@
+{
+  "currency": "USD",
+  "steps": [
+    {"title": "Raise events table write_capacity to 100",
+     "changes": {"DynamoDB write capacity": {"limit": 100}},
+     "monthly_cost_delta": 37.5, "price_refs": ["wcu-month"]}
+  ]
+}

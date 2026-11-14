@@ -1,0 +1,8 @@
+{
+  "status": "complete",
+  "unresolved": [],
+  "files": [
+    {"path": "infra/main.tf", "read_status": "complete"},
+    {"path": "infra/variables.tf", "read_status": "complete"}
+  ]
+}
