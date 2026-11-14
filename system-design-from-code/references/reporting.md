@@ -4,19 +4,27 @@ Read when writing the final artifacts. Persist a report even when stages block; 
 
 ## Artifacts
 
-In the output directory write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. Then run `scripts/check_artifacts.py`, which writes `checks.json`; fix every failure it prints, or state it in REPORT.md as an open failure.
+In the output directory write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `scripts/check_artifacts.py` then writes `checks.json`.
 
 ## REPORT.md
 
-1. **Outcome:** configured architecture, first modeled failure, target and headroom, recommended cost and stop reason. Label each claim measured, documented, modeled, assumed or unknown.
-2. **Stage status:** each stage, its artifact, and unresolved work.
+Start with **For the owner**, before section 1: 3 to 5 plain sentences, no jargon, file paths or multipliers.
+
+- How many active users the system handles today: about N, from `first_failure.break_users`. Without `baseline.users`, write "unknown" and name the one measurement needed; never state or estimate a user number.
+- What fails first, in everyday words (what a user would notice), and the first fix with its monthly cost, or "cost unknown".
+- How sure the estimate is, repeating the baseline's provenance label: `measured`, `assumed` or `unknown`.
+
+1. **Outcome:** configured architecture, first modeled failure, target and headroom, recommended cost and stop reason. Label each claim measured, documented, modeled, assumed or unknown. With `baseline.users`, add the line "First modeled failure at about N active users" from `first_failure.break_users`, with its status.
+2. **Stage status:** each stage `complete`, `partial` or `blocked` with evidence, its artifact, and unresolved work. An independent review of the artifacts is optional; without one, label the report unreviewed.
 3. **Current architecture:** environments, resources and critical flows with `path:line` citations. Configured intent versus verified deployment from `deployment.json`; drift unverified unless shown.
-4. **Infrastructure coverage:** quote the computed status from `checks.json` (for example `Infrastructure coverage: partial`), discovered versus fully read files, external references, exclusions and their impact. Never claim complete coverage the checker did not compute.
-5. **Load inputs:** each value, unit, window, and provenance (`measured`, `user-provided`, `documented`, `assumed`, `unknown`) with its source. Only inputs with a measurement source may be called measured or current traffic; daily averages are not peaks.
-6. **1x/10x/100x:** demand and utilization per component, limit and source, breaches, first failure, uncertainty. Theoretical contention limits name the load test that would confirm them.
+4. **Infrastructure coverage:** quote the computed status from `checks.json` (for example `Infrastructure coverage: partial`), discovered versus fully read files, external references, exclusions and their impact.
+5. **Load inputs:** each value, unit, window, provenance status and source.
+6. **1x/10x/100x:** per scenario, demand, utilization and headroom (default 70%) per component, limit and source, every breach, first failure, uncertainty. With a zero, assumed or unknown baseline, lead with the absolute break point, not a multiplier. Theoretical contention limits name the load test that would confirm them.
 7. **Immediate fixes:** demonstrated correctness, security or availability issues, separate from capacity steps.
-8. **Ordered plan:** per step: constraint and code path, change, monthly delta, cumulative delta, resulting total, new bottleneck, verification, risk, rollback. The plan reaches the largest scenario, or marks remaining steps conditional with their condition. Unknown current spend makes totals and budget compliance unknown.
-9. **Prices:** region, SKU, unit, currency, fetch time, source, quantities, known subtotal versus complete total; one-time work apart from recurring spend.
+8. **Ordered plan:** per step: constraint and source, files or configuration changed, fixed monthly delta, cumulative delta, resulting fixed total, usage cost per scenario after the step, new bottleneck, verification, risk, rollback. The plan reaches the largest scenario, or marks remaining steps conditional with their condition. Unknown current spend makes totals and budget compliance unknown. Show fixed cost and usage cost in separate columns and do not add them: recorded spend may already include current usage.
+9. **Prices:** region, SKU, unit, currency, fetch time, source, quantities, known subtotal versus complete total; one-time work apart from recurring spend. Usage cost apart from fixed cost: per entry and scenario, units per month, free units, billable units, rate and cost, with the 730-hour month stated; an unknown price or baseline is shown as unknown, never 0.
 10. **Unknowns:** missing measurements and evidence, residual risk, exact stop reason.
 
-Do not invent a safe-load number when limits are unknown. Each recommendation explains why it fits the actual infrastructure.
+Do not invent a safe-load number when limits are unknown.
+
+Example: [examples/sample-run/REPORT.md](../examples/sample-run/REPORT.md).

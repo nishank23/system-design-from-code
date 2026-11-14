@@ -162,11 +162,24 @@ def summarize(rows):
     }
 
 
+SHIPPED_SKILL = HERE.parents[1] / "system-design-from-code" / "SKILL.md"
+
+
+def read_description(path):
+    """Description text from a file, or the shipped description in SKILL.md when path is None."""
+    if path is not None:
+        return path.read_text(encoding="utf-8")
+    for line in SHIPPED_SKILL.read_text(encoding="utf-8").splitlines():
+        if line.startswith("description:"):
+            return line[len("description:"):].strip()
+    raise ValueError(f"no description in {SHIPPED_SKILL}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--eval-set", type=Path, default=HERE / "eval-set.json")
-    parser.add_argument("--description-file", type=Path, required=True)
-    parser.add_argument("--control-description-file", type=Path, default=HERE / "desc-v0.txt")
+    parser.add_argument("--description-file", type=Path, help="default: the description shipped in SKILL.md")
+    parser.add_argument("--control-description-file", type=Path, help="default: the description shipped in SKILL.md")
     parser.add_argument("--control-case", type=int, default=6, help="1-based should-trigger case")
     parser.add_argument("--smoke-only", action="store_true")
     parser.add_argument("--runs", type=int, default=2)
@@ -182,8 +195,8 @@ def main():
     if not 1 <= args.control_case <= len(cases) or cases[args.control_case - 1]["should_trigger"] is not True:
         parser.error("control-case must select a should-trigger case")
 
-    description = args.description_file.read_text(encoding="utf-8")
-    control_description = args.control_description_file.read_text(encoding="utf-8")
+    description = read_description(args.description_file)
+    control_description = read_description(args.control_description_file)
     with tempfile.TemporaryDirectory(prefix="trigger-control-") as path:
         project = Path(path)
         prepare_project(project, control_description)

@@ -1,0 +1,9 @@
+{
+  "configured": [
+    {"host": "Docker Compose", "plan_tier": "unknown", "region": "unknown",
+     "evidence": ["docker-compose.yml:1-12", "Dockerfile:6"]}
+  ],
+  "verified": {"status": "unverified", "evidence": []},
+  "current_monthly_spend_usd": null,
+  "spend_status": "unknown"
+}

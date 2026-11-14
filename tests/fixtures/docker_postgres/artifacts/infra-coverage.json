@@ -1,0 +1,9 @@
+{
+  "status": "complete",
+  "unresolved": [],
+  "files": [
+    {"path": "Dockerfile", "read_status": "complete"},
+    {"path": "app/db.py", "read_status": "complete"},
+    {"path": "docker-compose.yml", "read_status": "complete"}
+  ]
+}

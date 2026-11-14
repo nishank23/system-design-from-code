@@ -76,7 +76,7 @@ class TriggerEvalTests(unittest.TestCase):
     def test_failed_control_prevents_bulk_trials_and_persists_no_score(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.json"
-            argv = ["run_trigger_eval", "--description-file", str(runner.HERE / "desc-v0.txt"), "--out", str(output)]
+            argv = ["run_trigger_eval", "--out", str(output)]  # tests the description shipped in SKILL.md
             with patch.object(sys, "argv", argv), patch("sys.stderr", new=io.StringIO()), \
                     patch.object(runner, "prepare_project"), patch.object(runner, "run_cases") as bulk, \
                     patch.object(runner, "run_once", return_value={"status": "error", "reason": "quota"}):

@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "id": "db-host-large",
+      "source_url": "https://db.example.com/pricing",
+      "region": "us-east",
+      "sku": "large-300-connections",
+      "unit": "month",
+      "unit_price": 40.0,
+      "price_excerpt": "$40.00 per month",
+      "page_path": "db-pricing.html",
+      "currency": "USD",
+      "fetched_at": "2026-11-01T12:00:00Z",
+      "page_sha256": "d75de89ac4d91654d1cee9b8c5222f2d01f0f88fda3cdad5dd4ce3298d9ef857"
+    }
+  ]
+}

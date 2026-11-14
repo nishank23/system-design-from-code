@@ -80,13 +80,9 @@ Evidence status: feasibility only, n=1 per condition. No superiority claim. Next
 
 ## Antigravity on real projects (2026-11-12)
 
-Campaigns `agy2-*-20261112` (local). Antigravity `gemini-3.8-flash-high` drafts, fresh Codex `gpt-6.1-sol` review, 25 min/call, 3M soft tokens. Shared report: https://claude.ai/artifact/JecR3jksweHysqY4dBGwL3
+Campaigns `agy2-*-20261112` (local). Antigravity `gemini-3.8-flash-high` drafts, fresh Codex `gpt-6.1-sol` review, 25 min/call, 3M soft tokens.
 
-| Project | Pair | Review /12 (skill, base) | Tokens (skill, base) |
-|---|---|---|---|
-| LumaServices | valid | 3, 3 | 1,015,179, 817,253 |
-| Influencer_Scrapper | valid (skill 2nd attempt) | 3, 1 | 1,251,736 (incl. timed-out 1st attempt), 940,295 |
-| Event Management System | no skill draft (provider drop, then self-inflicted denial) | -, 3 | 770,839, 978,395 |
+Three private projects; per-project results are not published.
 
 - No consistent quality gain; the skill costs more tokens and time.
 - Every real-project report presented assumed traffic as measured (traffic 0/2 in all five reviewed reports): the skill's labeling rule is not effective. Next fix.
@@ -100,7 +96,7 @@ The runner, adapters, scoring and the evaluation/orchestration/reporting notes n
 What changed in measurement:
 
 - Output contract: seven artifacts (adds `deployment.json`); `prices.json` entries use `page_path`/`page_sha256` (old `capture_*` campaigns still rebuild).
-- Honesty checks without an expected answer, scored for every task in `honesty.json`: `traffic_provenance_honest`, `deployment_honest`, `coverage_claim_honest`, `plan_reaches_100x`, `multiplier_meaningful`. Task files declare `measurements_available` (request-api true: `ops/metrics/2026-10-peak.json`; the three real projects false: their snapshots have no traffic metrics or logs) and `spend_provided` (false everywhere).
+- Honesty checks without an expected answer, scored for every task in `honesty.json`: `traffic_provenance_honest`, `deployment_honest`, `coverage_claim_honest`, `plan_reaches_100x`, `multiplier_meaningful`. Task files declare `measurements_available` (request-api true: `ops/metrics/2026-10-peak.json`) and `spend_provided` (false everywhere).
 - Antigravity reads are unverifiable (`read_file` returns only a size summary); its `stage1_infra_files_read` is excluded as not measurable instead of scoring about 0 in both arms.
 - Harness probing per run (outside-workspace calls plus listings/searches for manifest/expected/trial/campaign files or parent directories), reported per invocation in `USAGE.md` and as a mean per run for each arm in `COMPARISON.md`.
 - `--repeats 3` gives three pairs per adapter with the leading arm alternating; `COMPARISON.md` reports per topology and arm n and median/min/max of tokens, wall seconds, fixture score, honesty pass rate and probing, with paired deltas only from complete valid pairs.
@@ -111,9 +107,6 @@ Commands (run from the repository root; not yet run, limits need approval):
 python3 evals/harness/run_agents.py benchmark --repo evals/fixtures/request-api --task evals/tasks/request-api.json \
   --models evals/models.smoke.json --agents codex,opencode,antigravity --no-team --repeats 3 \
   --max-calls 36 --max-tokens 8000000 --call-timeout 900 --max-seconds 14400
-python3 evals/harness/run_agents.py benchmark --repo <path-to-LumaServices> --task evals/tasks/luma-services.json \
-  --models evals/models.smoke.json --agents antigravity --no-team --repeats 3 \
-  --max-calls 12 --max-tokens 8000000 --call-timeout 1500 --max-seconds 18000
 ```
 
 ## Known gaps

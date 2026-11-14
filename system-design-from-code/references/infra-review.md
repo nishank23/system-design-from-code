@@ -33,8 +33,6 @@ Write:
 
 ## deployment.json
 
-Config files show configured intent, not what is running or what it costs.
-
 ```json
 {"configured": [{"host": "...", "plan_tier": "...", "region": "...", "evidence": ["path:line"]}],
  "verified": {"status": "unverified", "evidence": []},
@@ -43,8 +41,8 @@ Config files show configured intent, not what is running or what it costs.
 
 - `verified.status` stays `unverified` unless evidence from outside the repository (console, CLI output, billing export, user statement) shows the live deployment.
 - Spend defaults to `null` / `unknown`. Never write 0 because a config names a free tier. `user-provided` or `measured` need `spend_source`.
-- `plan.json` `baseline_monthly_cost_usd` must equal the recorded spend, or be omitted when spend is unknown.
+- `plan.json` `baseline_monthly_cost` must equal the recorded spend, or be omitted when spend is unknown.
 
 ## Recommend from the actual constraint
 
-Each recommendation cites the current resource and application path, explains the constraint, names the smallest viable change, and costs it. Check interactions: replicas × per-process pools, autoscaling versus quotas, producer versus consumer rates, batch duration versus schedule, retention and egress growth. Prefer configuration, query/index, batching, pagination, caching or retention fixes; propose new services only when cheaper options fail. A 100x scenario alone does not justify another cloud, microservices or Kubernetes.
+Each recommendation cites the current resource and application path, explains the constraint, names the smallest viable change, and costs it. Check interactions: replicas × per-process pools, autoscaling versus quotas, producer versus consumer rates, batch duration versus schedule, retention and egress growth. Prefer configuration, query/index, batching, pagination, caching or retention fixes; propose a new service only for a demonstrated requirement that cheaper options fail. A 100x scenario alone does not justify another cloud, microservices or Kubernetes.

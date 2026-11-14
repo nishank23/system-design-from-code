@@ -1,0 +1,16 @@
+{
+  "name": "orders-functions (fixture)",
+  "baseline": {"load": 5, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+               "status": "assumed", "source": "scenario: no production metrics in the repo"},
+  "scenarios": [1, 10],
+  "warn_at": 0.7,
+  "components": [
+    {"name": "function concurrent requests", "type": "concurrency", "per_request": 1, "hold_ms": 200, "limit": 800,
+     "limit_source": "maxInstances 10 x concurrency 80 (functions/index.js:10)",
+     "evidence": ["functions/index.js:10"], "basis": "assumed",
+     "verify_with": "load test createOrder and read the active instance count"},
+    {"name": "sms provider rate limit", "type": "throughput", "per_request": 0.5, "limit": 20,
+     "limit_source": "SMS_RATE_LIMIT_PER_SECOND = 20 (functions/index.js:7)",
+     "evidence": ["functions/index.js:6-7", "functions/index.js:13-15"], "basis": "documented"}
+  ]
+}

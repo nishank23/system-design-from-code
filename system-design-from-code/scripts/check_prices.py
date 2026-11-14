@@ -8,8 +8,10 @@ Each entry names the page it came from (``source_url``), when it was fetched
 (``fetched_at``), the saved page (``page_path``, relative to the pages
 directory) and that file's ``page_sha256``, plus a verbatim ``price_excerpt``.
 An entry is verified only when the saved page exists inside the pages
-directory, its hash matches, the excerpt appears in it, and it was fetched
-between ``--since`` and now. Prints one line per entry and ``overall: <status>``.
+directory, its hash matches, the excerpt appears in it, the excerpt shows
+``unit_price`` as an amount in the entry's ``currency`` (symbol or ISO code;
+amounts are never converted), and it was fetched between ``--since`` and
+now. Prints one line per entry and ``overall: <status>``.
 Exit 0 when every entry verifies, 1 when any does not, 2 on unreadable input.
 Standard library only.
 """
@@ -33,8 +35,49 @@ def page_text(data):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text))).strip()
 
 
-def _amounts(text):
-    return {float(m.replace(",", "")) for m in re.findall(r"\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)", text or "")}
+# Symbols accepted next to the ISO code. Any other currency is matched by its ISO code only.
+# A bare "$" is USD only: the other dollars need their prefix.
+SYMBOLS = {"USD": ("US$", "$"), "EUR": ("\u20ac",), "GBP": ("\u00a3",), "ZAR": ("R",), "INR": ("\u20b9", "Rs.", "Rs"),
+           "AUD": ("A$",), "CAD": ("C$",), "SGD": ("S$",), "NZD": ("NZ$",), "HKD": ("HK$",), "JPY": ("\u00a5",)}
+# Currencies whose prices use "," only to group digits and "." as the decimal mark.
+COMMA_GROUPS = frozenset({"USD", "GBP", "INR", "AUD", "CAD", "SGD", "NZD", "HKD", "JPY", "ZAR"})
+NUMBER = r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d[\d.,]*\d|\d"
+
+
+def _values(number, currency=None):
+    """Values a printed number can mean: '1,234.56' and '1.234,56' are 1234.56; '1,234' is 1234 or 1.234.
+    In a COMMA_GROUPS currency a comma only groups digits, so '1,234' is 1234 alone."""
+    digits = re.sub(r"[^\d.,]", "", number)
+    if currency in COMMA_GROUPS:
+        # A leading-zero number is never grouped, and a comma here is never a decimal mark: no reading.
+        if digits.count(".") > 1 or ("," in digits and digits.startswith("0")):
+            return set()
+        return {float(digits.replace(",", ""))}
+    seps = re.findall(r"[.,]", digits)
+    if not seps:
+        return {float(digits)}
+    head, _, tail = digits.rpartition(seps[-1])
+    whole, values = re.sub(r"[.,]", "", head), set()
+    if seps.count(seps[-1]) == 1:  # the last separator is the decimal mark
+        values.add(float(f"{whole}.{tail}"))
+    if not digits.startswith("0") and len(set(seps)) == 1 and len(tail) == 3 and all(len(g) in (2, 3) for g in re.split(r"[.,]", head)[1:]):
+        values.add(float(whole + tail))  # every separator groups digits (thousands, or lakh as in 2,49,000)
+    return values
+
+
+def _amounts(text, currency="USD"):
+    """Amounts in text written in the given currency (symbol or ISO code, before or after the number)."""
+    code = str(currency or "").upper()
+    marks = "|".join(re.escape(m) for m in (*SYMBOLS.get(code, ()), code) if m)
+    if not marks:
+        return set()
+    # A letter before a mark means another currency (CA$, EUR ending in R); a mark followed by a
+    # number belongs to that number, not to the one before it.
+    # Scientific notation (1.2e-5) is rejected whole: neither its mantissa nor its exponent is an amount.
+    mantissa, exponent = r"(?![\d.,]*[eE][+-]?\d)", r"(?<![\d.,][eE])(?<![\d.,][eE][+-])"
+    pattern = (rf"(?<![A-Za-z])(?:{marks})\s*({NUMBER}){mantissa}"
+               rf"|{exponent}({NUMBER}){mantissa}\s*(?:{marks})(?![A-Za-z]|\s*\d)")
+    return {v for m in re.finditer(pattern, text or "") for v in _values(m.group(1) or m.group(2), code)}
 
 
 def _time(value):
@@ -73,7 +116,7 @@ def _check_entry(price, since, pages_root, records):
     if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) \
             or not math.isfinite(unit_price) or unit_price < 0:
         errors.append("unit_price must be a finite nonnegative number")
-    elif not any(abs(unit_price - a) <= 1e-12 + abs(a) * 1e-9 for a in _amounts(price.get("price_excerpt", ""))):
+    elif not any(abs(unit_price - a) <= 1e-12 + abs(a) * 1e-9 for a in _amounts(price.get("price_excerpt", ""), price.get("currency"))):
         errors.append("unit_price does not appear in the quoted excerpt")
     if records is not None:
         record = records.get(page)

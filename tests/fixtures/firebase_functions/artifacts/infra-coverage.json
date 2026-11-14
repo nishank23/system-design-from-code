@@ -1,0 +1,9 @@
+{
+  "status": "complete",
+  "unresolved": [],
+  "files": [
+    {"path": "firebase.json", "read_status": "complete"},
+    {"path": "firestore.rules", "read_status": "complete"},
+    {"path": "functions/index.js", "read_status": "complete"}
+  ]
+}

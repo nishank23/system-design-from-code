@@ -1,0 +1,9 @@
+{
+  "configured": [
+    {"host": "AWS Lambda", "plan_tier": "unknown", "region": "unknown",
+     "evidence": ["infra/main.tf:10-18"]}
+  ],
+  "verified": {"status": "unverified", "evidence": []},
+  "current_monthly_spend_usd": null,
+  "spend_status": "unknown"
+}

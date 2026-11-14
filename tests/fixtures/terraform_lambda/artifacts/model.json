@@ -1,0 +1,16 @@
+{
+  "name": "ingest-lambda (fixture)",
+  "baseline": {"load": 2, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+               "status": "assumed", "source": "scenario: no production metrics in the repo"},
+  "scenarios": [1, 10],
+  "warn_at": 0.7,
+  "components": [
+    {"name": "Lambda reserved concurrency", "type": "concurrency", "per_request": 1, "hold_ms": 120, "limit": 50,
+     "limit_source": "reserved_concurrent_executions = 50 (infra/main.tf:18)",
+     "evidence": ["infra/main.tf:10-18"], "basis": "assumed",
+     "verify_with": "load test the ingest function and read ConcurrentExecutions"},
+    {"name": "DynamoDB write capacity", "type": "throughput", "per_request": 1, "limit": 25,
+     "limit_source": "write_capacity = 25, billing_mode PROVISIONED (infra/main.tf:22-24)",
+     "evidence": ["infra/main.tf:22-24", "src/handler.py:11"], "basis": "documented"}
+  ]
+}
