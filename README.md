@@ -1,13 +1,6 @@
 # system-design-from-code
 
-An agent skill that plans how an existing system must change to handle growth, grounded in its actual code: it maps the architecture from the repo, finds what breaks first at 1x, 10x and 100x load, fetches current cloud prices, and writes a step-by-step plan with a monthly cost per step.
-
-| Folder | What it is |
-|---|---|
-| `system-design-from-code/` | The skill package and nothing else (`SKILL.md`, `references/`, `scripts/capacity_calc.py` and its helper scripts). This is what gets installed and what with-skill trials receive. |
-| `evals/harness/` | The evaluation harness, kept outside the skill package: `run_agents.py` (multi-agent runner and with/without benchmark), `scale_agents/`, and `EVALUATION.md`, `ORCHESTRATION.md`, `REPORTING.md`. |
-| `evals/` | Fixtures, expected answers (kept outside fixture source), task files and offline tests (`python3 -m unittest discover -s evals/tests`). |
-| `skill-kit/` | Docs for building skills with Claude and reviewing them with Fable, plus this skill's spec, evals and changelog. |
+An agent skill that plans how an existing system must change to handle growth, grounded in its actual code. It maps the architecture from the repo, finds what breaks first at 1x, 10x and 100x load, fetches current cloud prices, and writes an ordered scaling plan with a monthly cost per step.
 
 ## Install
 
@@ -17,36 +10,53 @@ Claude Code:
 cp -R system-design-from-code ~/.claude/skills/
 ```
 
-Requires `python3` for the calculator script.
-
-Codex, OpenCode, Antigravity (workspace staging; copies only the skill package; shows a diff before replacing):
+Codex:
 
 ```bash
-python3 evals/harness/run_agents.py install --workspace <repo> --agents codex,opencode,antigravity
+cp -R system-design-from-code ~/.codex/skills/
 ```
 
-## Benchmarks
+Requires `python3`. The skill never changes the target's code; it writes only to a new `.scale-plan/<run>/` directory.
 
-Run from the repository root. Campaigns go to `system-design-from-code-workspace/` (git-ignored) unless `--output` is given. `preflight` without `--live` makes no model call.
+## Use
+
+Ask in plain words inside the target repo, for example:
+
+> What breaks first at 10x and 100x our load? Give me a step-by-step scaling plan with the monthly AWS cost of each step. Don't modify the code.
+
+Output: `REPORT.md`, `architecture.md`, `model.json`, `capacity.json`, `prices.json` (with saved price pages), `plan.json`, `deployment.json`, `infra-coverage.json`. Check a run with:
 
 ```bash
-python3 evals/harness/run_agents.py preflight --output system-design-from-code-workspace/preflight --models evals/models.smoke.json
-
-# 3 counterbalanced with/without pairs per adapter on the request-api fixture (36 calls incl. reviews)
-python3 evals/harness/run_agents.py benchmark --repo evals/fixtures/request-api --task evals/tasks/request-api.json \
-  --models evals/models.smoke.json --agents codex,opencode,antigravity --no-team --repeats 3 \
-  --max-calls 36 --max-tokens 8000000 --call-timeout 900 --max-seconds 14400
-
-# 3 pairs on a real project (no expected answer: honesty checks, tokens, time and probing only)
-python3 evals/harness/run_agents.py benchmark --repo <path-to-LumaServices> --task evals/tasks/luma-services.json \
-  --models evals/models.smoke.json --agents antigravity --no-team --repeats 3 \
-  --max-calls 12 --max-tokens 8000000 --call-timeout 1500 --max-seconds 18000
-
-python3 evals/harness/run_agents.py report --campaign system-design-from-code-workspace/<campaign>
+python3 system-design-from-code/scripts/check_artifacts.py --repo <repo> --out <repo>/.scale-plan/<run> --since <run start UTC>
+python3 system-design-from-code/scripts/check_prices.py <repo>/.scale-plan/<run>/prices.json --since <run start UTC>
 ```
 
-These limits exceed the approved smoke defaults in `evals/harness/EVALUATION.md`; they need separate approval before running. Details: `evals/harness/ORCHESTRATION.md` and `evals/harness/REPORTING.md`.
+## Layout
 
-## Status
+| Folder | Contents |
+|---|---|
+| `system-design-from-code/` | The installable skill: `SKILL.md`, `references/`, `scripts/` (capacity calculator, price and artifact checkers) |
+| `evals/` | Fixtures, tasks, expected answers, offline tests (`python3 -m unittest discover -s evals/tests`) and the multi-agent harness in `evals/harness/` |
+| `skill-kit/` | Skill spec, eval history and changelog |
 
-Tested on one Firebase app: passed 14/14 checks vs 68% without the skill. Multi-agent smoke on a Terraform fixture (2026-11-12, n=1): Codex with the skill 11/11 vs 10/11 post-hoc at +25% tokens; team and other solo pairs incomplete. Antigravity on three real projects showed no consistent quality gain at 12-24% more tokens. The harness now scores expectation-free honesty checks and harness probing so real-project runs are measured too. See `skill-kit/system-design-from-code/EVALS.md`.
+## Results on real GitHub projects (Codex, 2026-11-13)
+
+Codex CLI 0.163.0 with `gpt-6.1-sol`, one fresh session per repo, prompt as above (the skill was not named; it triggered on its own in all 4). Results were rechecked independently with the skill's own checkers.
+
+| Repo | Stack | `check_artifacts.py` | Prices | Valid `path:line` citations | First bottleneck found |
+|---|---|---|---|---|---|
+| [akhq](https://github.com/tchiotludo/akhq) | Java, Kafka, Helm | pass | complete | 10/10 | Per-tail Kafka consumers exhaust memory near 21 req/s |
+| [kutt](https://github.com/thedevs-network/kutt) | Node, Postgres, Redis | pass | complete | 11/11 | Visit-analytics workers saturate near 175 req/s |
+| [listmonk](https://github.com/knadh/listmonk) | Go, Postgres | pass | complete | 16/16 | Campaign workers (`app.concurrency 10`) and DB pool (`max_open: 25`) |
+| [linkding](https://github.com/sissbruecker/linkding) | Python, Django | pass | complete | 11/11 | Background job queue near 5 req/s with 2 uWSGI processes |
+
+In every run the baseline load was labelled `assumed` (no metrics were supplied), deployment stayed `unverified`, unknown costs stayed `null` rather than $0, and the target code was left unmodified.
+
+Known issues:
+
+- Running several Codex sessions in parallel exhausts the usage quota quickly; run them one at a time.
+- `codex exec resume` has no `-s` flag. Pass `-c sandbox_mode="workspace-write"` or a resumed session cannot write its artifacts.
+- When current spend is unknown, linkding's plan left `monthly_cost_delta_usd` null on every step; the estimate is only in `reference_cost.reference_delta_usd`.
+- Codex wrote its own helper scripts into the output directory.
+
+Earlier evaluations (Firebase app, Terraform fixture, Antigravity runs) are in `skill-kit/system-design-from-code/EVALS.md`.
