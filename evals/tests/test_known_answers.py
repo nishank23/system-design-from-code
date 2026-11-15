@@ -46,6 +46,7 @@ class KnownAnswerTests(unittest.TestCase):
             (out / file).write_text(value if isinstance(value, str) else json.dumps(value))
         capacity = capacity_calc.analyze(answer["model.json"], answer["plan.json"])
         (out / "harness/capacity.json").write_text(json.dumps(capacity))
+        (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(answer["model.json"])))
         (out / "harness/infra-coverage.verified.json").write_text(json.dumps({"status": "complete"}))
         return out
 

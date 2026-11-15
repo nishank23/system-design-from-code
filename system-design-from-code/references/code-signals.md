@@ -2,7 +2,7 @@
 
 Read when tracing request and job paths in Stage 1, after discovering infrastructure with [infra-review.md](infra-review.md). Record actual source ranges and effective configuration, not defaults remembered from another framework version.
 
-For each critical request or job, trace entry point, authentication, data access, external calls, state changes and completion/retry, in its deployed-intent environment. Filenames or a dependency file alone do not establish behavior.
+For each critical request or job, trace entry point, authentication, data access, external calls, state changes and completion/retry, in its deployed-intent environment. Filenames or a dependency file alone do not establish behavior. For each number you model, record `{"cite": "path:line", "quote": "<the text there that states it>"}` in the component's `evidence`: cite the lines that set the value, not the file or block around them, and copy the quote verbatim.
 
 ## Database connections and queries
 

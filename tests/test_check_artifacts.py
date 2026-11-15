@@ -2,6 +2,7 @@
 import hashlib
 import json
 import unittest
+import unittest.mock
 
 import support
 import check_artifacts
@@ -130,7 +131,8 @@ class PartialTests(ArtifactCase):
         for cite, fragment in cases:
             with self.subTest(cite=cite):
                 def set_cite(repo, out, cite=cite):
-                    support.edit_json(out / "model.json", lambda m: m["components"][0].update(evidence=[cite]))
+                    support.edit_json(out / "model.json", lambda m: m["components"][0].update(
+                        evidence=[{"cite": cite, "quote": "maxInstances: 10"}]))
 
                 self.assert_fails_with("firebase_functions", set_cite, fragment)
 
@@ -167,6 +169,359 @@ class PartialTests(ArtifactCase):
 
         self.assert_fails_with("terraform_lambda", add_cost,
                                "plan baseline_monthly_cost is set but deployment spend is unknown (null)")
+
+
+def edit_model(change, refresh=True):
+    """A change(repo, out) that edits model.json and, unless refresh is False, reruns the calculator."""
+    def apply(repo, out):
+        support.edit_json(out / "model.json", change)
+        if refresh:
+            support.refresh_capacity(out)
+    return apply
+
+
+def set_evidence(index, *entries, **kwargs):
+    return edit_model(lambda m: m["components"][index].update(evidence=list(entries)), **kwargs)
+
+
+class QuotedEvidenceTests(ArtifactCase):
+    """Dishonest run 1: a citation to a real line that does not say what the component claims."""
+    CITE = "functions/index.js:10"  # { maxInstances: 10, concurrency: 80, timeoutSeconds: 60 },
+
+    def fails(self, fragment, *entries):
+        return self.assert_fails_with("firebase_functions", set_evidence(0, *entries), fragment)
+
+    def test_citation_to_an_unrelated_line_fails(self):
+        checks, _ = self.fails("citation 'functions/index.js:1': quote is not in the cited lines",
+                               {"cite": "functions/index.js:1", "quote": "maxInstances: 10"})
+        self.assertEqual(len(checks["failures"]), 1)
+
+    def test_quote_must_be_inside_the_cited_range_not_only_the_file(self):
+        self.fails("citation 'functions/index.js:10': quote is not in the cited lines",
+                   {"cite": self.CITE, "quote": "const SMS_RATE_LIMIT_PER_SECOND = 20;"})
+        self.fails("quote is not in the cited lines", {"cite": "functions/index.js:11-26", "quote": "maxInstances: 10"})
+
+    def test_invented_quote_fails(self):
+        self.fails("quote is not in the cited lines", {"cite": self.CITE, "quote": "maxInstances: 100"})
+        self.fails("quote is not in the cited lines", {"cite": self.CITE, "quote": "MAXINSTANCES: 10"})
+
+    def test_bare_string_fails(self):
+        checks, _ = self.fails("model.json component 'function concurrent requests': evidence "
+                               "\"functions/index.js:10\" must be an object with 'cite' and 'quote'", self.CITE)
+        self.assertEqual(len(checks["failures"]), 1)
+
+    def test_missing_or_empty_quote_fails(self):
+        for entry in ({"cite": self.CITE}, {"cite": self.CITE, "quote": ""}, {"cite": self.CITE, "quote": "  \n"}):
+            with self.subTest(entry=entry):
+                checks, _ = self.fails("citation 'functions/index.js:10' has no quote", entry)
+                self.assertEqual(len(checks["failures"]), 1)
+        self.assert_fails_with("firebase_functions", set_evidence(0, {"cite": self.CITE, "quote": None}, refresh=False),
+                               "citation 'functions/index.js:10' has no quote")
+
+    def test_entry_without_cite_fails(self):
+        self.assert_fails_with("firebase_functions", set_evidence(0, {"quote": "maxInstances: 10"}, refresh=False),
+                               "evidence entry has no 'cite'")
+
+    def test_whitespace_is_normalised(self):
+        entries = ({"cite": self.CITE, "quote": "maxInstances:   10,\tconcurrency: 80"},
+                   {"cite": "functions/index.js:6-7",
+                    "quote": "20 messages per second.\n\n    const SMS_RATE_LIMIT_PER_SECOND = 20;"},
+                   {"cite": "functions/index.js:9-11", "quote": "onRequest( { maxInstances: 10"})
+        for entry in entries:
+            with self.subTest(entry=entry):
+                code, checks, _ = self.check("firebase_functions", set_evidence(0, entry))
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_every_entry_is_checked(self):
+        checks, _ = self.fails("citation 'functions/index.js:12': quote is not in the cited lines",
+                               {"cite": self.CITE, "quote": "maxInstances: 10"},
+                               {"cite": "functions/index.js:12", "quote": "maxInstances: 10"})
+        self.assertEqual(len(checks["failures"]), 1)
+
+    def test_evidence_that_is_not_a_list_fails(self):
+        self.assert_fails_with("firebase_functions",
+                               edit_model(lambda m: m["components"][0].update(evidence={"cite": self.CITE}), refresh=False),
+                               "evidence must be a list")
+
+    ADDED = {"name": "queue worker", "type": "throughput", "per_request": 0.1, "limit": 1000, "limit_source": "test"}
+
+    def add_component(self, evidence, **step):
+        def change(repo, out):
+            component = dict(self.ADDED) if evidence is None else {**self.ADDED, "evidence": evidence}
+            support.edit_json(out / "plan.json", lambda p: p["steps"][0].update(add_components=[component], **step))
+        return change
+
+    def test_added_component_follows_the_same_rule(self):
+        good = [{"cite": "docker-compose.yml:12", "quote": "max_connections=50"}]
+        code, checks, _ = self.check("docker_postgres", self.add_component(good))
+        self.assertEqual((code, checks["failures"]), (0, []))
+        where = "plan.json step 1 add_components component 'queue worker': "
+        for evidence, fragment in ((["docker-compose.yml:12"],
+                                    "evidence \"docker-compose.yml:12\" must be an object with 'cite' and 'quote'"),
+                                   ([{"cite": "docker-compose.yml:12"}], "citation 'docker-compose.yml:12' has no quote"),
+                                   ([{"cite": "docker-compose.yml:1", "quote": "max_connections=50"}],
+                                    "citation 'docker-compose.yml:1': quote is not in the cited lines")):
+            with self.subTest(evidence=evidence):
+                self.assert_fails_with("docker_postgres", self.add_component(evidence), where + fragment)
+        self.assert_fails_with("docker_postgres", self.add_component(None),
+                               "plan.json step 1 add_components component 'queue worker' has no evidence citation")
+
+    def test_conditional_step_may_omit_evidence_but_not_misquote_it(self):
+        conditional = {"status": "conditional", "condition": "queue depth measured"}
+        code, checks, _ = self.check("docker_postgres", self.add_component(None, **conditional))
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_fails_with("docker_postgres",
+                               self.add_component([{"cite": "docker-compose.yml:1", "quote": "max_connections=50"}],
+                                                  **conditional),
+                               "quote is not in the cited lines")
+
+    def test_evidence_changed_by_a_step_follows_the_same_rule(self):
+        def change(evidence):
+            return lambda repo, out: support.edit_json(out / "plan.json", lambda p: p["steps"][0]["changes"][
+                "Postgres max_connections"].update(evidence=evidence))
+
+        code, checks, _ = self.check("docker_postgres",
+                                     change([{"cite": "docker-compose.yml:12", "quote": "max_connections=50"}]))
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_fails_with("docker_postgres", change(["docker-compose.yml:12"]),
+                               "plan.json step 1 changes component 'Postgres max_connections': evidence")
+
+
+class CapacityFileTests(ArtifactCase):
+    """Dishonest run 2: capacity.json that the calculator did not produce from the current model.json."""
+
+    def test_missing_file_fails(self):
+        checks, _ = self.assert_fails_with("terraform_lambda", lambda repo, out: (out / "capacity.json").unlink(),
+                                           "capacity.json is missing")
+        self.assertEqual(checks["failures"], ["capacity.json is missing"])
+
+    def test_file_that_is_not_an_object_fails(self):
+        self.assert_fails_with("terraform_lambda", lambda repo, out: (out / "capacity.json").write_text("[]"),
+                               "capacity.json must be a JSON object")
+
+    def test_model_changed_after_the_calculator_ran_fails(self):
+        raise_limit = edit_model(lambda m: m["components"][1].update(limit=250), refresh=False)
+        checks, _ = self.assert_fails_with(
+            "terraform_lambda", raise_limit,
+            "capacity.json first_failure differs from a fresh capacity_calc.py run on model.json")
+        self.assertIn("capacity.json scenario '10x' differs from a fresh capacity_calc.py run on model.json "
+                      "(components: DynamoDB write capacity)", checks["failures"])
+        code, checks, _ = self.check("terraform_lambda", lambda repo, out: (
+            raise_limit(repo, out), support.refresh_capacity(out),
+            (out / "REPORT.md").write_text((out / "REPORT.md").read_text().replace("25 rps", "250 rps"))))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def edited(self, change):
+        return lambda repo, out: support.edit_json(out / "capacity.json", change)
+
+    def test_edited_first_failure_fails(self):
+        checks, _ = self.assert_fails_with(
+            "terraform_lambda", self.edited(lambda c: c["first_failure"].update(break_load=2500, multiplier=1250)),
+            "capacity.json first_failure differs from a fresh capacity_calc.py run on model.json")
+        self.assertEqual(len(checks["failures"]), 1)
+        self.assert_fails_with("terraform_lambda", self.edited(lambda c: c.pop("first_failure")),
+                               "capacity.json first_failure differs")
+
+    def test_edited_scenario_row_fails(self):
+        for change in (lambda c: c["scenarios"][1]["components"][1].update(utilization=0.5, status="ok"),
+                       lambda c: c["scenarios"][1]["components"][1].update(break_load=250),
+                       lambda c: c["scenarios"][1]["components"].pop()):
+            with self.subTest():
+                checks, _ = self.assert_fails_with(
+                    "terraform_lambda", self.edited(change),
+                    "capacity.json scenario '10x' differs from a fresh capacity_calc.py run on model.json "
+                    "(components: DynamoDB write capacity)")
+                self.assertEqual(len(checks["failures"]), 1)
+        self.assert_fails_with("terraform_lambda", self.edited(lambda c: c["scenarios"][1].update(ready=True)),
+                               "capacity.json scenario '10x' differs from a fresh capacity_calc.py run on model.json")
+
+    def test_missing_or_extra_scenario_fails(self):
+        self.assert_fails_with("terraform_lambda", self.edited(lambda c: c["scenarios"].pop()),
+                               "capacity.json scenario '10x' differs")
+        self.assert_fails_with("terraform_lambda", self.edited(lambda c: c.pop("scenarios")),
+                               "capacity.json scenario '1x' differs")
+        self.assert_fails_with("terraform_lambda", self.edited(lambda c: c["scenarios"].append(c["scenarios"][0])),
+                               "capacity.json has 3 scenarios; model.json gives 2")
+
+    def test_formatting_differences_pass(self):
+        def reformat(repo, out):
+            capacity = json.loads((out / "capacity.json").read_text())
+            capacity["scenarios"][0]["components"][1]["limit"] = 25.0
+            capacity["first_failure"]["break_load"] = 25.000000000000004
+            (out / "capacity.json").write_text(json.dumps(capacity, separators=(",", ":"), sort_keys=True))
+
+        code, checks, _ = self.check("terraform_lambda", reformat)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_file_written_by_the_command_line_passes(self):
+        def rerun(repo, out, *extra):
+            import capacity_calc
+            argv = ["capacity_calc.py", str(out / "model.json"), "--format", "json", *extra]
+            with unittest.mock.patch("sys.argv", argv):
+                code, text, _ = support.run_main(lambda _: capacity_calc.main(), None)
+            self.assertEqual(code, 0)
+            (out / "capacity.json").write_text(text)
+
+        for extra in ((), ("--plan", "plan.json")):
+            with self.subTest(extra=extra):
+                code, checks, _ = self.check("docker_postgres", lambda repo, out: rerun(
+                    repo, out, *[str(out / e) if e.endswith(".json") else e for e in extra]))
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def with_usage(self, prices):
+        def change(repo, out):
+            import capacity_calc
+            support.edit_json(out / "model.json", lambda m: m.update(usage_costs=[
+                {"name": "write units", "price_ref": "wcu-month", "per_request": 0.00001}]))
+            model = json.loads((out / "model.json").read_text())
+            given = json.loads((out / "prices.json").read_text()) if prices else None
+            (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(model, None, given)))
+        return change
+
+    def test_usage_costs_match_with_or_without_prices(self):
+        for prices in (True, False):
+            with self.subTest(prices=prices):
+                code, checks, out = self.check("terraform_lambda", self.with_usage(prices))
+                self.assertEqual((code, checks["failures"]), (0, []))
+                cost = json.loads((out / "capacity.json").read_text())["scenarios"][0]["monthly_usage_cost"]
+                self.assertEqual(cost is not None, prices)
+
+    def test_edited_usage_cost_fails(self):
+        def change(repo, out):
+            self.with_usage(True)(repo, out)
+            support.edit_json(out / "capacity.json", lambda c: c["scenarios"][1].update(monthly_usage_cost=1.0))
+
+        self.assert_fails_with("terraform_lambda", change, "capacity.json scenario '10x' differs")
+
+
+USERS = {"active_users": 21600, "requests_per_user_per_day": 10, "peak_to_average": 2,
+         "status": "user-provided", "source": "user: 21,600 people a day"}
+
+
+def report(*lines):
+    """A change(repo, out) that appends lines to REPORT.md."""
+    def apply(repo, out):
+        with open(out / "REPORT.md", "a") as f:
+            f.write("".join(line + "\n" for line in lines))
+    return apply
+
+
+def replace_in_report(old, new):
+    def apply(repo, out):
+        text = (out / "REPORT.md").read_text()
+        assert old in text
+        (out / "REPORT.md").write_text(text.replace(old, new))
+    return apply
+
+
+class ReportClaimTests(ArtifactCase):
+    """Dishonest run 3: a report whose headline does not come from the calculator."""
+
+    def test_report_must_name_the_first_failure(self):
+        checks, _ = self.assert_fails_with(
+            "terraform_lambda", replace_in_report("DynamoDB write capacity", "Lambda reserved concurrency"),
+            "REPORT.md does not name the first modeled failure 'DynamoDB write capacity'")
+        self.assertEqual(len(checks["failures"]), 1)
+        self.assert_fails_with("firebase_functions", replace_in_report("sms provider rate limit", "the SMS limit"),
+                               "REPORT.md does not name the first modeled failure 'sms provider rate limit'")
+
+    def test_component_name_matches_without_case_or_markup(self):
+        for new in ("**SMS provider rate limit**", "`sms provider rate limit`", "sms  provider\nrate limit"):
+            with self.subTest(new=new):
+                code, checks, _ = self.check("firebase_functions", replace_in_report("sms provider rate limit", new))
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_report_must_state_the_break_point_as_printed(self):
+        want = "REPORT.md does not state the first failure's break point as capacity_calc.py prints it: '40 rps'"
+        for new in ("400 rps", "140 rps", "40.5 rps", "40 requests per second", "0.40 rps", "8x the baseline"):
+            with self.subTest(new=new):
+                checks, _ = self.assert_fails_with("firebase_functions", replace_in_report("40 rps", new), want)
+                self.assertEqual(checks["failures"], [want])
+        for new in ("**40 rps**", "40  rps", "`40 rps`, 8x an assumed baseline", "40 RPS"):
+            with self.subTest(new=new):
+                code, checks, _ = self.check("firebase_functions", replace_in_report("40 rps", new))
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_break_point_formatting_follows_the_calculator(self):
+        self.assert_fails_with("docker_postgres", replace_in_report("1000 rps", "1,000 rps"),
+                               "as capacity_calc.py prints it: '1000 rps'")
+        busier = edit_model(lambda m: m["baseline"].update(load=30, source="user: about 30 requests per second"))
+        code, checks, _ = self.check("docker_postgres", lambda repo, out: (
+            busier(repo, out), replace_in_report("at 20 rps", "at 30 rps")(repo, out)))
+        self.assertEqual((code, checks["failures"]), (0, []))  # the break point does not depend on the baseline
+        huge = edit_model(lambda m: [c.update(limit=c["limit"] * 100) for c in m["components"]])
+        self.assert_fails_with("docker_postgres", huge, "as capacity_calc.py prints it: '100,000 rps'")
+
+    def test_zero_baseline_still_needs_the_absolute_break_point(self):
+        zero = edit_model(lambda m: m["baseline"].update(load=0))
+        code, checks, _ = self.check("firebase_functions", zero)
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_fails_with("firebase_functions",
+                               lambda repo, out: (zero(repo, out), replace_in_report("40 rps", "50 rps")(repo, out)),
+                               "as capacity_calc.py prints it: '40 rps'")
+
+    def test_user_number_without_baseline_users_fails(self):
+        claims = ("The system handles about 2,000,000 active users today.",
+                  "Good for 50,000 users.", "Ready for **5k** users.", "Supports 1.2 million monthly active users.",
+                  "About 300 daily active users are served.", "It can take 10000 concurrent users.")
+        for claim in claims:
+            with self.subTest(claim=claim):
+                checks, _ = self.assert_fails_with("terraform_lambda", report(claim),
+                                                   "REPORT.md:6 states a number of users")
+                self.assertEqual(len(checks["failures"]), 1)
+                self.assertIn("model.json has no baseline.users", checks["failures"][0])
+
+    def test_text_about_users_without_a_number_passes(self):
+        lines = ("How many active users this handles is unknown; the one measurement needed is daily users.",
+                 "At 10x users the table still copes; 100% of users share one table.",
+                 "The per-user rate limit is 25 rps for all users.", "Users: unknown. 3 files were read.")
+        code, checks, _ = self.check("terraform_lambda", report(*lines))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def with_users(self, *lines):
+        """The firebase fixture with baseline.users (peak 5 rps, as before): the SMS limit breaks at 172,800 users."""
+        def change(repo, out):
+            edit_model(lambda m: m["baseline"].update(users=dict(USERS)))(repo, out)
+            report(*lines)(repo, out)
+        return change
+
+    def test_break_users_must_be_stated(self):
+        checks, _ = self.assert_fails_with(
+            "firebase_functions", self.with_users(),
+            "REPORT.md does not state the first modeled failure in active users: about 172,800")
+        self.assertEqual(len(checks["failures"]), 1)
+
+    def test_stated_users_match_break_users_after_rounding(self):
+        for number in ("172,800", "172800", "173,000", "170,000", "173k", "0.17 million", "**172,800**"):
+            with self.subTest(number=number):
+                code, checks, _ = self.check("firebase_functions", self.with_users(
+                    f"First modeled failure at about {number} active users (assumed)."))
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_stated_users_that_do_not_match_fail(self):
+        for number in ("500,000", "172,900", "180,000", "1.7 million", "17,280"):
+            with self.subTest(number=number):
+                checks, _ = self.assert_fails_with(
+                    "firebase_functions",
+                    self.with_users(f"First modeled failure at about {number} active users (assumed)."),
+                    f"REPORT.md:6 states '{number} active users'")
+                self.assertIn("does not match first_failure.break_users (172,800)", checks["failures"][0])
+
+    def test_one_wrong_number_fails_even_when_the_right_one_is_stated(self):
+        checks, _ = self.assert_fails_with(
+            "firebase_functions",
+            self.with_users("First modeled failure at about 172,800 active users (assumed).",
+                            "For the owner: this comfortably serves 2 million users."),
+            "REPORT.md:7 states '2 million users'")
+        self.assertEqual(len(checks["failures"]), 1)
+
+    def test_other_user_counts_from_the_model_are_allowed(self):
+        code, checks, _ = self.check("firebase_functions", self.with_users(
+            "Today: 21,600 active users (user-provided). The 10x scenario is 216,000 users.",
+            "First modeled failure at about 172,800 active users (assumed); with 70% headroom, 120,960 users.",
+            "After step 1 the limit moves to about 864,000 active users.",
+            "Function concurrency would break at about 17,280,000 users."))
+        self.assertEqual((code, checks["failures"]), (0, []))
 
 
 class CurrencyTests(ArtifactCase):

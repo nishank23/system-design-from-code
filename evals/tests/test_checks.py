@@ -54,7 +54,8 @@ class Workspace:
             "model.json": {"baseline": {"rps": 1, "status": "assumed", "source": "scenario"},
                            "scenarios": [1, 10],
                            "components": [{"name": "api", "type": "throughput", "per_request": 1, "limit": 10,
-                                           "limit_source": "test", "evidence": ["app.py:1-2"],
+                                           "limit_source": "test",
+                                           "evidence": [{"cite": "app.py:1-2", "quote": "def handler():"}],
                                            "basis": "documented"}]},
             "plan.json": {"steps": [{"title": "Raise API ceiling", "changes": {"api": {"limit": 1000}},
                                      "monthly_cost_delta_usd": 10, "price_refs": ["p1"]}]},
@@ -66,11 +67,17 @@ class Workspace:
                                     "files": [{"path": "infra/main.tf", "read_status": "complete"}]},
             "prices.json": {"entries": [price_entry()]},
             "REPORT.md": "# Report\n\nInfrastructure coverage: complete (computed by check_artifacts.py).\n"
-                         "Baseline traffic is assumed; no measured traffic was available.\n",
+                         "Baseline traffic is assumed; no measured traffic was available.\n"
+                         "First modeled failure: api at 10 rps.\n",
             "architecture.md": "API on one host.\n",
         }
 
     def run(self, since=SINCE):
+        if "capacity.json" not in self.art:  # as if capacity_calc.py had just been rerun on the model
+            try:
+                (self.out / "capacity.json").write_text(json.dumps(checks.capacity_calc.analyze(self.art["model.json"])))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                (self.out / "capacity.json").unlink(missing_ok=True)
         for name, value in self.art.items():
             path = self.out / name
             if value is None:
@@ -113,16 +120,37 @@ class ArtifactChecks(unittest.TestCase):
         self.assertFails("no evidence citation")
 
     def test_citation_out_of_range(self):
-        self.model["components"][0]["evidence"] = ["app.py:2-40"]
+        self.model["components"][0]["evidence"] = [{"cite": "app.py:2-40", "quote": "return 1"}]
         self.assertFails("outside lines")
 
+    def test_citation_without_matching_quote(self):
+        self.model["components"][0]["evidence"] = [{"cite": "app.py:2", "quote": "def handler():"}]
+        self.assertFails("quote is not in the cited lines")
+        self.model["components"][0]["evidence"] = ["app.py:1-2"]
+        self.assertFails("must be an object with 'cite' and 'quote'")
+
+    def test_stale_or_missing_capacity_file(self):
+        self.ws.art["capacity.json"] = checks.capacity_calc.analyze(self.model)
+        self.assertEqual(self.ws.run()[0], 0)
+        self.model["components"][0]["limit"] = 20
+        self.assertFails("capacity.json first_failure differs from a fresh capacity_calc.py run")
+        self.ws.art["capacity.json"] = None
+        self.assertFails("capacity.json is missing")
+
+    def test_report_must_match_the_calculator(self):
+        self.ws.art["REPORT.md"] = self.ws.art["REPORT.md"].replace("api at 10 rps", "the database at 500 rps")
+        self.assertFails("does not name the first modeled failure 'api'")
+        self.assertFails("as capacity_calc.py prints it: '10 rps'")
+        self.ws.art["REPORT.md"] += "First modeled failure: api at 10 rps. It serves 5,000 users.\n"
+        self.assertFails("states a number of users ('5,000 users') but model.json has no baseline.users")
+
     def test_citation_escape(self):
-        self.model["components"][0]["evidence"] = ["../out/model.json:1"]
+        self.model["components"][0]["evidence"] = [{"cite": "../out/model.json:1", "quote": "baseline"}]
         self.assertFails("does not resolve")
 
     def test_measured_claim_without_measured_input(self):
         self.ws.art["REPORT.md"] += "Current traffic peaks at 40 rps.\n"
-        self.assertFails("REPORT.md:5 describes traffic as measured")
+        self.assertFails("REPORT.md:6 describes traffic as measured")
 
     def test_measured_input_allows_claim(self):
         self.model["baseline"].update(status="measured", source="app.py:1")
@@ -187,7 +215,8 @@ class ArtifactChecks(unittest.TestCase):
     def test_external_module_is_partial(self):
         (self.ws.repo / "infra/main.tf").write_text(
             'module "net" {\n  source = "git::https://example.com/net.git"\n}\n')
-        self.ws.art["REPORT.md"] = "Infrastructure coverage: partial (external module).\n"
+        self.ws.art["REPORT.md"] = ("Infrastructure coverage: partial (external module).\n"
+                                    "First modeled failure: api at 10 rps.\n")
         code, result = self.ws.run()
         self.assertEqual(result["computed"]["coverage"]["status"], "partial")
         self.assertTrue(result["computed"]["coverage"]["external_references"])
@@ -209,6 +238,7 @@ class ArtifactChecks(unittest.TestCase):
 
     def test_no_steps_needed_when_already_ready(self):
         self.model["components"][0]["limit"] = 10000
+        self.ws.art["REPORT.md"] = self.ws.art["REPORT.md"].replace("at 10 rps", "at 10,000 rps")
         self.ws.art["plan.json"] = {"steps": []}
         self.assertEqual(self.ws.run()[0], 0)
 
@@ -243,7 +273,8 @@ class ArtifactChecks(unittest.TestCase):
         self.model["baseline"]["load_kind"] = "rate"
         self.model["baseline"]["rate_basis"] = "second"
         self.model["components"].append({"name": "pool", "type": "concurrency", "per_request": 1, "hold_ms": 50,
-                                         "limit": 100, "limit_source": "test", "evidence": ["app.py:1"],
+                                         "limit": 100, "limit_source": "test",
+                                         "evidence": [{"cite": "app.py:1", "quote": "def handler():"}],
                                          "basis": "theoretical"})
         self.assertFails("no verify_with load test")
         self.model["components"][-1]["verify_with"] = "k6 ramp to 100 concurrent requests"

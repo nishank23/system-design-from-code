@@ -12,9 +12,10 @@ Read when writing `model.json` or `plan.json`.
   "scenarios": [1, 10, 100],
   "components": [
     { "name": "gunicorn workers", "type": "concurrency", "per_request": 1, "hold_ms": 180, "limit": 8,
-      "limit_source": "4 workers x 2 hosts", "evidence": ["gunicorn.conf.py:3-4"], "basis": "assumed", "verify_with": "load test: mean request time" },
+      "limit_source": "4 workers x 2 hosts", "evidence": [{ "cite": "gunicorn.conf.py:3-4", "quote": "workers = 4" }],
+      "basis": "assumed", "verify_with": "load test: mean request time" },
     { "name": "db storage", "type": "storage", "per_gb": 1, "limit": 100,
-      "evidence": ["infra/rds.tf:9"] }
+      "evidence": [{ "cite": "infra/rds.tf:9", "quote": "allocated_storage = 100" }] }
   ]
 }
 ```
@@ -37,15 +38,27 @@ Read when writing `model.json` or `plan.json`.
 
 **Baseline.** Set `status` and `source`. `status`: `measured`, `user-provided`, `documented`, `assumed` or `unknown` (missing: `unknown`); `measured` requires `source`. `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
 
+**Measured baseline from an export.** `python3 scripts/ingest_metrics.py <export> --timestamp <col> (--count <col> | --rate <col>) --bucket-seconds <n> [--users <col>]` reads a CSV (header row) or a `.json` list of objects and prints JSON. Run it from the analysed repository with a repository-relative path, so `source` resolves.
+
+- Columns: `--timestamp` is each bucket's start (ISO 8601 or Unix seconds; no offset means UTC); `--count` is requests in the bucket, `--rate` is requests per second; `--bucket-seconds` is the bucket size.
+- Output: `peak_rps` (the busiest bucket's average rate, so bursts inside a bucket are higher), `average_rps` (over observed buckets only), `peak_to_average`, `window_start`, `window_end`, `sample_count`, `gaps`, `rejected_rows`, `warnings`, `peak_source` and `baseline`.
+- `baseline` is ready to paste: `{ "load": <peak_rps>, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second", "status": "measured", "source": "<file>:<first row>-<last row>" }`. Rows are CSV line numbers (header is line 1) or 1-based JSON list positions. Add `data_gb` yourself.
+- Under 24 hours of observed buckets do not cover one daily cycle, so their maximum is not a peak: `baseline` is `null`, `peak_source.reason` says why, and the exit code is 1. Gaps do not count toward the 24 hours. Use a longer export, or a named scenario with status `assumed`.
+- Gaps and rows with an unreadable timestamp or a non-numeric, negative or blank value are listed and left out, never filled or interpolated. Report them with the baseline. Duplicate timestamps or rows closer together than the bucket size are an error (exit 2): export one series, one row per bucket.
+- `--users <col>` (daily active users on each row) adds `baseline.users` with `active_users` (the column's mean), `requests_per_user_per_day` and a measured `peak_to_average`, which together reproduce `peak_rps`.
+- A measured peak as `load` overstates `usage_costs`, which read `load` as the month's average; with `--users` the cost uses average load instead.
+
 **Users.** Optional `baseline.users`: `{ "active_users": 21600, "requests_per_user_per_day": 10, "peak_to_average": 2, "status": "measured", "source": "ops/analytics.csv:4" }`. Peak load in rps = `active_users * requests_per_user_per_day / 86400 * peak_to_average`; omit `load`, or give one within 1% of it (anything else is rejected). The model must be per second, not batch. `status` and `source` follow the baseline rules. `peak_to_average` (at least 1) is `assumed` unless `peak_to_average_status` says otherwise, and the derived load takes the weaker of the two statuses, so an assumed ratio makes the baseline `assumed`. Every component row and `first_failure` then report `break_users` = `active_users * break_multiplier`, which assumes users, load and data grow together.
 
-**Component evidence.** Optional `evidence` (`"path:line"` or `"path:start-end"` strings), `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row. Contention limits (pools, workers, locks, concurrency) derived from configuration are `"basis": "theoretical"`; `verify_with` names the load test that would confirm each.
+**Component evidence.** `evidence` is a list of `{ "cite": "path:line" or "path:start-end", "quote": "<verbatim text>" }`. Copy the quote from the cited lines as written. `check_artifacts.py` fails a bare string, a missing quote, and a quote it cannot find in those lines (only whitespace is normalised). Components a plan step adds (`add_components`) follow the same rule. Optional `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row. Contention limits (pools, workers, locks, concurrency) derived from configuration are `"basis": "theoretical"`; `verify_with` names the load test that would confirm each.
 
 **Rules.**
 - Use per-second arrival rates for concurrency math; never substitute records per run for arrivals per second.
 - Little's law needs mean residence/hold time; a p50 latency understates it under skew, so label a median-based hold as an assumption (`basis`) and name the measurement that replaces it (`verify_with`).
 - Separate traffic and storage scenario factors when appropriate (`{"name": "more data", "load_factor": 1, "data_factor": 10}`); disclose a shared linear multiplier when used.
 - Zero modelled demand means no demand in that scenario, not unlimited capacity.
+
+**capacity.json** is the unedited output of `capacity_calc.py model.json --format json` for the final `model.json`. Rerun it after every model change: the checker recomputes `first_failure` and every scenario row and fails a missing or stale file.
 
 **First failure** ranks by the load at which each component breaks (`first_failure.break_load`), matching multiplier order when load > 0. With load 0, throughput, cache and per-second concurrency or memory rank by absolute break point; read storage from its rows.
 
@@ -67,7 +80,8 @@ Optional `usage_costs` price what grows with load. Plan step deltas stay fixed m
 - Cost = `max(0, units - free) x unit_price`. Every scenario row gets `usage_costs` and `monthly_usage_cost`, before and after each plan step.
 - Unknown is `null`, never 0: `baseline.status` `unknown`, no `runs_per_month`, rate basis or `data_gb`, or a missing or `null` price. A total is `null` when any entry is unknown or entries cite more than one currency.
 - Pass prices with `--prices <out>/prices.json` (or `analyze(model, plan, prices)`); without them every usage cost is unknown.
-- In a plan step, `usage_costs` replaces entries of the same name or adds new ones, and `remove_usage_costs` (names) deletes. Budget checks cover fixed cost only.
+- In a plan step, `usage_costs` replaces entries of the same name or adds new ones, and `remove_usage_costs` (names) deletes.
+- Budget checks cover fixed cost only: `budget_status` and `budget_exceeded` never include usage. With `usage_costs`, the plan result and every step also give `max_scenario_usage_cost` (usage cost per month at the largest scenario) and `usage_over_budget`: `true` when that usage cost alone exceeds `monthly_budget`, `null` when there is no budget, the cost is unknown or its currency differs from the plan's. It sits next to `total_monthly_cost`; the two are never added, and the flag never stops the plan.
 
 ## plan.json
 

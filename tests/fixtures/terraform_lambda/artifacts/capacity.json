@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "name": "ingest-lambda (fixture)",
+  "baseline": {
+    "load": 2,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "assumed",
+    "source": "scenario: no production metrics in the repo"
+  },
+  "warn_at": 0.7,
+  "headroom_threshold": 0.7,
+  "scaling_assumption": "Numeric scenarios scale load and data together; object scenarios use independent factors.",
+  "scenarios": [
+    {
+      "name": "1x",
+      "load_factor": 1,
+      "data_factor": 1,
+      "shared_multiplier": true,
+      "load": 2,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "Lambda reserved concurrency",
+          "type": "concurrency",
+          "limit": 50,
+          "limit_source": "reserved_concurrent_executions = 50 (infra/main.tf:18)",
+          "demand": 0.24,
+          "utilization": 0.0048,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 208.33333333333334,
+          "safe_multiplier": 145.83333333333334,
+          "break_arrival_rate": 416.6666666666667,
+          "evidence": [
+            {
+              "cite": "infra/main.tf:10-18",
+              "quote": "reserved_concurrent_executions = 50"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test the ingest function and read ConcurrentExecutions"
+        },
+        {
+          "name": "DynamoDB write capacity",
+          "type": "throughput",
+          "limit": 25,
+          "limit_source": "write_capacity = 25, billing_mode PROVISIONED (infra/main.tf:23-25)",
+          "demand": 2,
+          "utilization": 0.08,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 12.5,
+          "safe_multiplier": 8.75,
+          "break_load": 25.0,
+          "evidence": [
+            {
+              "cite": "infra/main.tf:23-25",
+              "quote": "write_capacity = 25"
+            },
+            {
+              "cite": "src/handler.py:11",
+              "quote": "table.put_item(Item=item)"
+            }
+          ],
+          "basis": "documented",
+          "verify_with": null
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "10x",
+      "load_factor": 10,
+      "data_factor": 10,
+      "shared_multiplier": true,
+      "load": 20,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "Lambda reserved concurrency",
+          "type": "concurrency",
+          "limit": 50,
+          "limit_source": "reserved_concurrent_executions = 50 (infra/main.tf:18)",
+          "demand": 2.4,
+          "utilization": 0.048,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 208.33333333333334,
+          "safe_multiplier": 145.83333333333334,
+          "break_arrival_rate": 416.6666666666667,
+          "evidence": [
+            {
+              "cite": "infra/main.tf:10-18",
+              "quote": "reserved_concurrent_executions = 50"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test the ingest function and read ConcurrentExecutions"
+        },
+        {
+          "name": "DynamoDB write capacity",
+          "type": "throughput",
+          "limit": 25,
+          "limit_source": "write_capacity = 25, billing_mode PROVISIONED (infra/main.tf:23-25)",
+          "demand": 20,
+          "utilization": 0.8,
+          "ready": false,
+          "status": "warn",
+          "demand_status": "modeled demand",
+          "break_multiplier": 12.5,
+          "safe_multiplier": 8.75,
+          "break_load": 25.0,
+          "evidence": [
+            {
+              "cite": "infra/main.tf:23-25",
+              "quote": "write_capacity = 25"
+            },
+            {
+              "cite": "src/handler.py:11",
+              "quote": "table.put_item(Item=item)"
+            }
+          ],
+          "basis": "documented",
+          "verify_with": null
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": false
+    }
+  ],
+  "first_failure": {
+    "component": "DynamoDB write capacity",
+    "multiplier": 12.5,
+    "safe_multiplier": 8.75,
+    "break_load": 25.0,
+    "break_load_unit": "rps",
+    "multiplier_basis": "assumed baseline",
+    "status": "modeled linear break point"
+  },
+  "warnings": [
+    "Baseline load is assumed; read absolute break points first."
+  ],
+  "target": null,
+  "target_ready": null
+}
