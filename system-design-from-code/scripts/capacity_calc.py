@@ -29,6 +29,10 @@ HOURS_PER_MONTH = 730  # billing convention used for usage costs
 # output next to the neutral key when the plan currency is USD.
 MONEY_KEYS = ("monthly_cost_delta", "cumulative_delta", "total_monthly_cost", "proposed_total_monthly_cost",
               "baseline_monthly_cost", "monthly_budget")
+RANGE_FIELDS = ("hold_ms", "per_request", "per_request_mb", "hit_ratio")  # inputs that may carry a low/high range
+RANGE_BASES = ("assumed", "theoretical")
+SENSITIVITY_INPUTS = ("limit", "per_request", "per_request_mb", "per_gb", "hold_ms", "hit_ratio")
+SENSITIVITY_FACTORS = (0.5, 2)
 LOAD_PER_MONTH = {"second": HOURS_PER_MONTH * 3600, "minute": HOURS_PER_MONTH * 60, "hour": HOURS_PER_MONTH,
                   "day": HOURS_PER_MONTH / 24}
 
@@ -138,6 +142,23 @@ def validate_component(c, where):
         fail(f"{where} '{c['name']}'.basis must be one of {BASES}")
     if c.get("verify_with") is not None and not isinstance(c["verify_with"], str):
         fail(f"{where} '{c['name']}'.verify_with must be a string")
+    ranges = c.get("ranges")
+    if ranges is not None:
+        if not isinstance(ranges, dict):
+            fail(f"{where} '{c['name']}'.ranges must be an object")
+        if ranges and c.get("basis") not in RANGE_BASES:
+            fail(f"{where} '{c['name']}'.ranges needs basis, one of {RANGE_BASES}")
+        for key, span in ranges.items():
+            at = f"{where} '{c['name']}'.ranges.{key}"
+            if key not in RANGE_FIELDS or key not in c:
+                fail(f"{at}: not an input of this component; a range goes on one of {RANGE_FIELDS}")
+            if not isinstance(span, dict) or set(span) != {"low", "high"}:
+                fail(f"{at} must be {{'low': number, 'high': number}}")
+            low, high = _number(span["low"], f"{at}.low"), _number(span["high"], f"{at}.high")
+            if not low <= c[key] <= high:
+                fail(f"{at}: needs low <= {key} <= high (a step that changes {key} must change its range too)")
+            if key == "hit_ratio" and high > 1:
+                fail(f"{at}.high must be at most 1")
 
 
 def validate_usage_cost(u, where):
@@ -304,6 +325,7 @@ def validate_model(model):
         value, key = _money_field(model, field)
         if value is not None:
             _number(value, key)
+    _factors(model)
     usage = model.get("usage_costs", [])
     if not isinstance(usage, list):
         fail("usage_costs must be a list")
@@ -408,6 +430,32 @@ def _rank(c, base):
     return math.inf
 
 
+def _variant(c, end):
+    """c with each ranged input at the value that breaks earliest (end "low") or latest ("high")."""
+    flip = {"low": "high", "high": "low"}
+    return {**c, **{k: span[end if k == "hit_ratio" else flip[end]] for k, span in (c.get("ranges") or {}).items()}}
+
+
+def _spread(c, fn):
+    """fn(component) at the low break, at the stated value and at the high break; a break that never comes
+    (infinite) is None."""
+    out = {"low": fn(_variant(c, "low")), "value": fn(c), "high": fn(_variant(c, "high"))}
+    return {k: None if v is None or math.isinf(v) else v for k, v in out.items()}
+
+
+def _users_at(c, base):
+    m = break_multiplier(c, base)
+    return None if m is None or math.isinf(m) else _break_users(base, m)
+
+
+def fmt_range(span, unit):
+    """A low/value/high break point as printed: 'LOW to HIGH', or the single point when they are equal."""
+    if span["low"] == span["high"]:
+        return fmt_point(span["value"], unit)
+    return f"{fmt_point(span['low'], unit)} to " + ("no modeled limit" if span["high"] is None
+                                                     else fmt_point(span["high"], unit))
+
+
 def fmt_point(value, unit):
     return "no demand per unit" if value is None else f"{value:,.0f} {unit}" if value >= 1e4 else f"{value:.4g} {unit}"
 
@@ -433,12 +481,54 @@ def _failure(components, base, threshold):
         return {**out, "status": "no baseline load; no load-driven component to rank" if zero
                 else "no demand under this scenario"}
     out.update(component=c["name"], break_load=key)
+    if any(x.get("ranges") for x in components):
+        # Ranges only when the model has any, so a model without them gives the output it always did.
+        spans = [(x, _spread(x, lambda v: _rank(v, base))) for x in sorted(components, key=lambda x: _rank(x, base))]
+        mine = next(span for x, span in spans if x is c)
+        edge = math.inf if mine["high"] is None else mine["high"]
+        out.update(break_load_range=mine, assumed_inputs=sorted(c.get("ranges") or {}),
+                   possible_first_failures=[{"component": x["name"], "break_load": span} for x, span in spans
+                                            if span["low"] is not None and span["low"] <= edge])
+        if "users" in base and not zero:
+            out["break_users_range"] = _spread(c, lambda v: _users_at(v, base))
     if zero:
         return {**out, "status": "no baseline load; break_load is the absolute break point, multipliers are undefined"}
     if "users" in base:
         out["break_users"] = _break_users(base, multiplier)
     return {**out, "multiplier": multiplier, "safe_multiplier": multiplier * threshold,
             "status": "modeled linear break point"}
+
+
+def _price(value):
+    return None if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+        or value < 0 else value
+
+
+def _tiers(entry):
+    """Usable tiers of a price entry, else None: [{"up_to": billable units or None, "unit_price"}, ...] with
+    rising up_to; only the last tier may be open-ended (None)."""
+    tiers = entry.get("tiers")
+    if not isinstance(tiers, list) or not tiers \
+            or not all(isinstance(t, dict) and _price(t.get("unit_price")) is not None for t in tiers):
+        return None
+    caps = [t.get("up_to") for t in tiers]
+    caps = caps[:-1] if caps[-1] is None else caps
+    if not all(_price(cap) for cap in caps) or any(a >= b for a, b in zip(caps, caps[1:])):
+        return None
+    return tiers
+
+
+def _tiered(units, tiers):
+    """(units and cost in each tier, total cost). The total is None when units pass a bounded last tier:
+    no price was quoted for them."""
+    rows, start = [], 0
+    for tier in tiers:
+        end = math.inf if tier["up_to"] is None else tier["up_to"]
+        used = max(0, min(units, end) - start)
+        rows.append({"up_to": tier["up_to"], "unit_price": tier["unit_price"], "units": used,
+                     "cost": used * tier["unit_price"]})
+        start = end
+    return rows, sum(r["cost"] for r in rows) if units <= start else None
 
 
 def _usage(model, scenario, prices):
@@ -461,21 +551,26 @@ def _usage(model, scenario, prices):
         else:
             volume = None if per_month is None else base["load"] * per_month * scenario["load_factor"]
         entry = prices.get(u["price_ref"], {})
-        price = entry.get("unit_price")
-        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
-            price = None
+        # An entry with tiers is billed across them; its unit_price is not used.
+        tiers = _tiers(entry) if "tiers" in entry else None
+        price = None if "tiers" in entry else _price(entry.get("unit_price"))
         status = ("unknown baseline" if volume is None or base["status"] == "unknown"
-                  else "unknown price" if price is None else "priced")
-        units = billable = cost = None
+                  else "unknown price" if price is None and tiers is None else "priced")
+        units = billable = cost = split = None
         if status != "unknown baseline":
             units = _number(volume * u["per_gb" if "per_gb" in u else "per_request"], f"usage units for '{u['name']}'")
             billable = max(0, units - u.get("free_units_per_month", 0))
-        if status == "priced":
-            cost = _number(billable * price, f"usage cost for '{u['name']}'")
+        if status == "priced" and tiers:
+            split, cost = _tiered(billable, tiers)
+            status = "priced" if cost is not None else "unknown price"
+        elif status == "priced":
+            cost = billable * price
+        if cost is not None:
+            cost = _number(cost, f"usage cost for '{u['name']}'")
         rows.append({"name": u["name"], "price_ref": u["price_ref"], "units_per_month": units,
                      "free_units_per_month": u.get("free_units_per_month", 0), "billable_units": billable,
                      "unit_price": price, "currency": str(entry.get("currency") or "").upper() or None,
-                     "monthly_cost": cost, "status": status})
+                     "monthly_cost": cost, "status": status, **({"tiers": split} if split is not None else {})})
     currencies = sorted({r["currency"] for r in rows if r["currency"]})
     known = all(r["status"] == "priced" for r in rows) and len(currencies) <= 1
     return {"usage_costs": rows, "usage_currency": currencies[0] if len(currencies) == 1 else None,
@@ -496,6 +591,40 @@ def apply_usage(costs, step, idx):
         validate_usage_cost(u, f"step {idx} usage_costs[{j}]")
         items[u["name"]] = u
     return list(items.values())
+
+
+def _factors(model):
+    """Factors for the sensitivity block, or None for no block: true gives SENSITIVITY_FACTORS, a list of
+    numbers is the factors. Any other value is the author's own notes, as older models hold, and is left alone."""
+    value = model.get("sensitivity")
+    if value is True:
+        return SENSITIVITY_FACTORS
+    if isinstance(value, list) and value and all(isinstance(f, (int, float)) and not isinstance(f, bool) for f in value):
+        return [_number(f, f"sensitivity[{i}]", positive=True) for i, f in enumerate(value)]
+    return None
+
+
+def _sensitivity(model, factors):
+    """Break points with one input changed at a time: a ranged input at its low and high, any other input at
+    each factor. first_failure is the component that fails first with that one change."""
+    base, comps, rows = model["baseline"], model["components"], []
+    for i, c in enumerate(comps):
+        for key in (k for k in SENSITIVITY_INPUTS if k in c):
+            span = (c.get("ranges") or {}).get(key)
+            cases = [("low", span["low"]), ("high", span["high"])] if span else \
+                [(f"x{f:g}", _number(c[key] * f, f"sensitivity value for '{c['name']}'.{key}")) for f in factors]
+            for case, value in cases:
+                if key == "hit_ratio" and value > 1:
+                    continue
+                changed = {**c, key: value}
+                first = min(comps[:i] + [changed] + comps[i + 1:], key=lambda x: _rank(x, base))
+                rank, m = _rank(changed, base), break_multiplier(changed, base)
+                rows.append({"component": c["name"], "input": key, "case": case, "value": value,
+                             "break_load": None if math.isinf(rank) else rank, "break_load_unit": base["load_unit"],
+                             "break_multiplier": None if m is None or math.isinf(m) else m,
+                             **({"break_users": _users_at(changed, base)} if "users" in base else {}),
+                             "first_failure": None if math.isinf(_rank(first, base)) else first["name"]})
+    return rows
 
 
 def _scenario_result(model, scenario, prices=None):
@@ -524,6 +653,9 @@ def _scenario_result(model, scenario, prices=None):
                      "break_multiplier": m, "safe_multiplier": None if m is None else m * threshold,
                      **({"break_users": _break_users(base, m)} if "users" in base else {}),
                      BREAK_KEYS[c["type"]]: break_point(c, base),
+                     **({"break_range": _spread(c, lambda v: break_point(v, base)),
+                         **({"break_users_range": _spread(c, lambda v: _users_at(v, base))} if "users" in base else {})}
+                        if c.get("ranges") else {}),
                      "evidence": c.get("evidence", []), "basis": c.get("basis"),
                      "verify_with": c.get("verify_with")})
     return {**scenario, "load": load, "load_unit": base["load_unit"], "data_gb": data,
@@ -767,6 +899,8 @@ def analyze(model, plan=None, prices=None):
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
     result["target_ready"] = result["target"]["ready"] if target else None
+    if _factors(model):
+        result["sensitivity"] = _sensitivity(model, _factors(model))
     if plan is not None:
         result["plan"] = _plan_result(model, copy.deepcopy(plan), scenarios, prices)
     if "usage_costs" in model:
@@ -814,14 +948,26 @@ def _render_scenarios(result):
             cells.append(f"{row['utilization']:.0%}" +
                          (" FAIL" if row["status"] == "fail" else " warn" if row["status"] == "warn" else ""))
         out.append(f"| {c['name']} | {c['type']} | {c['limit']:g} | " + " | ".join(cells) +
-                   f" | {fmt_point(c[BREAK_KEYS[c['type']]], units[c['type']])}"
+                   f" | {fmt_range(c['break_range'], units[c['type']]) if 'break_range' in c else fmt_point(c[BREAK_KEYS[c['type']]], units[c['type']])}"
                    + (f" / {c['break_multiplier']:.2f}x" if c["break_multiplier"] is not None else "") + " |")
     failure = result["first_failure"]
     out.extend(["", (f"First to fail: **{failure['component']}** at {_fmt_failure(failure)}."
                      if failure["component"] else f"All components: {failure['status']}.")])
+    span = failure.get("break_load_range")
+    if span and span["low"] != span["high"]:
+        out.append(f"Range: {fmt_range(span, failure['break_load_unit'])} "
+                   f"(assumed inputs: {', '.join(failure['assumed_inputs'])}).")
+    if len(failure.get("possible_first_failures", [])) > 1:
+        out.append("Possible first failure: " + "; ".join(
+            f"{p['component']} ({fmt_range(p['break_load'], failure['break_load_unit'])})"
+            for p in failure["possible_first_failures"]) + ".")
     if failure.get("break_users") is not None:
         out.append(f"First modeled failure at about {failure['break_users']:,.0f} active users "
                    f"({base['users']['load_status']}).")
+        span = failure.get("break_users_range")
+        if span and span["low"] != span["high"]:
+            out.append(f"Range: about {span['low']:,.0f} to " +
+                       ("no modeled limit" if span["high"] is None else f"{span['high']:,.0f}") + " active users.")
     for s in result["scenarios"]:
         out.append(f"{s['name']}: raw capacity {'covered' if s['covered'] else 'failed'}; headroom {'ready' if s['ready'] else 'not ready'}.")
     if "usage_costs" in result["scenarios"][0]:
@@ -832,6 +978,12 @@ def _render_scenarios(result):
                 _usage_money(s["usage_costs"][i]["monthly_cost"], u["currency"]) for s in result["scenarios"]) + " |")
         out.append("| Total | " + " | ".join(_usage_money(s["monthly_usage_cost"], s["usage_currency"])
                                              for s in result["scenarios"]) + " |")
+    if result.get("sensitivity"):
+        out.extend(["", "| Sensitivity (one input changed) | Input | Case | Value | Breaks at | First to fail |",
+                    "|---|---|---|---|---|---|"])
+        out.extend(f"| {r['component']} | {r['input']} | {r['case']} | {r['value']:g} | "
+                   f"{fmt_point(r['break_load'], r['break_load_unit']) if r['break_load'] is not None else fmt_mult(None)}"
+                   f" | {r['first_failure'] or 'none modeled'} |" for r in result["sensitivity"])
     out.extend(["", *result["warnings"]])
     return "\n".join(out).rstrip()
 

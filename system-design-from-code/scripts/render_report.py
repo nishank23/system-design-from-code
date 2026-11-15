@@ -165,11 +165,17 @@ def owner_html(report):
 
 def break_point(row, capacity):
     """A component's absolute break point with its unit, or why it has none."""
-    key = next((k for k in sorted(row) if k.startswith("break_") and k not in ("break_multiplier", "break_users")), None)
+    key = next((k for k in sorted(row) if k.startswith("break_") and not k.endswith("_range")
+                and k not in ("break_multiplier", "break_users")), None)
     if key is None or not is_num(row[key]):
         return "no demand" if row.get("demand_status") == "no demand under this scenario" else UNKNOWN
     unit = BREAK_UNITS.get(key) or obj(capacity.get("baseline")).get("load_unit") or ""
     return num(row[key], unit)
+
+
+def upper(value, unit):
+    """The high end of a calculator range; null there means the component never breaks in that case."""
+    return "no modeled limit" if value is None else figure(num(value, unit))
 
 
 def first_failure_html(capacity):
@@ -180,8 +186,21 @@ def first_failure_html(capacity):
              f'<p>Breaks at {figure(num(failure.get("break_load"), failure.get("break_load_unit") or ""))}</p>',
              f'<p>Multiplier {figure(times(failure.get("multiplier")))}'
              f' · with headroom {figure(times(failure.get("safe_multiplier")))}</p>']
+    unit = failure.get("break_load_unit") or ""
+    span = obj(failure.get("break_load_range"))
+    if span and span.get("low") != span.get("high"):
+        lines.append(f'<p>Range {figure(num(span.get("low"), unit))} to {upper(span.get("high"), unit)} '
+                     f'{tag("assumed inputs: " + ", ".join(str(v) for v in failure.get("assumed_inputs") or []))}</p>')
+    possible = items(failure.get("possible_first_failures"))
+    if len(possible) > 1:
+        lines.append("<p>Possible first failure: " + "; ".join(
+            f'{esc(p.get("component") or UNKNOWN)} ({figure(num(obj(p.get("break_load")).get("low"), unit))} to '
+            f'{upper(obj(p.get("break_load")).get("high"), unit)})' for p in possible) + "</p>")
     if "break_users" in failure:
         lines.append(f'<p>About {figure(num(failure["break_users"], "active users"))}</p>')
+        users = obj(failure.get("break_users_range"))
+        if users and users.get("low") != users.get("high"):
+            lines.append(f'<p>Range {figure(num(users.get("low")))} to {upper(users.get("high"), "active users")}</p>')
     label = f"{failure.get('status') or 'modeled'} · {failure.get('multiplier_basis') or UNKNOWN}"
     lines.append(f"<p>{tag(label)}</p>")
     # Break points do not change between scenarios, so each component is listed once, lowest first.
@@ -305,10 +324,18 @@ def plan_html(capacity, plan, prices, checks, plan_check):
     return table(headers, rows) + '<p class="muted">Fixed and usage cost are separate and never added.</p>'
 
 
+def tiers_cell(entry):
+    """Each tier of a tiered price: its upper bound in billable units and its rate."""
+    return "<br>".join(
+        (f'up to {figure(num(t.get("up_to")))}: ' if t.get("up_to") is not None else "above: ")
+        + figure(money(t.get("unit_price"), entry.get("currency"))) for t in items(entry.get("tiers")))
+
+
 def prices_html(prices, checks):
     if not prices:
         return missing("prices.json")
-    rows = [[esc(e.get("id") or UNKNOWN), figure(money(e.get("unit_price"), e.get("currency"))),
+    rows = [[esc(e.get("id") or UNKNOWN), tiers_cell(e) if "tiers" in e else
+             figure(money(e.get("unit_price"), e.get("currency"))),
              esc(e.get("unit") or UNKNOWN), esc(e.get("region") or UNKNOWN), esc(e.get("fetched_at") or UNKNOWN),
              tag(price_label(e.get("id"), prices, checks))] for e in items(prices.get("entries"))]
     return table(["Price", "Unit price", "Unit", "Region", "Fetched", "Source"], rows)

@@ -16,7 +16,10 @@ symbols, so its excerpt may instead show ``unit_price`` as a JSON number or
 numeric string (``"unitPrice": 0.0116`` or ``"USD": "0.0116000000"``), when
 the same file states the currency: every currency key in it names the entry's
 ``currency``, or the price sits under such a key or under the ISO code used
-as a key. Prints one line per entry and ``overall: <status>``.
+as a key. An entry with ``tiers`` (``[{"up_to": units or null, "unit_price"}]``)
+has every tier's price checked the same way, against the tier's own
+``price_excerpt`` or else the entry's. Prints one line per entry and
+``overall: <status>``.
 Exit 0 when every entry verifies, 1 when any does not, 2 on unreadable input.
 Standard library only.
 """
@@ -156,6 +159,48 @@ def _json_feed_error(data, excerpt, unit_price, currency):
     return f"currency {code or '?'} is not confirmed by a currency key or code in the saved JSON feed"
 
 
+def _quoted(quote, data):
+    return isinstance(quote, str) and bool(quote) and (quote.encode() in data or quote in page_text(data))
+
+
+def _price_errors(unit_price, quote, currency, page, data, label="unit_price"):
+    """Problems with one quoted price: it must be a number that the excerpt shows in the entry's currency."""
+    if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) \
+            or not math.isfinite(unit_price) or unit_price < 0:
+        return [f"{label} must be a finite nonnegative number"]
+    if _matches(unit_price, _amounts(quote if isinstance(quote, str) else "", currency)):
+        return []
+    # No amount with a currency mark, as on an HTML page. A saved JSON feed gets its own rule.
+    feed = data is not None and page.lower().endswith(".json")
+    error = (_json_feed_error(data, quote, unit_price, currency) if feed
+             else "unit_price does not appear in the quoted excerpt")
+    return [error.replace("unit_price", label)] if error else []
+
+
+def _tier_errors(price, page, data):
+    """Problems with an entry's tiers: rising up_to (billable units), only the last open-ended (null), and
+    each tier's price quoted like a single price, in the tier's own price_excerpt or else the entry's."""
+    tiers = price["tiers"]
+    if not isinstance(tiers, list) or not tiers or not all(isinstance(t, dict) for t in tiers):
+        return ["tiers must be a non-empty list of objects"]
+    errors, last = [], 0
+    for i, tier in enumerate(tiers):
+        cap = tier.get("up_to")
+        if cap is None and i == len(tiers) - 1:
+            pass
+        elif isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap <= last:
+            errors.append(f"tiers[{i}].up_to must be a number above the tier before it"
+                          + ("" if i == len(tiers) - 1 else " (only the last tier may be null)"))
+        else:
+            last = cap
+        quote = tier.get("price_excerpt", price.get("price_excerpt"))
+        if "price_excerpt" in tier and data is not None and not _quoted(quote, data):
+            errors.append(f"tiers[{i}] price excerpt absent from saved page")
+        errors += _price_errors(tier.get("unit_price"), quote, price.get("currency"), page, data,
+                                f"tiers[{i}].unit_price")
+    return errors
+
+
 def _time(value):
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
@@ -181,24 +226,16 @@ def _check_entry(price, since, pages_root, records):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != price.get("page_sha256"):
             errors.append("page hash mismatch")
-        quote = price.get("price_excerpt", "")
-        if not isinstance(quote, str) or not quote or (quote.encode() not in data and quote not in page_text(data)):
+        if not _quoted(price.get("price_excerpt", ""), data):
             errors.append("price excerpt absent from saved page")
     except (OSError, TypeError, ValueError):
         errors.append("missing saved pricing page")
     if not re.match(r"https?://[^\s/]+\.[^\s]+$", str(price.get("source_url") or "")):
         errors.append("source_url is not an http(s) URL")
-    unit_price = price.get("unit_price")
-    if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) \
-            or not math.isfinite(unit_price) or unit_price < 0:
-        errors.append("unit_price must be a finite nonnegative number")
-    elif not _matches(unit_price, _amounts(price.get("price_excerpt", ""), price.get("currency"))):
-        # No amount with a currency mark, as on an HTML page. A saved JSON feed gets its own rule.
-        feed = data is not None and page.lower().endswith(".json")
-        error = (_json_feed_error(data, price.get("price_excerpt"), unit_price, price.get("currency")) if feed
-                 else "unit_price does not appear in the quoted excerpt")
-        if error:
-            errors.append(error)
+    if "tiers" in price:  # the tiers are the price; unit_price is not used
+        errors += _tier_errors(price, page, data)
+    else:
+        errors += _price_errors(price.get("unit_price"), price.get("price_excerpt"), price.get("currency"), page, data)
     if records is not None:
         record = records.get(page)
         if record is None:

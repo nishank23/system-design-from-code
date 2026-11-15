@@ -330,5 +330,36 @@ class InputTests(unittest.TestCase):
             self.assertEqual(support.run_main(render_report.main, [tmp + "/absent"])[0], 2)
 
 
+class RangeAndTierTests(unittest.TestCase):
+    def ranged(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["components"][0]["ranges"] = {"hold_ms": {"low": 20, "high": 80}}
+        return capacity_calc.analyze(model)
+
+    def test_first_failure_shows_the_range_and_possible_first_failures(self):
+        text = page("docker_postgres", capacity=self.ranged())
+        hero = section(text, "First failure", "Utilisation by scenario")
+        self.assertIn('Range <span class="num">500 rps</span> to <span class="num">2000 rps</span> '
+                      '<span class="tag">assumed inputs: hold_ms</span>', hero)
+        self.assertIn("Possible first failure: app DB connection pool", hero)
+        self.assertIn('Postgres max_connections (<span class="num">1250 rps</span>', hero)
+        self.assertIn('<td data-label="Breaks at"><span class="num">1000 arrivals/s</span></td>', hero)
+        self.assertNotIn("Range", section(page("docker_postgres"), "First failure", "Utilisation by scenario"))
+
+    def test_open_high_end_is_not_called_unknown(self):
+        capacity = self.ranged()
+        capacity["first_failure"]["break_load_range"]["high"] = None
+        hero = section(page("docker_postgres", capacity=capacity), "First failure", "Utilisation by scenario")
+        self.assertIn('Range <span class="num">500 rps</span> to no modeled limit', hero)
+
+    def test_tiered_price_lists_each_tier(self):
+        prices = support.artifact("docker_postgres", "prices.json")
+        prices["entries"][0]["tiers"] = [{"up_to": 1000000, "unit_price": 0.4}, {"up_to": None, "unit_price": 0.2}]
+        text = section(page("docker_postgres", prices=prices), "Prices", "Checks")
+        self.assertIn('up to <span class="num">1,000,000</span>: <span class="num">USD 0.40</span><br>'
+                      'above: <span class="num">USD 0.20</span>', text)
+        self.assertNotIn("USD 40.00", text)
+
+
 if __name__ == "__main__":
     unittest.main()

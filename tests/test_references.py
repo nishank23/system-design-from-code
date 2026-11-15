@@ -39,5 +39,21 @@ class SizeTests(unittest.TestCase):
         self.assertIn("say so in the entry", pricing)
 
 
+class RangeAndTierTests(unittest.TestCase):
+    def test_report_gives_the_range_when_an_assumed_input_drives_the_first_failure(self):
+        reporting = text(SKILL / "references" / "reporting.md")
+        self.assertIn("When `first_failure.assumed_inputs` is not empty", reporting)
+        self.assertIn("The headline in section 1 and **For the owner** then give the range", reporting)
+        self.assertIn("name each as a possible first failure", reporting)
+        self.assertIn("Write no sensitivity or costing file", reporting)
+
+    def test_no_document_says_tiers_are_not_modelled(self):
+        for path in (*sorted((SKILL / "references").glob("*.md")), SKILL / "SKILL.md", SKILL.parent / "README.md"):
+            with self.subTest(file=path.name):
+                self.assertNotIn("tiers are not", text(path))
+        self.assertIn("A price entry with `tiers` is billed across them", text(SKILL / "references" / "model-schema.md"))
+        self.assertIn("| `tiers` |", (SKILL / "references" / "pricing.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

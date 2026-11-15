@@ -829,5 +829,68 @@ class BadInputTests(ArtifactCase):
                                "capacity_calc rejected model/plan: plan needs a non-empty steps list")
 
 
+def with_range(low=20, high=80, **more):
+    """The docker fixture with a range on the pool's assumed hold time: it breaks at 500 to 2000 rps."""
+    return edit_model(lambda m: (m["components"][0].update(ranges={"hold_ms": {"low": low, "high": high}}),
+                                 m.update(more)))
+
+
+class RangeHeadlineTests(ArtifactCase):
+    """An assumed input drives the first failure: the headline is the calculator's range."""
+    WANT = ("REPORT.md does not state the first failure's break point as the range capacity_calc.py prints: "
+            "'500 rps to 2000 rps'")
+
+    def both(self, *changes):
+        return lambda repo, out: [change(repo, out) for change in changes]
+
+    def test_expected_point_alone_fails(self):
+        checks, _ = self.assert_fails_with("docker_postgres", with_range(), self.WANT)
+        self.assertEqual(checks["failures"], [self.WANT])
+
+    def test_headline_with_the_range_passes(self):
+        for line in ("First to fail: app DB connection pool at 500 rps to 2000 rps (expected 1000 rps).",
+                     "The pool breaks somewhere between **500 rps** and `2000 rps`."):
+            with self.subTest(line=line):
+                code, checks, _ = self.check("docker_postgres", self.both(with_range(), report(line)))
+                self.assertEqual((code, checks["failures"]), (0, []))
+        code, checks, _ = self.check("docker_postgres", self.both(  # the expected point is not needed
+            with_range(), replace_in_report("at 1000 rps", "at 500 rps to 2000 rps")))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_both_ends_are_needed_as_printed(self):
+        for line in ("Breaks from 500 rps upward.", "Breaks at 500 to 2000 rps.", "Breaks at 500 rps to 2,000 rps."):
+            with self.subTest(line=line):
+                self.assert_fails_with("docker_postgres", self.both(with_range(), report(line)), self.WANT)
+
+    def test_equal_low_and_high_keep_the_single_point_rule(self):
+        code, checks, _ = self.check("docker_postgres", with_range(40, 40))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_user_range_counts_are_accepted(self):
+        users = edit_model(lambda m: m["baseline"].update(users=dict(USERS)))  # firebase: SMS limit, 172,800 users
+        def widen(model):
+            sms = next(c for c in model["components"] if c["name"] == "sms provider rate limit")
+            sms.update(basis="assumed", ranges={"per_request": {"low": sms["per_request"] / 2,
+                                                                "high": sms["per_request"] * 2}})
+        spread = edit_model(widen)
+        line = "Between about 86,400 and 345,600 active users, at 20 rps to 80 rps (assumed)."
+        code, checks, _ = self.check("firebase_functions", self.both(users, spread, report(line)))
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_fails_with("firebase_functions",
+                               self.both(users, spread, report(line.replace("345,600", "345,700"))),
+                               "REPORT.md:6 states '345,700 active users'")
+
+    def test_stale_sensitivity_block_fails(self):
+        fresh = self.both(with_range(sensitivity=True), report("Range: 500 rps to 2000 rps."))
+        code, checks, _ = self.check("docker_postgres", fresh)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+        def stale(repo, out):
+            fresh(repo, out)
+            support.edit_json(out / "capacity.json", lambda c: c["sensitivity"][0].update(break_load=9999))
+        self.assert_fails_with("docker_postgres", stale,
+                               "capacity.json sensitivity differs from a fresh capacity_calc.py run on model.json")
+
+
 if __name__ == "__main__":
     unittest.main()

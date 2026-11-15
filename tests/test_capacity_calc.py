@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+import re
 import unittest
 
 import support
@@ -1091,6 +1092,227 @@ class EvidenceFormTests(unittest.TestCase):
             with self.subTest(evidence=evidence):
                 with self.assertRaisesRegex(ValueError, "evidence must be a list"):
                     self.analyze(evidence)
+
+
+POOL, POSTGRES = "app DB connection pool", "Postgres max_connections"
+
+
+def ranged(component=0, **ranges):
+    """The docker fixture (pool breaks at 1000 rps, Postgres at 1250) with ranges on one component."""
+    model = support.artifact("docker_postgres", "model.json")
+    model["components"][component]["ranges"] = {k: {"low": low, "high": high} for k, (low, high) in ranges.items()}
+    return model
+
+
+class RangeTests(unittest.TestCase):
+    """An assumed input with a low and high gives a break point range, not one number."""
+
+    def test_break_point_is_low_expected_high(self):
+        result = capacity_calc.analyze(ranged(hold_ms=(20, 80)))  # 40 connections / 0.08 s, 0.04 s, 0.02 s
+        failure = result["first_failure"]
+        self.assertEqual((failure["component"], failure["break_load"], failure["multiplier"]), (POOL, 1000, 50))
+        self.assertEqual(failure["break_load_range"], {"low": 500, "value": 1000, "high": 2000})
+        self.assertEqual(failure["assumed_inputs"], ["hold_ms"])
+        row = component(scenario(result, "1x"), POOL)
+        self.assertEqual(row["break_range"], {"low": 500, "value": 1000, "high": 2000})
+        self.assertEqual(row["break_arrival_rate"], 1000)
+        self.assertNotIn("break_range", component(scenario(result, "1x"), POSTGRES))
+
+    def test_overlapping_component_is_a_possible_first_failure(self):
+        possible = capacity_calc.analyze(ranged(hold_ms=(20, 80)))["first_failure"]["possible_first_failures"]
+        self.assertEqual(possible, [{"component": POOL, "break_load": {"low": 500, "value": 1000, "high": 2000}},
+                                    {"component": POSTGRES, "break_load": {"low": 1250, "value": 1250, "high": 1250}}])
+        narrow = capacity_calc.analyze(ranged(hold_ms=(36, 44)))["first_failure"]  # high end 1111 rps, below 1250
+        self.assertEqual([p["component"] for p in narrow["possible_first_failures"]], [POOL])
+
+    def test_range_on_a_later_component_can_reach_the_first(self):
+        failure = capacity_calc.analyze(ranged(1, hold_ms=(20, 100)))["first_failure"]  # Postgres: 500 to 2500 rps
+        self.assertEqual((failure["component"], failure["assumed_inputs"]), (POOL, []))
+        self.assertEqual(failure["break_load_range"], {"low": 1000, "value": 1000, "high": 1000})
+        self.assertEqual([p["component"] for p in failure["possible_first_failures"]], [POOL, POSTGRES])
+
+    def test_break_users_range(self):
+        model = ranged(hold_ms=(20, 80))
+        model["baseline"] = {"load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                             "users": {"active_users": 21600, "requests_per_user_per_day": 10, "peak_to_average": 2,
+                                       "status": "user-provided", "source": "user: 21,600 people a day"}}
+        result = capacity_calc.analyze(model)  # peak 5 rps, so 1000 rps is 200x
+        want = {"low": 2_160_000, "value": 4_320_000, "high": 8_640_000}
+        for got in (result["first_failure"]["break_users_range"],
+                    component(scenario(result, "10x"), POOL)["break_users_range"]):
+            self.assertEqual({k: round(v) for k, v in got.items()}, want)
+        self.assertIn("Range: about 2,160,000 to 8,640,000 active users.", capacity_calc._render_scenarios(result))
+
+    def test_hit_ratio_high_of_1_never_breaks(self):
+        model = {"baseline": {"load": 10, "status": "assumed"},
+                 "components": [{"name": "api behind cache", "type": "cache", "per_request": 1, "limit": 100,
+                                 "hit_ratio": 0.5, "basis": "assumed", "ranges": {"hit_ratio": {"low": 0, "high": 1}}}]}
+        result = capacity_calc.analyze(model)
+        self.assertEqual(result["first_failure"]["break_load_range"], {"low": 100, "value": 200, "high": None})
+        self.assertIn("Range: 100 rps to no modeled limit (assumed inputs: hit_ratio).",
+                      capacity_calc._render_scenarios(result))
+
+    def test_markdown_states_the_range_and_possible_first_failures(self):
+        text = capacity_calc._render_scenarios(capacity_calc.analyze(ranged(hold_ms=(20, 80))))
+        self.assertIn(f"First to fail: **{POOL}** at 50.00x (1000 rps).", text)
+        self.assertIn("Range: 500 rps to 2000 rps (assumed inputs: hold_ms).", text)
+        self.assertIn(f"Possible first failure: {POOL} (500 rps to 2000 rps); {POSTGRES} (1250 rps).", text)
+        self.assertIn("| 500 arrivals/s to 2000 arrivals/s / 50.00x |", text)
+
+    def test_model_without_ranges_is_unchanged(self):
+        for name in support.NAMES:
+            with self.subTest(fixture=name):
+                model = support.artifact(name, "model.json")
+                result = capacity_calc.analyze(model, support.artifact(name, "plan.json"))
+                text = json.dumps(result)
+                for key in ("break_load_range", "break_range", "possible_first_failures", "assumed_inputs", "sensitivity"):
+                    self.assertNotIn(key, text)
+                self.assertNotIn("Range:", capacity_calc._render_scenarios(result))
+                for c in model["components"]:  # an empty ranges object is the same as none
+                    c["ranges"] = {}
+                self.assertEqual(capacity_calc.analyze(model, support.artifact(name, "plan.json")), result)
+
+    def test_plan_steps_carry_the_range(self):
+        plan = {"steps": [{"title": "double the pool", "changes": {POOL: {"limit": 80}}, "monthly_cost_delta": 0}]}
+        after = capacity_calc.analyze(ranged(hold_ms=(20, 80)), plan)["plan"]["steps"][0]["first_failure"]
+        self.assertEqual((after["component"], after["break_load_range"]["value"]), (POSTGRES, 1250))
+        self.assertEqual([p["component"] for p in after["possible_first_failures"]], [POSTGRES, POOL])  # pool: from 1000
+        plan["steps"][0]["changes"][POOL] = {"hold_ms": 10}
+        with self.assertRaisesRegex(ValueError, "a step that changes hold_ms must change its range too"):
+            capacity_calc.analyze(ranged(hold_ms=(20, 80)), plan)
+
+    def test_bad_ranges(self):
+        cases = ((lambda c: c.update(basis="measured"), "ranges needs basis"),
+                 (lambda c: c.pop("basis"), "ranges needs basis"),
+                 (lambda c: c.update(ranges=[20, 80]), "ranges must be an object"),
+                 (lambda c: c.update(ranges={"limit": {"low": 1, "high": 99}}), "not an input of this component"),
+                 (lambda c: c.update(ranges={"hit_ratio": {"low": 0, "high": 1}}), "not an input of this component"),
+                 (lambda c: c.update(ranges={"hold_ms": {"low": 20}}), "must be {'low': number, 'high': number}"),
+                 (lambda c: c.update(ranges={"hold_ms": {"low": 50, "high": 80}}), "needs low <= hold_ms <= high"),
+                 (lambda c: c.update(ranges={"hold_ms": {"low": 20, "high": 30}}), "needs low <= hold_ms <= high"),
+                 (lambda c: c.update(ranges={"hold_ms": {"low": -1, "high": 80}}), "low must be nonnegative"),
+                 (lambda c: c.update(ranges={"hold_ms": {"low": "20", "high": 80}}), "low must be a finite number"))
+        for change, error in cases:
+            with self.subTest(error=error):
+                model = ranged(hold_ms=(20, 80))
+                change(model["components"][0])
+                with self.assertRaisesRegex(ValueError, re.escape(error)):
+                    capacity_calc.analyze(model)
+
+
+class TierTests(unittest.TestCase):
+    """A price entry with tiers is billed across them."""
+    # terraform fixture: 2 rps is 5,256,000 requests per month at 1x.
+    TIERS = [{"up_to": 1_000_000, "unit_price": 0.001}, {"up_to": 5_000_000, "unit_price": 0.0005},
+             {"up_to": None, "unit_price": 0.0001}]
+
+    def usage(self, tiers, scenario_name="1x", **entry):
+        model = support.artifact("terraform_lambda", "model.json")
+        model["usage_costs"] = [{"name": "table writes", "price_ref": "write", "per_request": 1, **entry}]
+        prices = {"entries": [{"id": "write", "currency": "USD", "unit_price": 9, "tiers": tiers}]}
+        result = scenario(capacity_calc.analyze(model, prices=prices), scenario_name)
+        return result["usage_costs"][0], result["monthly_usage_cost"]
+
+    def test_units_fill_each_tier_in_order(self):
+        row, total = self.usage(self.TIERS)
+        self.assertEqual([t["units"] for t in row["tiers"]], [1_000_000, 4_000_000, 256_000])
+        self.assertEqual([round(t["cost"], 6) for t in row["tiers"]], [1000, 2000, 25.6])
+        self.assertAlmostEqual(row["monthly_cost"], 3025.6)
+        self.assertAlmostEqual(total, 3025.6)
+        self.assertEqual((row["status"], row["unit_price"], row["billable_units"]), ("priced", None, 5_256_000))
+
+    def test_free_units_come_off_before_the_tiers(self):
+        row, _ = self.usage(self.TIERS, free_units_per_month=4_756_000)  # 500,000 billable, all in the first tier
+        self.assertEqual([t["units"] for t in row["tiers"]], [500_000, 0, 0])
+        self.assertAlmostEqual(row["monthly_cost"], 500)
+
+    def test_tiers_apply_at_every_scenario(self):
+        row, _ = self.usage(self.TIERS, "10x")  # 52,560,000 units
+        self.assertAlmostEqual(row["monthly_cost"], 1000 + 2000 + 47_560_000 * 0.0001)
+
+    def test_single_open_tier_is_a_flat_rate(self):
+        row, _ = self.usage([{"up_to": None, "unit_price": 0.001}])
+        self.assertAlmostEqual(row["monthly_cost"], 5256)
+
+    def test_units_past_a_bounded_last_tier_have_no_price(self):
+        row, total = self.usage(self.TIERS[:2])
+        self.assertEqual((row["status"], row["monthly_cost"], total), ("unknown price", None, None))
+        self.assertEqual([t["units"] for t in row["tiers"]], [1_000_000, 4_000_000])
+        row, _ = self.usage(self.TIERS[:2], free_units_per_month=1_000_000)  # 4,256,000 billable fits
+        self.assertAlmostEqual(row["monthly_cost"], 1000 + 3_256_000 * 0.0005)
+
+    def test_malformed_tiers_are_an_unknown_price_never_the_unit_price(self):
+        bad = ([], "0.001", [{"up_to": None, "unit_price": None}], [{"up_to": None, "unit_price": -1}],
+               [{"up_to": None, "unit_price": 1}, {"up_to": 10, "unit_price": 1}],
+               [{"up_to": 10, "unit_price": 1}, {"up_to": 10, "unit_price": 1}], [{"up_to": 0, "unit_price": 1}],
+               [{"up_to": "10", "unit_price": 1}, {"up_to": None, "unit_price": 1}])
+        for tiers in bad:
+            with self.subTest(tiers=tiers):
+                row, total = self.usage(tiers)
+                self.assertEqual((row["status"], row["monthly_cost"], total), ("unknown price", None, None))
+                self.assertNotIn("tiers", row)
+
+
+class SensitivityTests(unittest.TestCase):
+    def rows(self, sensitivity=True, **ranges):
+        model = ranged(**ranges)
+        model["sensitivity"] = sensitivity
+        return capacity_calc.analyze(model)["sensitivity"]
+
+    def row(self, rows, name, key, case):
+        return next(r for r in rows if (r["component"], r["input"], r["case"]) == (name, key, case))
+
+    def test_one_input_changes_at_a_time(self):
+        rows = self.rows()
+        self.assertEqual(len(rows), 12)  # 2 components x (limit, per_request, hold_ms) x (x0.5, x2)
+        half = self.row(rows, POOL, "limit", "x0.5")
+        self.assertEqual((half["value"], half["break_load"], half["break_multiplier"], half["first_failure"]),
+                         (20, 500, 25, POOL))
+        double = self.row(rows, POOL, "limit", "x2")  # the pool moves to 2000 rps, so Postgres (1250) is first
+        self.assertEqual((double["break_load"], double["first_failure"]), (2000, POSTGRES))
+        slow = self.row(rows, POSTGRES, "hold_ms", "x2")  # Postgres at 625 rps overtakes the pool
+        self.assertEqual((slow["value"], slow["break_load"], slow["first_failure"]), (80, 625, POSTGRES))
+        self.assertNotIn("break_users", half)
+
+    def test_ranged_input_uses_its_low_and_high(self):
+        rows = self.rows(hold_ms=(20, 100))
+        cases = {r["case"]: r for r in rows if (r["component"], r["input"]) == (POOL, "hold_ms")}
+        self.assertEqual(sorted(cases), ["high", "low"])
+        self.assertEqual((cases["high"]["value"], cases["high"]["break_load"]), (100, 400))
+        self.assertEqual((cases["low"]["break_load"], cases["low"]["first_failure"]), (2000, POSTGRES))
+
+    def test_factors_can_be_listed(self):
+        rows = self.rows([3])
+        self.assertEqual({r["case"] for r in rows}, {"x3"})
+        self.assertEqual(self.row(rows, POOL, "limit", "x3")["break_load"], 3000)
+
+    def test_block_is_optional(self):
+        for value in (None, False):
+            model = ranged()
+            model["sensitivity"] = value
+            self.assertNotIn("sensitivity", capacity_calc.analyze(model))
+
+    def test_markdown_table(self):
+        model = ranged()
+        model["sensitivity"] = True
+        text = capacity_calc._render_scenarios(capacity_calc.analyze(model))
+        self.assertIn(f"| {POOL} | limit | x2 | 80 | 2000 rps | {POSTGRES} |", text)
+
+    def test_bad_sensitivity(self):
+        for value in ([0], [-1], [2, 0]):
+            with self.subTest(value=value):
+                model = ranged()
+                model["sensitivity"] = value
+                with self.assertRaisesRegex(ValueError, "must be positive|must be nonnegative"):
+                    capacity_calc.analyze(model)
+
+    def test_any_other_value_is_the_authors_notes_and_adds_no_block(self):
+        notes = [{"parameter": "baseline.load", "values": [0.5, 2], "outcomes": ["Pool breaks at 100x"]}]
+        for value in (notes, "see REPORT.md", [], {"load": 2}):
+            with self.subTest(value=value):
+                model = ranged()
+                model["sensitivity"] = value
+                self.assertNotIn("sensitivity", capacity_calc.analyze(model))
 
 
 if __name__ == "__main__":

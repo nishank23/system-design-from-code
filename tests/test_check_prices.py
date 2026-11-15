@@ -349,5 +349,78 @@ class JsonFeedTests(unittest.TestCase):
                          ["saved JSON feed does not parse"])
 
 
+TIER_PAGE = ("<html><body><h1>Example queue pricing (test page, not a real vendor)</h1><table>"
+             "<tr><td>First 1 million requests</td><td>$0.40 per million</td></tr>"
+             "<tr><td>Next 9 million</td><td>$0.30 per million</td></tr>"
+             "<tr><td>Over 10 million</td><td>$0.20 per million</td></tr></table></body></html>")
+
+
+class TierTests(unittest.TestCase):
+    """Every tier of a tiered price is checked against the saved page like a single price."""
+    ALL = "First 1 million requests $0.40 per million Next 9 million $0.30 per million Over 10 million $0.20 per million"
+
+    def errors(self, tiers, excerpt=ALL, **entry):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "queue.html").write_text(TIER_PAGE)
+            price = {**support.artifact("docker_postgres", "prices.json")["entries"][0], "page_path": "queue.html",
+                     "page_sha256": hashlib.sha256(TIER_PAGE.encode()).hexdigest(), "price_excerpt": excerpt,
+                     "unit": "million requests", "tiers": tiers, **entry}
+            del price["unit_price"]
+            result = check_prices.verify_prices({"entries": [price]}, support.SINCE, tmp)
+            self.assertEqual(result["status"] == "complete", not result["entries"][0]["evidence_errors"])
+            return result["entries"][0]["evidence_errors"]
+
+    def tiers(self, *prices):
+        return [{"up_to": cap, "unit_price": price} for cap, price in zip((1, 10, None), prices)]
+
+    def test_all_tiers_in_one_excerpt(self):
+        self.assertEqual(self.errors(self.tiers(0.4, 0.3, 0.2)), [])
+
+    def test_each_tier_may_quote_its_own_excerpt(self):
+        tiers = self.tiers(0.4, 0.3, 0.2)
+        for tier, quote in zip(tiers, ("$0.40 per million", "$0.30 per million", "$0.20 per million")):
+            tier["price_excerpt"] = quote
+        self.assertEqual(self.errors(tiers, excerpt="First 1 million requests"), [])
+
+    def test_a_tier_price_the_page_does_not_show_fails_the_entry(self):
+        self.assertEqual(self.errors(self.tiers(0.4, 0.25, 0.2)),
+                         ["tiers[1].unit_price does not appear in the quoted excerpt"])
+        tiers = self.tiers(0.4, 0.3, 0.2)
+        tiers[2]["price_excerpt"] = "$0.20 per billion"
+        self.assertEqual(self.errors(tiers), ["tiers[2] price excerpt absent from saved page"])
+        tiers[2]["price_excerpt"] = "$0.30 per million"  # on the page, but it is another tier's price
+        self.assertEqual(self.errors(tiers), ["tiers[2].unit_price does not appear in the quoted excerpt"])
+
+    def test_tier_currency_must_match(self):
+        self.assertEqual(self.errors(self.tiers(0.4, 0.3, 0.2), currency="EUR"),
+                         [f"tiers[{i}].unit_price does not appear in the quoted excerpt" for i in range(3)])
+
+    def test_tier_bounds_must_rise_and_only_the_last_may_be_open(self):
+        tiers = self.tiers(0.4, 0.3, 0.2)
+        tiers[1]["up_to"] = 1
+        self.assertEqual(self.errors(tiers), ["tiers[1].up_to must be a number above the tier before it "
+                                              "(only the last tier may be null)"])
+        tiers[1]["up_to"] = None
+        self.assertIn("only the last tier may be null", self.errors(tiers)[0])
+        self.assertEqual(self.errors(self.tiers(0.4, 0.3)), [])  # a bounded last tier is allowed
+        for bad in ([], "0.4", [0.4]):
+            self.assertEqual(self.errors(bad), ["tiers must be a non-empty list of objects"])
+        self.assertEqual(self.errors([{"up_to": None, "unit_price": "0.40"}]),
+                         ["tiers[0].unit_price must be a finite nonnegative number"])
+
+    def test_tiers_in_a_json_feed(self):
+        feed = '{"currency": "USD", "rates": [{"upTo": 1000000, "price": 0.4}, {"upTo": null, "price": 0.2}]}'
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "feed.json").write_text(feed)
+            price = {**support.artifact("rails_sidekiq", "prices.json")["entries"][0], "page_path": "feed.json",
+                     "page_sha256": hashlib.sha256(feed.encode()).hexdigest(), "currency": "USD",
+                     "price_excerpt": '"rates": [{"upTo": 1000000, "price": 0.4}, {"upTo": null, "price": 0.2}]',
+                     "tiers": [{"up_to": 1000000, "unit_price": 0.4}, {"up_to": None, "unit_price": 0.2}]}
+            self.assertEqual(check_prices.verify_prices({"entries": [price]}, support.SINCE, tmp)["status"], "complete")
+            price["tiers"][1]["unit_price"] = 0.1
+            self.assertEqual(check_prices.verify_prices({"entries": [price]}, support.SINCE, tmp)["entries"][0]
+                             ["evidence_errors"], ["tiers[1].unit_price does not appear in the quoted excerpt"])
+
+
 if __name__ == "__main__":
     unittest.main()

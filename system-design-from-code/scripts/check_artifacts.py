@@ -407,6 +407,8 @@ def check_capacity(capacity, fresh):
             stale = [r["name"] for r in scenario["components"] if not same(rows.get(r["name"]), r)]
             found.append(f"capacity.json scenario '{scenario['name']}' {why}"
                          + (f" (components: {', '.join(stale)})" if stale else ""))
+        if "sensitivity" in result and not same(capacity.get("sensitivity"), result["sensitivity"]):
+            found.append(f"capacity.json sensitivity {why}")
         if len(saved) > len(result["scenarios"]):
             found.append(f"capacity.json has {len(saved)} scenarios; model.json gives {len(result['scenarios'])}")
         return found
@@ -441,6 +443,8 @@ def model_user_counts(results):
                 walk(item)
         elif isinstance(node, dict):
             factor, at_break = node.get("load_factor"), node.get("break_users")
+            if isinstance(node.get("break_users_range"), dict):  # low and high from assumed inputs
+                counts.extend(v for v in node["break_users_range"].values() if v is not None)
             if isinstance(factor, (int, float)) and not isinstance(factor, bool):
                 counts.append(active * factor)
             if at_break is not None:
@@ -454,8 +458,9 @@ def model_user_counts(results):
 
 
 def check_report(model, plan, report, fresh):
-    """REPORT.md names the first failure and its break point as the calculator gives them, and states a number
-    of users only when baseline.users supplies one."""
+    """REPORT.md names the first failure and its break point as the calculator gives them (the low and high
+    of its range when an assumed input drives it), and states a number of users only when baseline.users
+    supplies one."""
     if not report:
         return []
     failures = []
@@ -465,10 +470,18 @@ def check_report(model, plan, report, fresh):
         name = squash(first["component"])
         if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", squash(plain), re.I):
             failures.append(f"REPORT.md does not name the first modeled failure '{name}'")
-        point = capacity_calc.fmt_point(first["break_load"], first["break_load_unit"])
-        if not re.search(rf"(?<![\w.,]){re.escape(point)}(?!\w)", squash(plain), re.I):
+        def printed(value):
+            point = capacity_calc.fmt_point(value, first["break_load_unit"])
+            return re.search(rf"(?<![\w.,]){re.escape(point)}(?!\w)", squash(plain), re.I)
+
+        span = first.get("break_load_range") or {}
+        if span.get("low") != span.get("high"):  # an assumed input drives it: the range is the headline
+            if not all(printed(end) for end in (span["low"], span["high"]) if end is not None):
+                failures.append("REPORT.md does not state the first failure's break point as the range capacity_calc.py "
+                                f"prints: '{capacity_calc.fmt_range(span, first['break_load_unit'])}'")
+        elif not printed(first["break_load"]):
             failures.append("REPORT.md does not state the first failure's break point as capacity_calc.py "
-                            f"prints it: '{point}'")
+                            f"prints it: '{capacity_calc.fmt_point(first['break_load'], first['break_load_unit'])}'")
     baseline = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
     stated = [(n, match) for n, line in enumerate(plain.splitlines(), 1) for match in USER_COUNT.finditer(line)]
     if "users" not in baseline:
@@ -482,9 +495,10 @@ def check_report(model, plan, report, fresh):
     except (ValueError, KeyError, TypeError, AttributeError):
         pass
     counts, at_break, named = model_user_counts(results), first.get("break_users"), False
+    ends = [v for v in (first.get("break_users_range") or {}).values() if v is not None] or [at_break]
     for n, match in stated:
         value = float(match.group(1).replace(",", "")) * SCALE.get((match.group(2) or "").lower(), 1)
-        named = named or (at_break is not None and rounds_to(at_break, match.group(1), value))
+        named = named or (at_break is not None and any(rounds_to(end, match.group(1), value) for end in ends))
         if not any(rounds_to(count, match.group(1), value) for count in counts):
             limit = "undefined" if at_break is None else f"{at_break:,.0f}"
             failures.append(f"REPORT.md:{n} states '{squash(match.group(0))}', which does not match "

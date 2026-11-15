@@ -24,7 +24,7 @@ Read [infra-review.md](references/infra-review.md) to inventory infrastructure a
 
 ## 3. Calculate what breaks at 1x/10x/100x
 
-Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
+Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Give each assumed input its low and high (`ranges`) and set `"sensitivity": true` for the what-if table. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
 
 ## 4. Fetch live prices
 

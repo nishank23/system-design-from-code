@@ -115,7 +115,7 @@ This is a calculation, not a load test.
 - The break points assume load grows in a straight line unless the model says otherwise. Real systems usually slow down before they reach the calculated limit.
 - Without metrics, today's load is a guess, and "10x" means ten times that guess. In that case, read the absolute figure ("breaks at 1000 requests per second") and ignore the multiplier.
 - Config files show what was intended, not what is deployed. Current spend stays unknown unless you supply it.
-- Prices are public list prices. Negotiated rates, free tiers and pricing tiers are not applied, and currencies are never converted.
+- Prices are public list prices. Negotiated rates are not applied, free units and volume tiers only when the run recorded them, and currencies are never converted.
 - The checker confirms a quoted line exists where the agent says it does. It cannot confirm the agent understood that line.
 - The checker confirms every infrastructure file is listed. It cannot confirm the agent read each one in full.
 
