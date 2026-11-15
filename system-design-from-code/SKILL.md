@@ -18,6 +18,8 @@ Read [infra-review.md](references/infra-review.md) to inventory infrastructure a
 ## 2. Establish traffic and data numbers
 
 - Look for logs, metrics and supplied data first. Every input records value, unit, window, source and status: `measured`, `user-provided`, `documented`, `assumed` or `unknown`. Unknown is not zero; a daily average is not a peak.
+- For a request-count or rate export (CSV or JSON), run `python3 scripts/ingest_metrics.py <export> --timestamp <col> --count <col> --bucket-seconds <n>` (`--rate <col>` for a rate column, `--users <col>` for daily active users) and paste its `baseline` block into `model.json`.
+- It refuses under 24 hours of observed buckets as a peak source and reports gaps and non-numeric rows without filling them; carry its warnings into the report.
 - Without measurements, ask one focused question when the user can answer; otherwise model named scenarios (for example "launch: 50 req/s") and name the measurement that would replace each. Never write "current load" or "measured" without a measured source.
 
 ## 3. Calculate what breaks at 1x/10x/100x

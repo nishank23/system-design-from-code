@@ -633,6 +633,19 @@ def _plan_result(model, plan, scenarios, prices=None):
             return "unknown"
         return "within_budget" if total <= budget else "over_budget"
 
+    biggest = max(scenarios, key=lambda s: (s["load_factor"], s["data_factor"]))["name"]
+
+    def usage_state(results):
+        """Usage cost at the largest scenario, held next to the fixed total and never added to it."""
+        if "usage_costs" not in current:
+            return {}
+        top = next(s for s in results if s["name"] == biggest)
+        cost = top["monthly_usage_cost"]
+        # Comparable only in the plan currency; nothing is converted. A zero cost needs no currency.
+        comparable = budget is not None and cost is not None and (cost == 0 or top["usage_currency"] == currency)
+        return {"max_scenario_usage_cost": cost, "max_scenario_usage_currency": top["usage_currency"],
+                "usage_over_budget": cost > budget if comparable else None}
+
     def state():
         results = [_scenario_result(current, s, prices) for s in scenarios]
         target_result = _scenario_result(current, target, prices) if target else None
@@ -643,7 +656,7 @@ def _plan_result(model, plan, scenarios, prices=None):
                 "target": target_result,
                 "target_ready": target_result["ready"] if target_result else None,
                 "total_monthly_cost": total, "cumulative_delta": cumulative,
-                "budget_status": budget_state()}
+                "budget_status": budget_state(), **usage_state(results)}
 
     initial = state()
     if budget is not None and spend is None:
@@ -652,6 +665,8 @@ def _plan_result(model, plan, scenarios, prices=None):
                         "steps are applied and budget_status is unknown.")
     if budget is not None and "usage_costs" in candidate:
         warnings.append("monthly_budget is checked against fixed cost only; usage cost is reported per scenario.")
+        warnings.append("usage_over_budget compares usage cost at the largest scenario with monthly_budget on its "
+                        "own; fixed and usage cost are not added, and it never stops the plan.")
     if budget is not None and spend is not None and spend > budget:
         stop = "baseline_over_budget"
     elif initial["target_ready"]:
@@ -688,7 +703,6 @@ def _plan_result(model, plan, scenarios, prices=None):
     if spend is None:
         warnings.append("Baseline operating spend is unknown; cumulative deltas are not total monthly cost.")
     final = state()
-    biggest = max(scenarios, key=lambda s: (s["load_factor"], s["data_factor"]))["name"]
     outcome = next(s for s in final["scenarios"] if s["name"] == biggest)
     # Every scenario, not only the largest load factor: independent data scenarios can fail on their own.
     complete = stop in COMPLETE_STOPS or all(s["ready"] for s in final["scenarios"])
@@ -849,6 +863,11 @@ def _render_plan(plan):
     out.extend(["", f"Stop reason: {plan['stop_reason']}.",
                 f"Target ready: {str(plan['target_ready']).lower() if plan['target_ready'] is not None else 'unknown'}.",
                 f"Budget status: {plan['budget_status']}.",
+                *([f"Usage cost at {plan['max_scenario']}: "
+                   f"{_usage_money(plan['max_scenario_usage_cost'], plan['max_scenario_usage_currency'])} per month, "
+                   f"next to fixed total {_money(plan['total_monthly_cost'], cur)} (not added). Usage over budget: "
+                   f"{'unknown' if plan['usage_over_budget'] is None else str(plan['usage_over_budget']).lower()}."]
+                  if "usage_over_budget" in plan else []),
                 "Scenarios covered: " + (", ".join(plan["covered_scenarios"]) or "none") + ".",
                 "Scenarios with required headroom: " + (", ".join(plan["ready_scenarios"]) or "none") + ".",
                 f"Conditional steps: {plan['conditional_step_count']}.",

@@ -639,6 +639,50 @@ class UsageCostTests(unittest.TestCase):
         self.assertIn("monthly_budget is checked against fixed cost only; usage cost is reported per scenario.",
                       with_usage["warnings"])
 
+    def budget_plan(self, budget, unit_prices=None, **plan_fields):
+        model = self.model(self.WRITES, {"name": "logs", "price_ref": "log", "per_request": 1})
+        plan = self.plan()
+        plan.update(baseline_monthly_cost=100, **({} if budget is None else {"monthly_budget": budget}), **plan_fields)
+        return capacity_calc.analyze(model, plan, prices(**(unit_prices or {"write": 0.001, "log": 0.002})))["plan"]
+
+    def test_usage_over_budget_is_reported_next_to_the_fixed_total(self):
+        result = self.budget_plan(200)
+        # Largest scenario is 10x: 26,280 of usage against a 200 budget; the fixed total stays 137.5.
+        self.assertAlmostEqual(result["max_scenario_usage_cost"], 26280.0)
+        self.assertEqual((result["max_scenario"], result["max_scenario_usage_currency"]), ("10x", "USD"))
+        self.assertIs(result["usage_over_budget"], True)
+        self.assertEqual((result["total_monthly_cost"], result["budget_status"]), (137.5, "within_budget"))
+        self.assertIsNone(result["blocked_step"])  # the flag never blocks a step
+        self.assertEqual(result["applied_step_count"], 2)
+        self.assertAlmostEqual(result["initial"]["max_scenario_usage_cost"], 157680.0)
+        self.assertEqual([s["usage_over_budget"] for s in result["steps"]], [True, True])
+        self.assertNotIn("max_scenario_usage_cost_usd", result)
+
+    def test_usage_within_budget_even_when_the_sum_would_not_be(self):
+        result = self.budget_plan(26300)  # 137.5 fixed + 26,280 usage is over 26,300; neither is alone
+        self.assertIs(result["usage_over_budget"], False)
+        self.assertEqual(result["budget_status"], "within_budget")
+
+    def test_usage_over_budget_is_unknown_without_a_comparable_amount(self):
+        for label, result in (("no budget", self.budget_plan(None)),
+                              ("other currency", self.budget_plan(200, currency="EUR"))):
+            with self.subTest(case=label):
+                self.assertIsNone(result["usage_over_budget"])
+        # The log price is unknown until step 2 removes that usage cost: unknown first, then a real answer.
+        unpriced = self.budget_plan(200, {"write": 0.001})
+        self.assertEqual((unpriced["initial"]["max_scenario_usage_cost"], unpriced["initial"]["usage_over_budget"]),
+                         (None, None))
+        self.assertIs(unpriced["usage_over_budget"], True)
+
+    def test_plan_report_shows_usage_over_budget(self):
+        self.assertIn("Usage cost at 10x: USD 26,280.00 per month, next to fixed total USD 137.50 (not added). "
+                      "Usage over budget: true.", capacity_calc._render_plan(self.budget_plan(200)))
+        self.assertIn("Usage over budget: unknown.", capacity_calc._render_plan(self.budget_plan(None)))
+        plain = capacity_calc.analyze(support.artifact("terraform_lambda", "model.json"),
+                                      support.artifact("terraform_lambda", "plan.json"))["plan"]
+        self.assertNotIn("usage_over_budget", plain)
+        self.assertNotIn("Usage over budget", capacity_calc._render_plan(plain))
+
     def test_step_can_add_the_first_usage_cost(self):
         plan = support.artifact("terraform_lambda", "plan.json")
         plan["steps"][0]["usage_costs"] = [self.WRITES]
