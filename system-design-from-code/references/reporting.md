@@ -4,15 +4,21 @@ Read when writing the final artifacts. Persist a report even when stages block; 
 
 ## Artifacts
 
-In the output directory write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`.
+In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
+
+Use the skill's scripts for every calculation, check and rendering step (`ingest_metrics.py`, `capacity_calc.py`, `check_prices.py`, `check_artifacts.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
 
 ## REPORT.md
+
+Keep `REPORT.md` to about 3,000 words. Summarise in it and leave the detail in the JSON files, named where a reader needs them: every component row and evidence quote (`model.json`, `capacity.json`), every plan step's full state (`plan.json`), every price record (`prices.json`) and every discovered file (`infra-coverage.json`). Do not paste those files or tables of all their rows into the report.
 
 Start with **For the owner**, before section 1: 3 to 5 plain sentences, no jargon, file paths or multipliers.
 
 - How many active users the system handles today: about N, from `first_failure.break_users`. Without `baseline.users`, write "unknown" and name the one measurement needed; never state or estimate a user number.
 - What fails first, in everyday words (what a user would notice), and the first fix with its monthly cost, or "cost unknown".
 - How sure the estimate is, repeating the baseline's provenance label: `measured`, `assumed` or `unknown`.
+
+**Ranges.** When `first_failure.assumed_inputs` is not empty, an assumed input drives the first failure, so one number overstates what is known. The headline in section 1 and **For the owner** then give the range: the low and high of `first_failure.break_load_range` as `capacity_calc.py` prints them (for example `500 rps to 2000 rps`), and of `break_users_range` for users ("between about 43,000 and 173,000 active users"); the single value may follow. The checker fails a report that gives only the single point. When `possible_first_failures` lists more than one component, name each as a possible first failure; do not present the first as certain.
 
 The checker reads the whole report for user numbers ("50,000 users", "5k active users"). Without `baseline.users` any such number fails. With it, each must be a count the model gives (today's, a scenario's or a break point's; rounding is fine) and `first_failure.break_users` must appear.
 
@@ -34,7 +40,7 @@ Do not invent a safe-load number when limits are unknown.
 After the checks, run `python3 scripts/render_report.py <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order:
 
 1. The **For the owner** sentences, copied from `REPORT.md`.
-2. A table of the three lowest break points from `capacity.json`: component, absolute break point with unit, provenance label. Fewer rows when fewer components have one; unknown stays "unknown".
+2. A table of the three lowest break points from `capacity.json`: component, absolute break point with unit (the low to high range when the row has `break_range`), provenance label. Fewer rows when fewer components have one; unknown stays "unknown".
 3. The checker status from `checks.json` (`pass`, or `fail` with the failure count).
 4. The paths to `REPORT.md` and `report.html`.
 

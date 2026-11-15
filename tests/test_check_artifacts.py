@@ -1,7 +1,11 @@
 """check_artifacts.main on copies of the fixtures: pass, partial and bad-input cases."""
 import hashlib
 import json
+import os
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 import unittest.mock
 
 import support
@@ -62,6 +66,111 @@ class PassTests(ArtifactCase):
         code, checks, _ = self.check("docker_postgres", since=None)
         self.assertEqual(code, 0)
         self.assertEqual(checks["computed"]["prices"]["freshness"], "not checked (no --since)")
+
+
+class DiscoveryTests(unittest.TestCase):
+    """What counts as infrastructure: found on a run against mastodon/mastodon, which listed Pundit policies,
+    issue templates and compose.js as infrastructure and missed puma, sidekiq and the files under dist/."""
+
+    def discovered(self, *paths, **texts):
+        """Infra files found in a throwaway repo holding `paths` (empty files) and `texts` (path -> content)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name).resolve()
+        for path, text in {**dict.fromkeys(paths, ""), **texts}.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(text)
+        return sorted(check_artifacts.discover_infra(repo, repo / ".scale-plan")[0])
+
+    def test_rails_fixture_lists_runtime_config_and_no_application_code(self):
+        repo = support.FIXTURES / "rails_sidekiq" / "repo"
+        self.assertEqual(sorted(check_artifacts.discover_infra(repo, repo / ".scale-plan")[0]), [
+            ".env.production.sample", ".github/workflows/test.yml", "Procfile", "app.json", "config/database.yml",
+            "config/puma.rb", "config/sidekiq.yml", "dist/nginx.conf", "dist/timeline-web.service", "scalingo.json"])
+        for skipped in ("app/policies/status_policy.rb", "app/javascript/compose.js", ".github/CODEOWNERS",
+                        ".github/ISSUE_TEMPLATE/bug_report.yml", "db/migrate/20260101000000_create_statuses.rb"):
+            self.assertTrue((repo / skipped).is_file(), skipped)  # present in the fixture, and not listed above
+
+    def test_policies_and_migrations_count_only_for_iac_and_sql_or_schema_files(self):
+        found = self.discovered(
+            "app/policies/user_policy.rb", "app/policies/README.md", "blog/migrations/0001_initial.py",
+            "src/migrations/002-add-index.js", "db/migrations/notes.txt",
+            "policies/s3-read.json", "iam/policies/admin.tf", "policies/deny.rego", "db/migrations/001_init.sql",
+            "db/migrations/schema.rb", "prisma/migrations/schema.prisma", "infra/policies/render.rb")
+        self.assertEqual(found, ["db/migrations/001_init.sql", "db/migrations/schema.rb", "iam/policies/admin.tf",
+                                 "infra/policies/render.rb", "policies/deny.rego", "policies/s3-read.json",
+                                 "prisma/migrations/schema.prisma"])
+
+    def test_compose_files_match_by_exact_name(self):
+        found = self.discovered("compose.js", "src/actions/compose.ts", "docker-compose.md", "compose.py",
+                                "compose.yml", "compose.yaml", "ops/docker-compose.yml", "docker-compose.yaml",
+                                "Dockerfile.dev", **{"docker-compose.prod.yml": "services:\n  web:\n    image: app\n"})
+        self.assertEqual(found, ["Dockerfile.dev", "compose.yaml", "compose.yml", "docker-compose.prod.yml",
+                                 "docker-compose.yaml", "ops/docker-compose.yml"])
+
+    def test_only_workflows_count_under_dot_github(self):
+        found = self.discovered(
+            ".github/CODEOWNERS", ".github/FUNDING.yml", ".github/dependabot.yml", ".github/ISSUE_TEMPLATE/bug.yml",
+            ".github/ISSUE_TEMPLATE/config.yml", ".github/workflows/ci.yml", ".github/workflows/deploy/release.yaml",
+            **{".github/pull_request_template.md": "Did you change pool_size or max_connections?\n"})
+        self.assertEqual(found, [".github/workflows/ci.yml", ".github/workflows/deploy/release.yaml"])
+
+    def test_runtime_config_that_sets_capacity_is_listed(self):
+        wanted = [".env.production.sample", ".env.sample", "api/gunicorn_config.py", "app.json",
+                  "apps/web/config/sidekiq.yml", "config/database.yml", "config/puma.rb", "dist/nginx.conf",
+                  "dist/web.service", "ecosystem.config.js", "gunicorn.conf.py", "ops/nginx.conf", "pm2.json",
+                  "scalingo.json", "systemd/worker@.service", "uwsgi.ini"]
+        found = self.discovered(*wanted, "lib/puma.rb", "config/routes.rb", "config/locales/database.yml",
+                                "src/user.service.ts", "app.js", "nginx.conf.md",
+                                **{".env": "SECRET=1\n", ".env.production": "pool_size=5\n",
+                                   "dist/bundle.js": "var pool_size = 5;\n", "build/values.yaml": "apiVersion: v1\n"})
+        self.assertEqual(found, sorted(wanted))
+
+
+class RunDirectoryTests(ArtifactCase):
+    """--out is one run directory, .scale-plan/<UTC timestamp>/, not the folder that holds the runs."""
+
+    def runs(self, *names):
+        """Copy a passing fixture's artifacts into parent/<name> for each name; return (repo, parent)."""
+        repo, out = support.workspace(self, "docker_postgres")
+        parent = out.parent / ".scale-plan"
+        for name in names:
+            shutil.copytree(out, parent / name)
+        return repo, parent
+
+    def run_checker(self, repo, out):
+        return support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out), "--since", support.SINCE])
+
+    def test_parent_of_the_runs_exits_2_and_names_the_newest(self):
+        repo, parent = self.runs("20261101T120000Z", "20261102T090000Z", "20261030T235959Z")
+        os.utime(parent / "20261030T235959Z" / "model.json")  # touched last, but the name says it is the oldest
+        code, stdout, stderr = self.run_checker(repo, parent)
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("holds no artifacts but its subfolders do; --out must be one run directory. "
+                      f"Newest run: {parent / '20261102T090000Z'}", stderr)
+        self.assertFalse((parent / "checks.json").exists())
+        self.assertEqual(self.run_checker(repo, parent / "20261102T090000Z")[0], 0)
+
+    def test_folders_without_a_timestamp_name_are_ordered_by_their_newest_artifact(self):
+        repo, parent = self.runs("first", "second")
+        os.utime(parent / "second" / "plan.json", (1_800_000_000, 1_800_000_000))
+        os.utime(parent / "first" / "REPORT.md", (1_900_000_000, 1_900_000_000))
+        code, _, stderr = self.run_checker(repo, parent)
+        self.assertEqual(code, 2)
+        self.assertIn(f"Newest run: {parent / 'first'}", stderr)
+
+    def test_empty_folder_without_runs_still_reports_missing_artifacts(self):
+        repo, parent = self.runs()
+        (parent / "notes").mkdir(parents=True)
+        (parent / "notes" / "todo.txt").write_text("not an artifact")
+        code, stdout, _ = self.run_checker(repo, parent)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL model.json is missing", stdout)
+
+    def test_run_directory_with_artifacts_ignores_its_subfolders(self):
+        repo, out = support.workspace(self, "docker_postgres")
+        shutil.copytree(out, out / "20261101T120000Z", ignore=shutil.ignore_patterns("20*"))
+        self.assertEqual(self.run_checker(repo, out)[0], 0)
 
 
 class PartialTests(ArtifactCase):
@@ -718,6 +827,69 @@ class BadInputTests(ArtifactCase):
 
         self.assert_fails_with("terraform_lambda", empty,
                                "capacity_calc rejected model/plan: plan needs a non-empty steps list")
+
+
+def with_range(low=20, high=80, **more):
+    """The docker fixture with a range on the pool's assumed hold time: it breaks at 500 to 2000 rps."""
+    return edit_model(lambda m: (m["components"][0].update(ranges={"hold_ms": {"low": low, "high": high}}),
+                                 m.update(more)))
+
+
+class RangeHeadlineTests(ArtifactCase):
+    """An assumed input drives the first failure: the headline is the calculator's range."""
+    WANT = ("REPORT.md does not state the first failure's break point as the range capacity_calc.py prints: "
+            "'500 rps to 2000 rps'")
+
+    def both(self, *changes):
+        return lambda repo, out: [change(repo, out) for change in changes]
+
+    def test_expected_point_alone_fails(self):
+        checks, _ = self.assert_fails_with("docker_postgres", with_range(), self.WANT)
+        self.assertEqual(checks["failures"], [self.WANT])
+
+    def test_headline_with_the_range_passes(self):
+        for line in ("First to fail: app DB connection pool at 500 rps to 2000 rps (expected 1000 rps).",
+                     "The pool breaks somewhere between **500 rps** and `2000 rps`."):
+            with self.subTest(line=line):
+                code, checks, _ = self.check("docker_postgres", self.both(with_range(), report(line)))
+                self.assertEqual((code, checks["failures"]), (0, []))
+        code, checks, _ = self.check("docker_postgres", self.both(  # the expected point is not needed
+            with_range(), replace_in_report("at 1000 rps", "at 500 rps to 2000 rps")))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_both_ends_are_needed_as_printed(self):
+        for line in ("Breaks from 500 rps upward.", "Breaks at 500 to 2000 rps.", "Breaks at 500 rps to 2,000 rps."):
+            with self.subTest(line=line):
+                self.assert_fails_with("docker_postgres", self.both(with_range(), report(line)), self.WANT)
+
+    def test_equal_low_and_high_keep_the_single_point_rule(self):
+        code, checks, _ = self.check("docker_postgres", with_range(40, 40))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_user_range_counts_are_accepted(self):
+        users = edit_model(lambda m: m["baseline"].update(users=dict(USERS)))  # firebase: SMS limit, 172,800 users
+        def widen(model):
+            sms = next(c for c in model["components"] if c["name"] == "sms provider rate limit")
+            sms.update(basis="assumed", ranges={"per_request": {"low": sms["per_request"] / 2,
+                                                                "high": sms["per_request"] * 2}})
+        spread = edit_model(widen)
+        line = "Between about 86,400 and 345,600 active users, at 20 rps to 80 rps (assumed)."
+        code, checks, _ = self.check("firebase_functions", self.both(users, spread, report(line)))
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_fails_with("firebase_functions",
+                               self.both(users, spread, report(line.replace("345,600", "345,700"))),
+                               "REPORT.md:6 states '345,700 active users'")
+
+    def test_stale_sensitivity_block_fails(self):
+        fresh = self.both(with_range(sensitivity=True), report("Range: 500 rps to 2000 rps."))
+        code, checks, _ = self.check("docker_postgres", fresh)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+        def stale(repo, out):
+            fresh(repo, out)
+            support.edit_json(out / "capacity.json", lambda c: c["sensitivity"][0].update(break_load=9999))
+        self.assert_fails_with("docker_postgres", stale,
+                               "capacity.json sensitivity differs from a fresh capacity_calc.py run on model.json")
 
 
 if __name__ == "__main__":

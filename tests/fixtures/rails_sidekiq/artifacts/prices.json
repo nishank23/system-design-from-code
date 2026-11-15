@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "id": "container-m",
+      "source_url": "https://containers.example.com/api/prices.json",
+      "region": "eu-west",
+      "sku": "container-M",
+      "unit": "container-month",
+      "unit_price": 15.0,
+      "price_excerpt": "\"size\": \"M\", \"memory_mb\": 512, \"price_per_month\": \"15.00\"",
+      "page_path": "container-prices.json",
+      "currency": "USD",
+      "fetched_at": "2026-11-01T12:00:00Z",
+      "page_sha256": "fc2bf4e19fea9844126190c2de223428964684bb182c92b15d90b772ac2e8afc"
+    }
+  ]
+}

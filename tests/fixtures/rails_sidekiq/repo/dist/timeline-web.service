@@ -1,0 +1,13 @@
+[Unit]
+Description=timeline web
+After=network.target
+
+[Service]
+User=timeline
+WorkingDirectory=/srv/timeline
+ExecStart=/usr/bin/bundle exec puma -C config/puma.rb
+LimitNOFILE=65536
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+{
+  "status": "complete",
+  "unresolved": [],
+  "files": [
+    {"path": ".env.production.sample", "read_status": "complete"},
+    {"path": ".github/workflows/test.yml", "read_status": "complete"},
+    {"path": "Procfile", "read_status": "complete"},
+    {"path": "app.json", "read_status": "complete"},
+    {"path": "config/database.yml", "read_status": "complete"},
+    {"path": "config/puma.rb", "read_status": "complete"},
+    {"path": "config/sidekiq.yml", "read_status": "complete"},
+    {"path": "dist/nginx.conf", "read_status": "complete"},
+    {"path": "dist/timeline-web.service", "read_status": "complete"},
+    {"path": "scalingo.json", "read_status": "complete"}
+  ]
+}

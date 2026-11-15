@@ -278,5 +278,149 @@ class CurrencyTests(unittest.TestCase):
                                  ["unit_price does not appear in the quoted excerpt"])
 
 
+AZURE = ('{"BillingCurrency":"USD","Items":[{"currencyCode":"USD","retailPrice":0.0416,"unitPrice":0.0416,'
+         '"armRegionName":"westeurope","effectiveStartDate":"2026-11-01T00:00:00Z","skuName":"B2s"}]}')
+AWS = ('{"terms":{"OnDemand":{"ABC.123":{"priceDimensions":{"ABC.123.6YS6EN2CT7":{"unit":"Hrs",'
+       '"pricePerUnit":{"USD":"0.0116000000","CNY":"0.0800000000"}}}}}}}')
+BY_CURRENCY = '{"prices":[{"currency":"USD","amount":"1.00"},{"currency":"EUR","amount":"0.90"}]}'
+
+
+class JsonFeedTests(unittest.TestCase):
+    """A saved JSON feed has no currency symbols: the number is read as JSON and the file states the currency."""
+
+    def verify_feed(self, feed, excerpt, unit_price, currency="USD", page_path="feed.json"):
+        """Verify one entry quoting `excerpt` from `feed`, saved as page_path; return its evidence errors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, page_path).write_text(feed)
+            entry = {**support.artifact("rails_sidekiq", "prices.json")["entries"][0], "page_path": page_path,
+                     "page_sha256": hashlib.sha256(feed.encode()).hexdigest(), "price_excerpt": excerpt,
+                     "unit_price": unit_price, "currency": currency}
+            return check_prices.verify_prices({"entries": [entry]}, support.SINCE, tmp)["entries"][0]["evidence_errors"]
+
+    def test_fixture_feed_price_verifies(self):
+        entry = support.artifact("rails_sidekiq", "prices.json")["entries"][0]
+        self.assertTrue(entry["page_path"].endswith(".json"))
+        self.assertNotIn("$", entry["price_excerpt"])
+        self.assertEqual(verify("rails_sidekiq")["entries"][0]["evidence_errors"], [])
+
+    def test_number_or_numeric_string_with_a_currency_key(self):
+        self.assertEqual(self.verify_feed(AZURE, '"unitPrice":0.0416', 0.0416), [])
+        self.assertEqual(self.verify_feed(BY_CURRENCY, '"amount":"0.90"', 0.9, "EUR"), [])
+        # A currency key in a sibling block confirms a file that names no other currency.
+        self.assertEqual(self.verify_feed('{"meta": {"currency": "EUR"}, "plans": [{"price": 4.51}]}',
+                                          '"price": 4.51', 4.51, "EUR"), [])
+        self.assertEqual(self.verify_feed('{"currency": "USD", "rate": 1.2e-05}', '"rate": 1.2e-05', 0.000012), [])
+
+    def test_iso_code_used_as_a_key(self):
+        self.assertEqual(self.verify_feed(AWS, '"USD":"0.0116000000"', 0.0116), [])
+        self.assertEqual(self.verify_feed(AWS, '"CNY":"0.0800000000"', 0.08, "CNY"), [])
+
+    def test_currency_the_file_does_not_state_for_that_price(self):
+        error = "currency USD is not confirmed by a currency key or code in the saved JSON feed"
+        self.assertEqual(self.verify_feed(AWS, '"CNY":"0.0800000000"', 0.08), [error])  # the price sits under CNY
+        self.assertEqual(self.verify_feed(BY_CURRENCY, '"amount":"0.90"', 0.9), [error])  # 0.90 is the EUR amount
+        self.assertEqual(self.verify_feed('{"plans": [{"price": 15}]}', '"price": 15', 15), [error])
+        self.assertEqual(self.verify_feed('{"currency": "EUR", "price": 15}', '"price": 15', 15), [error])
+
+    def test_number_must_be_a_json_value_in_the_excerpt(self):
+        error = "unit_price does not appear in the quoted excerpt"
+        feed = '{"currency": "USD", "sku": "m-15", "date": "2026-11-15", "ram": "15GB", "price": 15}'
+        for excerpt in ('"sku": "m-15"', '"date": "2026-11-15"', '"ram": "15GB"', '"currency": "USD"'):
+            with self.subTest(excerpt=excerpt):
+                self.assertEqual(self.verify_feed(feed, excerpt, 15), [error])
+        self.assertEqual(self.verify_feed(feed, '"price": 15', 15), [])
+        self.assertEqual(self.verify_feed(AZURE, '"unitPrice":0.0416', 0.05), [error])
+
+    def test_excerpt_must_still_be_in_the_saved_feed(self):
+        self.assertEqual(self.verify_feed(AZURE, '"unitPrice":0.05', 0.05), ["price excerpt absent from saved page"])
+
+    def test_feed_that_does_not_parse(self):
+        self.assertEqual(self.verify_feed('{"currency": "USD", "price": 15,', '"price": 15', 15),
+                         ["saved JSON feed does not parse"])
+
+    def test_amount_with_a_currency_mark_in_a_feed_keeps_the_page_rule(self):
+        self.assertEqual(self.verify_feed('{"plan": "Large", "price": "$40.00 per month"}', "$40.00 per month", 40), [])
+
+    def test_html_rules_are_unchanged(self):
+        page = '<pre>{"currency": "USD", "price": 0.5}</pre>'
+        self.assertEqual(self.verify_feed(page, '"price": 0.5', 0.5, page_path="page.html"),
+                         ["unit_price does not appear in the quoted excerpt"])
+        self.assertEqual(self.verify_feed(page, '"price": 0.5', 0.5, page_path="feed.json"),
+                         ["saved JSON feed does not parse"])
+
+
+TIER_PAGE = ("<html><body><h1>Example queue pricing (test page, not a real vendor)</h1><table>"
+             "<tr><td>First 1 million requests</td><td>$0.40 per million</td></tr>"
+             "<tr><td>Next 9 million</td><td>$0.30 per million</td></tr>"
+             "<tr><td>Over 10 million</td><td>$0.20 per million</td></tr></table></body></html>")
+
+
+class TierTests(unittest.TestCase):
+    """Every tier of a tiered price is checked against the saved page like a single price."""
+    ALL = "First 1 million requests $0.40 per million Next 9 million $0.30 per million Over 10 million $0.20 per million"
+
+    def errors(self, tiers, excerpt=ALL, **entry):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "queue.html").write_text(TIER_PAGE)
+            price = {**support.artifact("docker_postgres", "prices.json")["entries"][0], "page_path": "queue.html",
+                     "page_sha256": hashlib.sha256(TIER_PAGE.encode()).hexdigest(), "price_excerpt": excerpt,
+                     "unit": "million requests", "tiers": tiers, **entry}
+            del price["unit_price"]
+            result = check_prices.verify_prices({"entries": [price]}, support.SINCE, tmp)
+            self.assertEqual(result["status"] == "complete", not result["entries"][0]["evidence_errors"])
+            return result["entries"][0]["evidence_errors"]
+
+    def tiers(self, *prices):
+        return [{"up_to": cap, "unit_price": price} for cap, price in zip((1, 10, None), prices)]
+
+    def test_all_tiers_in_one_excerpt(self):
+        self.assertEqual(self.errors(self.tiers(0.4, 0.3, 0.2)), [])
+
+    def test_each_tier_may_quote_its_own_excerpt(self):
+        tiers = self.tiers(0.4, 0.3, 0.2)
+        for tier, quote in zip(tiers, ("$0.40 per million", "$0.30 per million", "$0.20 per million")):
+            tier["price_excerpt"] = quote
+        self.assertEqual(self.errors(tiers, excerpt="First 1 million requests"), [])
+
+    def test_a_tier_price_the_page_does_not_show_fails_the_entry(self):
+        self.assertEqual(self.errors(self.tiers(0.4, 0.25, 0.2)),
+                         ["tiers[1].unit_price does not appear in the quoted excerpt"])
+        tiers = self.tiers(0.4, 0.3, 0.2)
+        tiers[2]["price_excerpt"] = "$0.20 per billion"
+        self.assertEqual(self.errors(tiers), ["tiers[2] price excerpt absent from saved page"])
+        tiers[2]["price_excerpt"] = "$0.30 per million"  # on the page, but it is another tier's price
+        self.assertEqual(self.errors(tiers), ["tiers[2].unit_price does not appear in the quoted excerpt"])
+
+    def test_tier_currency_must_match(self):
+        self.assertEqual(self.errors(self.tiers(0.4, 0.3, 0.2), currency="EUR"),
+                         [f"tiers[{i}].unit_price does not appear in the quoted excerpt" for i in range(3)])
+
+    def test_tier_bounds_must_rise_and_only_the_last_may_be_open(self):
+        tiers = self.tiers(0.4, 0.3, 0.2)
+        tiers[1]["up_to"] = 1
+        self.assertEqual(self.errors(tiers), ["tiers[1].up_to must be a number above the tier before it "
+                                              "(only the last tier may be null)"])
+        tiers[1]["up_to"] = None
+        self.assertIn("only the last tier may be null", self.errors(tiers)[0])
+        self.assertEqual(self.errors(self.tiers(0.4, 0.3)), [])  # a bounded last tier is allowed
+        for bad in ([], "0.4", [0.4]):
+            self.assertEqual(self.errors(bad), ["tiers must be a non-empty list of objects"])
+        self.assertEqual(self.errors([{"up_to": None, "unit_price": "0.40"}]),
+                         ["tiers[0].unit_price must be a finite nonnegative number"])
+
+    def test_tiers_in_a_json_feed(self):
+        feed = '{"currency": "USD", "rates": [{"upTo": 1000000, "price": 0.4}, {"upTo": null, "price": 0.2}]}'
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "feed.json").write_text(feed)
+            price = {**support.artifact("rails_sidekiq", "prices.json")["entries"][0], "page_path": "feed.json",
+                     "page_sha256": hashlib.sha256(feed.encode()).hexdigest(), "currency": "USD",
+                     "price_excerpt": '"rates": [{"upTo": 1000000, "price": 0.4}, {"upTo": null, "price": 0.2}]',
+                     "tiers": [{"up_to": 1000000, "unit_price": 0.4}, {"up_to": None, "unit_price": 0.2}]}
+            self.assertEqual(check_prices.verify_prices({"entries": [price]}, support.SINCE, tmp)["status"], "complete")
+            price["tiers"][1]["unit_price"] = 0.1
+            self.assertEqual(check_prices.verify_prices({"entries": [price]}, support.SINCE, tmp)["entries"][0]
+                             ["evidence_errors"], ["tiers[1].unit_price does not appear in the quoted excerpt"])
+
+
 if __name__ == "__main__":
     unittest.main()

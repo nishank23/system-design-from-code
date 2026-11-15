@@ -52,6 +52,14 @@ Read when writing `model.json` or `plan.json`.
 
 **Component evidence.** `evidence` is a list of `{ "cite": "path:line" or "path:start-end", "quote": "<verbatim text>" }`. Copy the quote from the cited lines as written. `check_artifacts.py` fails a bare string, a missing quote, a quote it cannot find in those lines (only whitespace is normalised), a quote with fewer than 8 non-space characters, and a cited range spanning more than 40 lines. Components a plan step adds (`add_components`) follow the same rule. Optional `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row. Contention limits (pools, workers, locks, concurrency) derived from configuration are `"basis": "theoretical"`; `verify_with` names the load test that would confirm each.
 
+**Ranges.** A component with `basis` `assumed` or `theoretical` may give a low and high for each input that is a guess, beside the value: `"hold_ms": 40, "ranges": { "hold_ms": { "low": 20, "high": 80 } }`. Inputs: `hold_ms`, `per_request`, `per_request_mb`, `hit_ratio`; `low <= value <= high`, and a plan step that changes the value changes its range with it. Give a range for every assumed input that could plausibly be off by half or more.
+
+- The row gains `break_range` (`low`, `value`, `high`, in the row's break-point unit; `value` is the break point at the stated input) and, with `baseline.users`, `break_users_range`. `low` is the earliest break: the highest `hold_ms`, `per_request` and `per_request_mb`, the lowest `hit_ratio`. `null` at `high` means no demand in that case.
+- `first_failure` gains `break_load_range`, `break_users_range`, `assumed_inputs` (the ranged inputs of the first component) and `possible_first_failures`: every component whose range starts at or below the high end of the first one's, lowest break point first, each with its `break_load` range.
+- A model with no `ranges` gives the output it always did.
+
+**Sensitivity.** Optional `"sensitivity": true` (or a list of factors; `true` is `[0.5, 2]`; any other value is kept as your own notes and adds nothing) adds a `sensitivity` list to the output: one row per component input (`limit`, `per_request`, `per_request_mb`, `per_gb`, `hold_ms`, `hit_ratio`) and case, with one input changed and the rest as written. A ranged input is taken at its `low` and `high`, any other at each factor. Each row has `component`, `input`, `case`, `value`, `break_load`, `break_multiplier`, `break_users` (with `baseline.users`) and `first_failure` under that change. Use it for any "what if this number is wrong" table; do not write a sensitivity or costing file of your own.
+
 **Rules.**
 - Use per-second arrival rates for concurrency math; never substitute records per run for arrivals per second.
 - Little's law needs mean residence/hold time; a p50 latency understates it under skew, so label a median-based hold as an assumption (`basis`) and name the measurement that replaces it (`verify_with`).
@@ -75,9 +83,10 @@ Optional `usage_costs` price what grows with load. Plan step deltas stay fixed m
 ]
 ```
 
-- Exactly one of `per_request` (alias `per_unit`: billed units per unit of load) or `per_gb` (billed units per GB of `data_gb`). `price_ref` is a `prices.json` `id`; its `unit_price` is per billed unit, and `free_units_per_month` (default 0) is in billed units. One rate per entry: tiers are not modelled.
+- Exactly one of `per_request` (alias `per_unit`: billed units per unit of load) or `per_gb` (billed units per GB of `data_gb`). `price_ref` is a `prices.json` `id`; its `unit_price` is per billed unit, and `free_units_per_month` (default 0) is in billed units.
 - Units per month = load per month x `per_request`, at 730 hours per month (`rate_basis` second x 2,628,000, minute x 43,800, hour x 730, day x 30.42). Batch models need `baseline.runs_per_month`. `load` is taken as the month's average, so a peak baseline overstates the cost. With `baseline.users`, units come from average load instead: `active_users * requests_per_user_per_day * 30.42` (730 / 24 days) x `per_request`; `peak_to_average` does not affect cost.
 - Cost = `max(0, units - free) x unit_price`. Every scenario row gets `usage_costs` and `monthly_usage_cost`, before and after each plan step.
+- A price entry with `tiers` is billed across them: billable units (after free units) fill each tier up to its `up_to` at that tier's `unit_price`, and the usage row lists `tiers` with the `units` and `cost` in each. Units beyond a last tier that has an `up_to` have no quoted price, so the cost is `null` (`unknown price`).
 - Unknown is `null`, never 0: `baseline.status` `unknown`, no `runs_per_month`, rate basis or `data_gb`, or a missing or `null` price. A total is `null` when any entry is unknown or entries cite more than one currency.
 - Pass prices with `--prices <out>/prices.json` (or `analyze(model, plan, prices)`); without them every usage cost is unknown.
 - In a plan step, `usage_costs` replaces entries of the same name or adds new ones, and `remove_usage_costs` (names) deletes.

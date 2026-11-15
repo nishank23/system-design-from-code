@@ -1,6 +1,6 @@
 {
   "skill_name": "system-design-from-code",
-  "description": "Six prompts: three that should trigger the skill and three near-misses that should not. Each runs in a copy of its fixture repo. A triggered run writes every file in expected_artifacts to one new output directory (.scale-plan/ unless the prompt names another); a near-miss writes none of them.",
+  "description": "Six prompts: three that should trigger the skill and three near-misses that should not. Each runs in a copy of its fixture repo. A triggered run writes every file in expected_artifacts to one new run directory (.scale-plan/<UTC timestamp>/ unless the prompt names another); a near-miss writes none of them.",
   "output_dir": ".scale-plan",
   "evals": [
     {

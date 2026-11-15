@@ -7,7 +7,7 @@ description: Plan how an existing codebase and its infrastructure must change to
 
 Produce an evidence-backed scaling plan for this project. Keep configured intent, verified deployment, modelled capacity, measurements, assumptions and unknowns distinct. A capacity model is not a load test.
 
-Write every artifact to one new output directory (`.scale-plan/` unless the user names one); never overwrite a previous run. Only read the target and write artifacts: do not change code, infrastructure, quotas or deployments, and run no load test against production or third parties without explicit permission. Keep secrets out of artifacts.
+Write every artifact to one new run directory, `.scale-plan/<UTC timestamp>/` (for example `.scale-plan/20261115T074400Z/`) unless the user names one; it is `<out>` below. Never overwrite a previous run. Only read the target and write artifacts: do not change code, infrastructure, quotas or deployments, and run no load test against production or third parties without explicit permission. Keep secrets out of artifacts.
 
 Each stage names the reference to read first; it holds that stage's rules and file formats.
 
@@ -24,7 +24,7 @@ Read [infra-review.md](references/infra-review.md) to inventory infrastructure a
 
 ## 3. Calculate what breaks at 1x/10x/100x
 
-Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
+Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Give each assumed input its low and high (`ranges`) and set `"sensitivity": true` for the what-if table. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
 
 ## 4. Fetch live prices
 

@@ -1,0 +1,9 @@
+{
+  "configured": [
+    {"host": "Container platform (Procfile, app.json, scalingo.json)", "plan_tier": "M containers", "region": "unknown",
+     "evidence": ["Procfile:1-2", "scalingo.json:3-6"]}
+  ],
+  "verified": {"status": "unverified", "evidence": []},
+  "current_monthly_spend_usd": null,
+  "spend_status": "unknown"
+}
