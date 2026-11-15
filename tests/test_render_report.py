@@ -361,5 +361,43 @@ class RangeAndTierTests(unittest.TestCase):
         self.assertNotIn("USD 40.00", text)
 
 
+
+class DecisionTests(unittest.TestCase):
+    CARD = ("## Decision: change a setting\n\n- **Why:** app DB connection pool breaks first at 1000 rps. "
+            "`app/db.py:6` sets `pool_size=10, max_overflow=0`.\n- **Change:** `app/db.py:6` `pool_size` from `10` "
+            "to `25`\n- **Cost:** unknown\n- **Check first:** hold time <b>under load</b>.\n"
+            "- **Next limit after this:** Postgres max_connections at 1250 rps\n")
+
+    def render(self, decision):
+        art = {key: support.artifact("docker_postgres", f"{key}.json") for key in ("capacity", "plan", "prices")}
+        return render_report.render(art["capacity"], art["plan"], art["prices"], None, OWNER, None, decision)
+
+    def test_card_is_copied_after_the_owner_section(self):
+        text = self.render(self.CARD)
+        card = section(text, "Decision", "First failure")
+        self.assertLess(text.index("<h2>For the owner</h2>"), text.index("<h2>Decision</h2>"))
+        self.assertIn('<p class="name">Change a setting</p>', card)
+        self.assertIn("<p><b>Change:</b> `app/db.py:6` `pool_size` from `10` to `25`</p>", card)
+        self.assertIn("<p><b>Next limit after this:</b> Postgres max_connections at 1250 rps</p>", card)
+        self.assertIn("&lt;b&gt;under load&lt;/b&gt;", card)  # card text is escaped
+        self.assertEqual(card.count('class="tag"'), 1)
+        self.assertIn("copied from decision.md", card)
+
+    def test_no_section_without_a_card(self):
+        for decision in (None, "", "Raise the pool.\n"):
+            self.assertNotIn("<h2>Decision</h2>", self.render(decision))
+
+    def test_main_reads_decision_md(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            import shutil
+            out = tmp + "/out"
+            shutil.copytree(support.FIXTURES / "docker_postgres" / "artifacts", out)
+            with open(out + "/decision.md", "w") as f:
+                f.write(self.CARD)
+            self.assertEqual(support.run_main(render_report.main, [out])[0], 0)
+            with open(out + "/report.html") as f:
+                self.assertIn("<h2>Decision</h2>", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
+import check_artifacts  # noqa: E402
 
 FILES = ("capacity.json", "plan.json", "prices.json", "checks.json", "model.json")
 UNKNOWN = "unknown"
@@ -373,9 +374,24 @@ def checked_plan(capacity, model, plan, prices):
         return {}  # the checker reports a rejected model or plan
 
 
-def render(capacity, plan, prices, checks, report=None, plan_check=None):
-    """The report page for the parsed artifacts; pass None for a missing one. report is REPORT.md's text;
-    plan_check is a calculator "plan" result (default: the one inside capacity.json, if any)."""
+def decision_html(decision):
+    """The decision cards from decision.md, as written; nothing when the run has none."""
+    cards = check_artifacts.parse_cards(decision)[0] if isinstance(decision, str) else []
+    if not cards:
+        return ""
+    out = ["<h2>Decision</h2>"]
+    for card in cards:
+        lines = "".join(f"<p><b>{esc(label)}:</b> {esc(text.replace('**', ''))}</p>"
+                        for label, text in card["fields"].items())
+        out.append(f'<div class="card owner"><p class="name">{esc(card["decision"].capitalize())}</p>{lines}'
+                   f'<p>{tag("copied from decision.md")}</p></div>')
+    return "".join(out)
+
+
+def render(capacity, plan, prices, checks, report=None, plan_check=None, decision=None):
+    """The report page for the parsed artifacts; pass None for a missing one. report is REPORT.md's text,
+    decision is decision.md's; plan_check is a calculator "plan" result (default: the one inside
+    capacity.json, if any)."""
     capacity, plan, prices, checks = obj(capacity), obj(plan), obj(prices), obj(checks)
     plan_check = obj(plan_check) or obj(capacity.get("plan"))
     warnings = [w for w in capacity.get("warnings") or [] if isinstance(w, str)] if capacity else []
@@ -385,7 +401,7 @@ def render(capacity, plan, prices, checks, report=None, plan_check=None):
             f'<title>Scale plan: {esc(name)}</title><style>{CSS}</style></head><body><main>'
             f'<h1>Scale plan: {esc(name)}</h1>'
             '<p class="muted">A capacity model, not a load test. Each row or card carries its provenance label.</p>'
-            f'{owner_html(report)}'
+            f'{owner_html(report)}{decision_html(decision)}'
             f'<h2>First failure</h2>{first_failure_html(capacity)}'
             f'<h2>Utilisation by scenario</h2>{scenarios_html(capacity)}'
             f'<h2>Ordered plan</h2>{plan_html(capacity, plan, prices, checks, plan_check)}'
@@ -405,8 +421,9 @@ def main(argv=None):
             raise OSError(f"{out} is not a directory")
         capacity, plan, prices, checks, model = (
             json.loads((out / n).read_text(encoding="utf-8")) if (out / n).exists() else None for n in FILES)
-        report = (out / "REPORT.md").read_text(encoding="utf-8") if (out / "REPORT.md").exists() else None
-        page = render(capacity, plan, prices, checks, report, checked_plan(capacity, model, plan, prices))
+        report, decision = ((out / n).read_text(encoding="utf-8") if (out / n).exists() else None
+                            for n in ("REPORT.md", "decision.md"))
+        page = render(capacity, plan, prices, checks, report, checked_plan(capacity, model, plan, prices), decision)
         (out / "report.html").write_text(page, encoding="utf-8")
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
