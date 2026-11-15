@@ -4,9 +4,13 @@ Read when writing the final artifacts. Persist a report even when stages block; 
 
 ## Artifacts
 
-In the output directory write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`.
+In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
+
+Use the skill's scripts for every calculation, check and rendering step (`ingest_metrics.py`, `capacity_calc.py`, `check_prices.py`, `check_artifacts.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker.
 
 ## REPORT.md
+
+Keep `REPORT.md` to about 3,000 words. Summarise in it and leave the detail in the JSON files, named where a reader needs them: every component row and evidence quote (`model.json`, `capacity.json`), every plan step's full state (`plan.json`), every price record (`prices.json`) and every discovered file (`infra-coverage.json`). Do not paste those files or tables of all their rows into the report.
 
 Start with **For the owner**, before section 1: 3 to 5 plain sentences, no jargon, file paths or multipliers.
 

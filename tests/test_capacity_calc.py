@@ -15,6 +15,8 @@ WANT = {
                         "stop": "steps_exhausted", "steps": 2, "delta": 40},
     "terraform_lambda": {"first": "DynamoDB write capacity", "break_load": 25, "multiplier": 12.5,
                          "stop": "steps_exhausted", "steps": 1, "delta": 37.5},
+    "rails_sidekiq": {"first": "sidekiq job threads", "break_load": 40, "multiplier": 10,
+                      "stop": "steps_exhausted", "steps": 2, "delta": 75},
 }
 
 

@@ -8,6 +8,8 @@ Reads model.json, capacity.json, plan.json, deployment.json, infra-coverage.json
 prices.json, REPORT.md and architecture.md from OUTPUT_DIR. Writes OUTPUT_DIR/checks.json
 ({"status", "failures", "computed"}), rewrites infra-coverage.json "status"
 with the computed coverage status, and prints one line per failure.
+OUTPUT_DIR is one run directory (.scale-plan/<UTC timestamp>/). Given a folder that holds
+no artifacts but whose subfolders do, it exits 2 and names the newest run.
 Exit 0 pass, 1 fail, 2 unreadable input. Standard library only.
 """
 import argparse
@@ -22,18 +24,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
 import check_prices  # noqa: E402
 
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".next", "dist",
-             "build", "target", ".terraform", ".tox", ".mypy_cache", ".pytest_cache", "vendor"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".next",
+             "target", ".terraform", ".tox", ".mypy_cache", ".pytest_cache", "vendor"}
+# Build output, but also where projects keep deployment samples (dist/nginx.conf, dist/*.service):
+# inside these only nginx.conf and systemd units count, and no other file is read.
+BUILD_DIRS = {"dist", "build"}
 INFRA_NAMES = {"dockerfile", "procfile", "makefile", "firebase.json", ".firebaserc", "firestore.rules",
                "firestore.indexes.json", "storage.rules", "vercel.json", "netlify.toml", "fly.toml",
                "render.yaml", "serverless.yml", "serverless.yaml", "pulumi.yaml", "cloudbuild.yaml",
                "gunicorn.conf.py", "nginx.conf", "chart.yaml", "values.yaml", "kustomization.yaml",
                "cdk.json", "template.yaml", "template.yml", "samconfig.toml", ".gitlab-ci.yml",
                "amplify.yml", "app.yaml", "compose.yml", "compose.yaml", "docker-compose.yml",
-               "docker-compose.yaml"}
+               "docker-compose.yaml", "app.json", "scalingo.json"}
 INFRA_DIRS = {"infra", "infrastructure", "terraform", "k8s", "kubernetes", "helm", "charts", "deploy",
-              "deployment", "migrations", "policies", ".github", ".circleci", "ansible"}
-INFRA_SUFFIXES = {".tf", ".tfvars", ".bicep", ".cfn"}
+              "deployment", ".circleci", "ansible"}
+INFRA_SUFFIXES = {".tf", ".tfvars", ".bicep", ".cfn", ".service"}  # .service: systemd units
+# "policies" and "migrations" hold application code (authorisation classes, ORM migrations) as often as
+# infrastructure, so inside them only IaC and SQL/schema files count.
+DATA_DIRS = {"policies", "migrations"}
+DATA_SUFFIXES = INFRA_SUFFIXES | {".json", ".yaml", ".yml", ".hcl", ".rego", ".sentinel", ".sql", ".ddl", ".prisma"}
+# Runtime configuration that sets capacity: process, thread and pool counts.
+CONFIG_DIR_NAMES = {"puma.rb", "sidekiq.yml", "sidekiq.yaml", "database.yml"}  # under a config/ directory
+RUNTIME_NAME = re.compile(r"gunicorn(?:[._-]?conf(?:ig)?)?\.py|gunicorn\.conf|uwsgi\.(?:ini|ya?ml|json|xml)"
+                          r"|ecosystem\.config\.(?:c?js|mjs|json|ya?ml)|ecosystem\.json"
+                          r"|pm2\.(?:config\.)?(?:c?js|mjs|json|ya?ml)")
+# Committed samples of an environment file hold settings, not secrets; every other .env* file is never read.
+ENV_SAMPLE = re.compile(r"\.env.*\.(?:sample|example)")
+ARTIFACTS = ("model.json", "capacity.json", "plan.json", "deployment.json", "infra-coverage.json",
+             "prices.json", "REPORT.md", "architecture.md")
+RUN_NAME = re.compile(r"\d{8}T\d{6}Z")  # a run directory named by its UTC start time, as in 20261115T074400Z
 RUNTIME_SETTING = re.compile(r"timeoutSeconds|maxInstances|minInstances|new\s+(?:cdk\.)?Stack|aws_cdk|"
                              r"pulumi\.|max_connections|pool_size|connectionLimit")
 INFRA_CONTENT = re.compile(r"apiVersion:|AWSTemplateFormatVersion|AWS::|\"rewrites\"|\"hosting\"|^services:", re.M)
@@ -234,6 +253,21 @@ def check_deployment(repo, out, deployment, plan, model):
     return failures
 
 
+def is_infra(rel, text):
+    """True for a repo file that is infrastructure or runtime configuration that sets capacity."""
+    parts = [p.lower() for p in rel.parts]
+    name, dirs, suffix = parts[-1], parts[:-1], Path(parts[-1]).suffix
+    if ".github" in dirs:  # only workflows: issue templates, CODEOWNERS and the like are not infrastructure
+        return dirs[dirs.index(".github") + 1:][:1] == ["workflows"]
+    if name in INFRA_NAMES or name.startswith("dockerfile.") or suffix in INFRA_SUFFIXES \
+            or RUNTIME_NAME.fullmatch(name) or ENV_SAMPLE.fullmatch(name) \
+            or (name in CONFIG_DIR_NAMES and dirs[-1:] == ["config"]) or any(p in INFRA_DIRS for p in parts):
+        return True
+    if any(d in DATA_DIRS for d in dirs) and (suffix in DATA_SUFFIXES or name.startswith("schema.")):
+        return True
+    return bool(RUNTIME_SETTING.search(text) or (suffix in {".yaml", ".yml", ".json"} and INFRA_CONTENT.search(text)))
+
+
 def discover_infra(repo, out):
     """Return (infra files, external/unresolved references) under repo."""
     files, refs = [], []
@@ -245,14 +279,13 @@ def discover_infra(repo, out):
         for name in sorted(names):
             path = here / name
             rel = path.relative_to(repo)
-            if path.is_symlink() or name.startswith(".env") or name.endswith((".tfstate", ".pem", ".key")):
+            if path.is_symlink() or name.endswith((".tfstate", ".pem", ".key")) \
+                    or (name.startswith(".env") and not ENV_SAMPLE.fullmatch(name.lower())) \
+                    or (any(p.lower() in BUILD_DIRS for p in rel.parts[:-1])
+                        and name.lower() != "nginx.conf" and path.suffix.lower() != ".service"):
                 continue
             text = path.read_text(errors="replace") if path.stat().st_size < 2_000_000 else ""
-            low = name.lower()
-            if not (low in INFRA_NAMES or low.startswith(("dockerfile.", "docker-compose.", "compose."))
-                    or path.suffix.lower() in INFRA_SUFFIXES or any(p.lower() in INFRA_DIRS for p in rel.parts)
-                    or RUNTIME_SETTING.search(text)
-                    or (path.suffix.lower() in {".yaml", ".yml", ".json"} and INFRA_CONTENT.search(text))):
+            if not is_infra(rel, text):
                 continue
             files.append(rel.as_posix())
             for match in module_sources(text):
@@ -498,6 +531,16 @@ def check_costs(prices, plan, pages, since):
     return failures, computed
 
 
+def newest_run(out):
+    """Newest subfolder of out that holds artifacts, or None. Folders named by a UTC timestamp sort by name
+    (rerunning the checker rewrites files in an old run); any other folder by its newest artifact."""
+    def age(run):
+        stamp = bool(RUN_NAME.fullmatch(run.name))
+        return stamp, run.name if stamp else "", max((run / n).stat().st_mtime for n in ARTIFACTS if (run / n).is_file())
+    return max((d for d in out.iterdir() if d.is_dir() and any((d / n).is_file() for n in ARTIFACTS)),
+               key=age, default=None)
+
+
 def load(out, name):
     path = out / name
     if not path.exists():
@@ -516,8 +559,11 @@ def main(argv=None):
     try:
         if not repo.is_dir() or not out.is_dir():
             raise OSError("--repo and --out must be directories")
-        art = {n: load(out, n) for n in ("model.json", "capacity.json", "plan.json", "deployment.json",
-                                         "infra-coverage.json", "prices.json", "REPORT.md", "architecture.md")}
+        art = {n: load(out, n) for n in ARTIFACTS}
+        run = newest_run(out) if all(a is None for a in art.values()) else None
+        if run:
+            raise OSError(f"{out} holds no artifacts but its subfolders do; --out must be one run directory. "
+                          f"Newest run: {run}")
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2

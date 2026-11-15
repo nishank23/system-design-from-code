@@ -5,7 +5,8 @@ Run from the repository root:
 
 Each fixture under fixtures/<name>/ has a small source tree (repo/) and the
 files an analysis of it should produce (artifacts/). The price pages are
-invented test pages on example.com, not real vendor prices.
+invented test pages on example.com, not real vendor prices; rails_sidekiq
+quotes its price from a saved JSON feed.
 """
 import contextlib
 import io
@@ -18,7 +19,7 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 SCRIPTS = TESTS.parent / "system-design-from-code" / "scripts"
 FIXTURES = TESTS / "fixtures"
-NAMES = ("firebase_functions", "docker_postgres", "terraform_lambda")
+NAMES = ("firebase_functions", "docker_postgres", "terraform_lambda", "rails_sidekiq")
 # Every fixture price has fetched_at 2026-11-01T12:00:00Z, which is after this start time.
 SINCE = "2026-01-01T00:00:00Z"
 

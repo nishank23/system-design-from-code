@@ -1,0 +1,8 @@
+name: test
+on: [push]
+jobs:
+  rspec:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bundle exec rspec

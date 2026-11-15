@@ -14,6 +14,9 @@ Inventory every first-party deployment root and environment, including hidden di
 - Containers, Compose, Kubernetes/Helm/Kustomize, serverless, Firebase/Hosting, ingress/CDN/network/storage, autoscaling, CPU/memory/concurrency/timeouts, region and size.
 - Build/deploy scripts, CI/CD workflows, environment overlays, variables and defaults, deploy-time arguments.
 - Settings embedded in application code, schemas/migrations/indexes/rules, jobs/queues, observability, retention, backups.
+- Runtime configuration that sets capacity: `config/puma.rb`, `config/sidekiq.yml`, `config/database.yml`, gunicorn/uwsgi/pm2 configs, `nginx.conf`, systemd `*.service` units, `app.json`, `scalingo.json`, `.env*.sample` (never a real `.env`).
+
+Authorisation classes under `policies/`, ORM migration code, issue templates and other non-workflow `.github` files are not infrastructure; inside `policies/` and `migrations/` only IaC and SQL/schema files are.
 
 Classify alternatives, examples, tests and obsolete deployment intent; never add mutually exclusive environments together. Exclude credentials, secret-bearing state, dependency caches and previous reports. Treat symlinks as boundaries. Large or inconvenient first-party infrastructure is still in scope.
 

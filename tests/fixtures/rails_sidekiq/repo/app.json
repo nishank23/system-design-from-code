@@ -1,0 +1,7 @@
+{
+  "name": "timeline",
+  "formation": {
+    "web": {"quantity": 1, "size": "M"},
+    "worker": {"quantity": 1, "size": "M"}
+  }
+}

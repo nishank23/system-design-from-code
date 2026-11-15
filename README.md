@@ -10,7 +10,7 @@ Given a repository, the agent:
 4. Fetches current prices from official pages and saves the pages it quoted.
 5. Writes an ordered scaling plan with a monthly cost per step.
 
-Four standard-library Python scripts keep the agent honest: `ingest_metrics.py` turns a metrics export into a measured baseline (and refuses one too short to hold a peak), `capacity_calc.py` does the arithmetic, `check_prices.py` verifies each price against its saved page, and `check_artifacts.py` checks that every quoted citation is in the source, that `capacity.json` and the report's headline match the calculator, and provenance, infrastructure coverage and plan completeness. The skill never changes the target's code; it writes only to a new `.scale-plan/` directory.
+Four standard-library Python scripts keep the agent honest: `ingest_metrics.py` turns a metrics export into a measured baseline (and refuses one too short to hold a peak), `capacity_calc.py` does the arithmetic, `check_prices.py` verifies each price against its saved page, and `check_artifacts.py` checks that every quoted citation is in the source, that `capacity.json` and the report's headline match the calculator, and provenance, infrastructure coverage and plan completeness. The skill never changes the target's code; it writes only to a new run directory, `.scale-plan/<UTC timestamp>/` (for example `.scale-plan/20261115T074400Z/`).
 
 ## Install
 
@@ -53,8 +53,8 @@ Output, all in one new directory: `REPORT.md`, `architecture.md`, `model.json`, 
 You can recheck a finished run yourself:
 
 ```bash
-python3 system-design-from-code/scripts/check_artifacts.py --repo <repo> --out <repo>/.scale-plan --since <run start UTC>
-python3 system-design-from-code/scripts/check_prices.py <repo>/.scale-plan/prices.json --since <run start UTC>
+python3 system-design-from-code/scripts/check_artifacts.py --repo <repo> --out <repo>/.scale-plan/<UTC timestamp> --since <run start UTC>
+python3 system-design-from-code/scripts/check_prices.py <repo>/.scale-plan/<UTC timestamp>/prices.json --since <run start UTC>
 ```
 
 ## Worked example

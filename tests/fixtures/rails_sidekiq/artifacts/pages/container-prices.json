@@ -1,0 +1,10 @@
+{
+  "note": "Example container pricing feed (test fixture, not a real vendor)",
+  "currency": "USD",
+  "billing_period": "month",
+  "containers": [
+    {"size": "S", "memory_mb": 256, "price_per_month": "7.20"},
+    {"size": "M", "memory_mb": 512, "price_per_month": "15.00"},
+    {"size": "L", "memory_mb": 1024, "price_per_month": "28.80"}
+  ]
+}

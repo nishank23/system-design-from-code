@@ -1,0 +1,336 @@
+{
+  "schema_version": 1,
+  "name": "timeline (fixture)",
+  "baseline": {
+    "load": 4,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "assumed",
+    "source": "scenario: launch at 4 status posts per second"
+  },
+  "warn_at": 0.7,
+  "headroom_threshold": 0.7,
+  "scaling_assumption": "Numeric scenarios scale load and data together; object scenarios use independent factors.",
+  "scenarios": [
+    {
+      "name": "1x",
+      "load_factor": 1,
+      "data_factor": 1,
+      "shared_multiplier": true,
+      "load": 4,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "puma request threads",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": "2 puma workers (config/puma.rb:2) x 5 threads (config/puma.rb:3)",
+          "demand": 0.4,
+          "utilization": 0.04,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 25.0,
+          "safe_multiplier": 17.5,
+          "break_arrival_rate": 100.0,
+          "evidence": [
+            {
+              "cite": "config/puma.rb:2",
+              "quote": "workers ENV.fetch(\"WEB_CONCURRENCY\") { 2 }"
+            },
+            {
+              "cite": "config/puma.rb:3",
+              "quote": "threads_count = ENV.fetch(\"MAX_THREADS\") { 5 }"
+            },
+            {
+              "cite": "app/controllers/statuses_controller.rb:4",
+              "quote": "status = Status.create!"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample puma busy threads"
+        },
+        {
+          "name": "sidekiq job threads",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": ":concurrency: 10 (config/sidekiq.yml:1), one process (Procfile:2)",
+          "demand": 1.0,
+          "utilization": 0.1,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 10.0,
+          "safe_multiplier": 7.0,
+          "break_arrival_rate": 40.0,
+          "evidence": [
+            {
+              "cite": "config/sidekiq.yml:1",
+              "quote": ":concurrency: 10"
+            },
+            {
+              "cite": "Procfile:2",
+              "quote": "worker: bundle exec sidekiq -C config/sidekiq.yml"
+            },
+            {
+              "cite": "app/controllers/statuses_controller.rb:5",
+              "quote": "PushWorker.perform_async(status.id)"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample sidekiq busy threads and queue latency"
+        },
+        {
+          "name": "web database pool",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": "pool 5 per process (config/database.yml:3) x 2 puma workers (config/puma.rb:2)",
+          "demand": 0.08,
+          "utilization": 0.008,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 125.0,
+          "safe_multiplier": 87.5,
+          "break_arrival_rate": 500.0,
+          "evidence": [
+            {
+              "cite": "config/database.yml:3",
+              "quote": "pool: <%= ENV.fetch(\"DB_POOL\") { 5 } %>"
+            },
+            {
+              "cite": "config/puma.rb:2",
+              "quote": "workers ENV.fetch(\"WEB_CONCURRENCY\") { 2 }"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample ActiveRecord pool wait time"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "10x",
+      "load_factor": 10,
+      "data_factor": 10,
+      "shared_multiplier": true,
+      "load": 40,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "puma request threads",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": "2 puma workers (config/puma.rb:2) x 5 threads (config/puma.rb:3)",
+          "demand": 4.0,
+          "utilization": 0.4,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 25.0,
+          "safe_multiplier": 17.5,
+          "break_arrival_rate": 100.0,
+          "evidence": [
+            {
+              "cite": "config/puma.rb:2",
+              "quote": "workers ENV.fetch(\"WEB_CONCURRENCY\") { 2 }"
+            },
+            {
+              "cite": "config/puma.rb:3",
+              "quote": "threads_count = ENV.fetch(\"MAX_THREADS\") { 5 }"
+            },
+            {
+              "cite": "app/controllers/statuses_controller.rb:4",
+              "quote": "status = Status.create!"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample puma busy threads"
+        },
+        {
+          "name": "sidekiq job threads",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": ":concurrency: 10 (config/sidekiq.yml:1), one process (Procfile:2)",
+          "demand": 10.0,
+          "utilization": 1.0,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 10.0,
+          "safe_multiplier": 7.0,
+          "break_arrival_rate": 40.0,
+          "evidence": [
+            {
+              "cite": "config/sidekiq.yml:1",
+              "quote": ":concurrency: 10"
+            },
+            {
+              "cite": "Procfile:2",
+              "quote": "worker: bundle exec sidekiq -C config/sidekiq.yml"
+            },
+            {
+              "cite": "app/controllers/statuses_controller.rb:5",
+              "quote": "PushWorker.perform_async(status.id)"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample sidekiq busy threads and queue latency"
+        },
+        {
+          "name": "web database pool",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": "pool 5 per process (config/database.yml:3) x 2 puma workers (config/puma.rb:2)",
+          "demand": 0.8,
+          "utilization": 0.08,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 125.0,
+          "safe_multiplier": 87.5,
+          "break_arrival_rate": 500.0,
+          "evidence": [
+            {
+              "cite": "config/database.yml:3",
+              "quote": "pool: <%= ENV.fetch(\"DB_POOL\") { 5 } %>"
+            },
+            {
+              "cite": "config/puma.rb:2",
+              "quote": "workers ENV.fetch(\"WEB_CONCURRENCY\") { 2 }"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample ActiveRecord pool wait time"
+        }
+      ],
+      "failed_components": [
+        "sidekiq job threads"
+      ],
+      "covered": false,
+      "ready": false
+    },
+    {
+      "name": "100x",
+      "load_factor": 100,
+      "data_factor": 100,
+      "shared_multiplier": true,
+      "load": 400,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "puma request threads",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": "2 puma workers (config/puma.rb:2) x 5 threads (config/puma.rb:3)",
+          "demand": 40.0,
+          "utilization": 4.0,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 25.0,
+          "safe_multiplier": 17.5,
+          "break_arrival_rate": 100.0,
+          "evidence": [
+            {
+              "cite": "config/puma.rb:2",
+              "quote": "workers ENV.fetch(\"WEB_CONCURRENCY\") { 2 }"
+            },
+            {
+              "cite": "config/puma.rb:3",
+              "quote": "threads_count = ENV.fetch(\"MAX_THREADS\") { 5 }"
+            },
+            {
+              "cite": "app/controllers/statuses_controller.rb:4",
+              "quote": "status = Status.create!"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample puma busy threads"
+        },
+        {
+          "name": "sidekiq job threads",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": ":concurrency: 10 (config/sidekiq.yml:1), one process (Procfile:2)",
+          "demand": 100.0,
+          "utilization": 10.0,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 10.0,
+          "safe_multiplier": 7.0,
+          "break_arrival_rate": 40.0,
+          "evidence": [
+            {
+              "cite": "config/sidekiq.yml:1",
+              "quote": ":concurrency: 10"
+            },
+            {
+              "cite": "Procfile:2",
+              "quote": "worker: bundle exec sidekiq -C config/sidekiq.yml"
+            },
+            {
+              "cite": "app/controllers/statuses_controller.rb:5",
+              "quote": "PushWorker.perform_async(status.id)"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample sidekiq busy threads and queue latency"
+        },
+        {
+          "name": "web database pool",
+          "type": "concurrency",
+          "limit": 10,
+          "limit_source": "pool 5 per process (config/database.yml:3) x 2 puma workers (config/puma.rb:2)",
+          "demand": 8.0,
+          "utilization": 0.8,
+          "ready": false,
+          "status": "warn",
+          "demand_status": "modeled demand",
+          "break_multiplier": 125.0,
+          "safe_multiplier": 87.5,
+          "break_arrival_rate": 500.0,
+          "evidence": [
+            {
+              "cite": "config/database.yml:3",
+              "quote": "pool: <%= ENV.fetch(\"DB_POOL\") { 5 } %>"
+            },
+            {
+              "cite": "config/puma.rb:2",
+              "quote": "workers ENV.fetch(\"WEB_CONCURRENCY\") { 2 }"
+            }
+          ],
+          "basis": "theoretical",
+          "verify_with": "load test POST /statuses and sample ActiveRecord pool wait time"
+        }
+      ],
+      "failed_components": [
+        "puma request threads",
+        "sidekiq job threads"
+      ],
+      "covered": false,
+      "ready": false
+    }
+  ],
+  "first_failure": {
+    "component": "sidekiq job threads",
+    "multiplier": 10.0,
+    "safe_multiplier": 7.0,
+    "break_load": 40.0,
+    "break_load_unit": "rps",
+    "multiplier_basis": "assumed baseline",
+    "status": "modeled linear break point"
+  },
+  "warnings": [
+    "Baseline load is assumed; read absolute break points first."
+  ],
+  "target": null,
+  "target_ready": null
+}
