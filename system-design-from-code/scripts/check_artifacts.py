@@ -4,14 +4,15 @@
 Usage:
   check_artifacts.py --repo SOURCE_ROOT --out OUTPUT_DIR [--since ISO_TIME]
 
-Reads model.json, plan.json, deployment.json, infra-coverage.json, prices.json,
-REPORT.md and architecture.md from OUTPUT_DIR. Writes OUTPUT_DIR/checks.json
+Reads model.json, capacity.json, plan.json, deployment.json, infra-coverage.json,
+prices.json, REPORT.md and architecture.md from OUTPUT_DIR. Writes OUTPUT_DIR/checks.json
 ({"status", "failures", "computed"}), rewrites infra-coverage.json "status"
 with the computed coverage status, and prints one line per failure.
 Exit 0 pass, 1 fail, 2 unreadable input. Standard library only.
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -61,31 +62,64 @@ def resolve(repo, path):
     return target if target.is_relative_to(repo) and target.is_file() else None
 
 
-def citation_error(repo, cite):
+def cited_text(repo, cite):
+    """(error, text of the cited lines) for a path:line or path:start-end citation."""
     match = CITATION.match(str(cite))
     if not match:
-        return f"citation '{cite}' is not path:line or path:start-end"
+        return f"citation '{cite}' is not path:line or path:start-end", None
     path, start = match.group(1), int(match.group(2))
     end = int(match.group(3) or start)
     target = resolve(repo, path)
     if target is None:
-        return f"citation '{cite}' does not resolve to a file under the repo"
-    lines = len(target.read_text(errors="replace").splitlines())
-    if start < 1 or end < start or end > lines:
-        return f"citation '{cite}' is outside lines 1-{lines}"
+        return f"citation '{cite}' does not resolve to a file under the repo", None
+    lines = target.read_text(errors="replace").splitlines()
+    if start < 1 or end < start or end > len(lines):
+        return f"citation '{cite}' is outside lines 1-{len(lines)}", None
+    return None, "\n".join(lines[start - 1:end])
+
+
+def citation_error(repo, cite):
+    return cited_text(repo, cite)[0]
+
+
+def squash(text):
+    """Text with every run of whitespace reduced to one space."""
+    return " ".join(str(text).split())
+
+
+def evidence_error(repo, entry):
+    """Problem with one evidence entry, or None. An entry is {"cite": "path:line", "quote": "<verbatim text>"}
+    and the quote must appear in the cited lines once whitespace is normalised."""
+    if not isinstance(entry, dict):
+        return f"evidence {json.dumps(entry)} must be an object with 'cite' and 'quote'"
+    cite, quote = entry.get("cite"), entry.get("quote")
+    if not isinstance(cite, str) or not cite.strip():
+        return "evidence entry has no 'cite'"
+    error, text = cited_text(repo, cite)
+    if error:
+        return error
+    if not isinstance(quote, str) or not squash(quote):
+        return f"citation '{cite}' has no quote"
+    if squash(quote) not in squash(text):
+        return f"citation '{cite}': quote is not in the cited lines"
     return None
 
 
-def check_citations(repo, model, where="model.json"):
+def check_citations(repo, model, where="model.json", required=True):
+    """Every component cites the source with a quote found there; required=False tolerates no evidence at all."""
     failures = []
     for c in model.get("components", []):
-        name = c.get("name", "?")
-        if not c.get("evidence"):
-            failures.append(f"{where} component '{name}' has no evidence citation")
-        for cite in c.get("evidence") or []:
-            error = citation_error(repo, cite)
-            if error:
-                failures.append(f"{where} component '{name}': {error}")
+        if not isinstance(c, dict):
+            continue
+        name, evidence = c.get("name", "?"), c.get("evidence")
+        if not evidence:
+            if required:
+                failures.append(f"{where} component '{name}' has no evidence citation")
+        elif not isinstance(evidence, list):
+            failures.append(f"{where} component '{name}': evidence must be a list")
+        else:
+            errors = (evidence_error(repo, entry) for entry in evidence)
+            failures += [f"{where} component '{name}': {error}" for error in errors if error]
     return failures
 
 
@@ -97,12 +131,15 @@ def check_steps(repo, plan):
             continue
         conditional = step.get("status") == "conditional"
         added = [c for c in step.get("add_components") or [] if isinstance(c, dict)]
-        if not conditional:
-            failures += check_citations(repo, {"components": added}, f"plan.json step {i} add_components")
+        failures += check_citations(repo, {"components": added}, f"plan.json step {i} add_components",
+                                    required=not conditional)
         failures += check_contention({"components": added}, f"plan.json step {i} add_components")
         for name, fields in (step.get("changes") or {}).items():
             if isinstance(fields, dict) and "evidence" in fields and not fields["evidence"]:
                 failures.append(f"plan.json step {i} removes the evidence of '{name}'")
+            elif isinstance(fields, dict) and "evidence" in fields:
+                failures += check_citations(repo, {"components": [{"name": name, "evidence": fields["evidence"]}]},
+                                            f"plan.json step {i} changes")
     return failures
 
 
@@ -283,6 +320,140 @@ def check_plan(model, plan):
     return failures, {"plan_complete": complete, "stop_reason": result.get("stop_reason")}
 
 
+def fresh_capacity(model, prices):
+    """Calculator results for model.json as it is now: without prices and, when the model has usage costs,
+    with prices.json too (capacity_calc.py may have been run either way). Empty when the model is rejected."""
+    try:
+        results = [capacity_calc.analyze(model)]
+        if model.get("usage_costs") and isinstance(prices, dict):
+            results.append(capacity_calc.analyze(model, None, prices))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []  # check_plan reports the rejected model
+    return [r for r in results if isinstance(r, dict) and "first_failure" in r and "scenarios" in r]
+
+
+def same(a, b):
+    """Equal JSON values; numbers may differ only by float formatting."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def check_capacity(capacity, fresh):
+    """capacity.json must be what capacity_calc.py gives for the current model.json: first_failure and every
+    scenario row. A file from before a model change, or one edited by hand, fails."""
+    if not isinstance(capacity, dict) or not fresh:
+        return []
+    why = "differs from a fresh capacity_calc.py run on model.json"
+    saved = capacity.get("scenarios") if isinstance(capacity.get("scenarios"), list) else []
+
+    def differences(result):
+        found = []
+        if not same(capacity.get("first_failure"), result["first_failure"]):
+            found.append(f"capacity.json first_failure {why}")
+        for i, scenario in enumerate(result["scenarios"]):
+            mine = saved[i] if i < len(saved) and isinstance(saved[i], dict) else {}
+            if same(mine, scenario):
+                continue
+            rows = mine.get("components") if isinstance(mine.get("components"), list) else []
+            rows = {r.get("name"): r for r in rows if isinstance(r, dict)}
+            stale = [r["name"] for r in scenario["components"] if not same(rows.get(r["name"]), r)]
+            found.append(f"capacity.json scenario '{scenario['name']}' {why}"
+                         + (f" (components: {', '.join(stale)})" if stale else ""))
+        if len(saved) > len(result["scenarios"]):
+            found.append(f"capacity.json has {len(saved)} scenarios; model.json gives {len(result['scenarios'])}")
+        return found
+
+    return min((differences(result) for result in fresh), key=len)
+
+
+# A stated head count: "50,000 users", "5k active users", "1.2 million monthly active users".
+USER_COUNT = re.compile(
+    r"(?<![\w.,$])(\d[\d,]*(?:\.\d+)?)[ \t]*(k|m|bn|thousand|million|billion)?[ \t]+"
+    r"(?:(?:daily|weekly|monthly|active|concurrent|simultaneous|registered|paying|unique|total|new|end)[ \t]+){0,3}"
+    r"users\b", re.I)
+SCALE = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "bn": 1e9, "billion": 1e9}
+
+
+def rounds_to(actual, digits, value):
+    """True when value is actual rounded to the significant figures the report printed (digits as written)."""
+    digits = digits.replace(",", "")
+    shown = digits.replace(".", "").lstrip("0") if "." in digits else digits.strip("0")
+    rounded = float(format(actual, f".{max(1, len(shown)) - 1}e"))
+    return math.isclose(rounded, value, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def model_user_counts(results):
+    """Every user count the model gives: today's, each scenario's, and each break point's (with headroom)."""
+    active = results[0]["baseline"]["users"]["active_users"]
+    counts = [active]
+
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            factor, at_break = node.get("load_factor"), node.get("break_users")
+            if isinstance(factor, (int, float)) and not isinstance(factor, bool):
+                counts.append(active * factor)
+            if at_break is not None:
+                counts.append(at_break)
+                if node.get("safe_multiplier") is not None:
+                    counts.append(active * node["safe_multiplier"])
+            walk(list(node.values()))
+
+    walk(results)
+    return counts
+
+
+def check_report(model, plan, report, fresh):
+    """REPORT.md names the first failure and its break point as the calculator gives them, and states a number
+    of users only when baseline.users supplies one."""
+    if not report:
+        return []
+    failures = []
+    plain = re.sub(r"[*`]", "", report)  # Markdown emphasis around a name or number
+    first = fresh[0]["first_failure"] if fresh else {}
+    if first.get("component"):
+        name = squash(first["component"])
+        if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", squash(plain), re.I):
+            failures.append(f"REPORT.md does not name the first modeled failure '{name}'")
+        point = capacity_calc.fmt_point(first["break_load"], first["break_load_unit"])
+        if not re.search(rf"(?<![\w.,]){re.escape(point)}(?!\w)", squash(plain), re.I):
+            failures.append("REPORT.md does not state the first failure's break point as capacity_calc.py "
+                            f"prints it: '{point}'")
+    baseline = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
+    stated = [(n, match) for n, line in enumerate(plain.splitlines(), 1) for match in USER_COUNT.finditer(line)]
+    if "users" not in baseline:
+        return failures + [f"REPORT.md:{n} states a number of users ('{squash(match.group(0))}') but model.json "
+                           "has no baseline.users" for n, match in stated]
+    if not fresh:
+        return failures
+    results = list(fresh)
+    try:
+        results.append(capacity_calc.analyze(model, plan))  # break points after each plan step
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    counts, at_break, named = model_user_counts(results), first.get("break_users"), False
+    for n, match in stated:
+        value = float(match.group(1).replace(",", "")) * SCALE.get((match.group(2) or "").lower(), 1)
+        named = named or (at_break is not None and rounds_to(at_break, match.group(1), value))
+        if not any(rounds_to(count, match.group(1), value) for count in counts):
+            limit = "undefined" if at_break is None else f"{at_break:,.0f}"
+            failures.append(f"REPORT.md:{n} states '{squash(match.group(0))}', which does not match "
+                            f"first_failure.break_users ({limit}) or another user count in the model")
+    if at_break is not None and not named:
+        failures.append(f"REPORT.md does not state the first modeled failure in active users: about {at_break:,.0f} "
+                        "(first_failure.break_users)")
+    return failures
+
+
 def check_contention(model, where="model.json"):
     return [f"{where} concurrency component '{c.get('name', '?')}' is not measured and has no verify_with load test"
             for c in model.get("components", [])
@@ -337,15 +508,15 @@ def main(argv=None):
     try:
         if not repo.is_dir() or not out.is_dir():
             raise OSError("--repo and --out must be directories")
-        art = {n: load(out, n) for n in ("model.json", "plan.json", "deployment.json", "infra-coverage.json",
-                                         "prices.json", "REPORT.md", "architecture.md")}
+        art = {n: load(out, n) for n in ("model.json", "capacity.json", "plan.json", "deployment.json",
+                                         "infra-coverage.json", "prices.json", "REPORT.md", "architecture.md")}
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2
     failures = [f"{n} is missing" for n in ("model.json", "plan.json", "REPORT.md", "architecture.md",
-                                              "prices.json") if art[n] is None]
+                                              "prices.json", "capacity.json") if art[n] is None]
     failures += [f"{n} must be a JSON object" for n in ("model.json", "plan.json", "deployment.json",
-                                                         "infra-coverage.json", "prices.json")
+                                                         "infra-coverage.json", "prices.json", "capacity.json")
                  if art[n] is not None and not isinstance(art[n], dict)]
     model = art["model.json"] if isinstance(art["model.json"], dict) else {}
     plan = art["plan.json"] if isinstance(art["plan.json"], dict) else {}
@@ -361,6 +532,9 @@ def main(argv=None):
     failures += plan_failures + check_contention(model)
     cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
     failures += cost_failures
+    fresh = fresh_capacity(model, art["prices.json"])
+    failures += check_capacity(art["capacity.json"], fresh)
+    failures += check_report(model, plan, art["REPORT.md"], fresh)
     result = {"status": "fail" if failures else "pass", "failures": failures,
               "computed": {"coverage": computed_coverage, "plan": computed_plan, "prices": computed_prices}}
     (out / "checks.json").write_text(json.dumps(result, indent=2) + "\n")

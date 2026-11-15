@@ -13,7 +13,7 @@ Each stage names the reference to read first; it holds that stage's rules and fi
 
 ## 1. Read the code and infrastructure
 
-Read [infra-review.md](references/infra-review.md) to inventory infrastructure and write `infra-coverage.json` and `deployment.json`, then [code-signals.md](references/code-signals.md) to trace each critical request or job to the resources it uses. Write `architecture.md`. Model only components the code uses; each cites `path:line` in its `evidence`. Config files prove intent only, not what is running or what it costs.
+Read [infra-review.md](references/infra-review.md) to inventory infrastructure and write `infra-coverage.json` and `deployment.json`, then [code-signals.md](references/code-signals.md) to trace each critical request or job to the resources it uses. Write `architecture.md`. Model only components the code uses; each cites `path:line` with a verbatim quote in its `evidence`. Config files prove intent only, not what is running or what it costs.
 
 ## 2. Establish traffic and data numbers
 
@@ -22,7 +22,7 @@ Read [infra-review.md](references/infra-review.md) to inventory infrastructure a
 
 ## 3. Calculate what breaks at 1x/10x/100x
 
-Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
+Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
 
 ## 4. Fetch live prices
 

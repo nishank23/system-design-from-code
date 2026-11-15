@@ -4,7 +4,7 @@ Read when writing the final artifacts. Persist a report even when stages block; 
 
 ## Artifacts
 
-In the output directory write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `scripts/check_artifacts.py` then writes `checks.json`.
+In the output directory write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`.
 
 ## REPORT.md
 
@@ -14,7 +14,9 @@ Start with **For the owner**, before section 1: 3 to 5 plain sentences, no jargo
 - What fails first, in everyday words (what a user would notice), and the first fix with its monthly cost, or "cost unknown".
 - How sure the estimate is, repeating the baseline's provenance label: `measured`, `assumed` or `unknown`.
 
-1. **Outcome:** configured architecture, first modeled failure, target and headroom, recommended cost and stop reason. Label each claim measured, documented, modeled, assumed or unknown. With `baseline.users`, add the line "First modeled failure at about N active users" from `first_failure.break_users`, with its status.
+The checker reads the whole report for user numbers ("50,000 users", "5k active users"). Without `baseline.users` any such number fails. With it, each must be a count the model gives (today's, a scenario's or a break point's; rounding is fine) and `first_failure.break_users` must appear.
+
+1. **Outcome:** configured architecture, first modeled failure, target and headroom, recommended cost and stop reason. Name `first_failure.component` as written in `model.json` and its absolute break point as `capacity_calc.py` prints it (for example `25 rps`); the checker looks for both. Label each claim measured, documented, modeled, assumed or unknown. With `baseline.users`, add the line "First modeled failure at about N active users" from `first_failure.break_users`, with its status.
 2. **Stage status:** each stage `complete`, `partial` or `blocked` with evidence, its artifact, and unresolved work. An independent review of the artifacts is optional; without one, label the report unreviewed.
 3. **Current architecture:** environments, resources and critical flows with `path:line` citations. Configured intent versus verified deployment from `deployment.json`; drift unverified unless shown.
 4. **Infrastructure coverage:** quote the computed status from `checks.json` (for example `Infrastructure coverage: partial`), discovered versus fully read files, external references, exclusions and their impact.

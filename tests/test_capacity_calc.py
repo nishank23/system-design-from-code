@@ -1023,5 +1023,29 @@ class UsersTests(unittest.TestCase):
                     capacity_calc.analyze(self.model(baseline=baseline))
 
 
+class EvidenceFormTests(unittest.TestCase):
+    def analyze(self, evidence):
+        model = support.artifact("firebase_functions", "model.json")
+        model["components"][0]["evidence"] = evidence
+        return capacity_calc.analyze(model)["scenarios"][0]["components"][0]["evidence"]
+
+    def test_quoted_entries_pass_through(self):
+        entries = [{"cite": "functions/index.js:10", "quote": "maxInstances: 10"}]
+        self.assertEqual(self.analyze(entries), entries)
+        self.assertEqual(self.analyze([]), [])
+
+    def test_legacy_strings_are_still_accepted_by_the_calculator(self):
+        self.assertEqual(self.analyze(["functions/index.js:10"]), ["functions/index.js:10"])
+        mixed = ["functions/index.js:10", {"cite": "functions/index.js:7"}]
+        self.assertEqual(self.analyze(mixed), mixed)
+
+    def test_malformed_entries_are_rejected(self):
+        for evidence in ([{"quote": "maxInstances: 10"}], [{"cite": ""}], [{"cite": 10}],
+                         [{"cite": "functions/index.js:10", "quote": 5}], [["functions/index.js:10"]], [None], [""]):
+            with self.subTest(evidence=evidence):
+                with self.assertRaisesRegex(ValueError, "evidence must be a list"):
+                    self.analyze(evidence)
+
+
 if __name__ == "__main__":
     unittest.main()

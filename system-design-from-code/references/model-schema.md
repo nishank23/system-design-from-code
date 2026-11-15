@@ -12,9 +12,10 @@ Read when writing `model.json` or `plan.json`.
   "scenarios": [1, 10, 100],
   "components": [
     { "name": "gunicorn workers", "type": "concurrency", "per_request": 1, "hold_ms": 180, "limit": 8,
-      "limit_source": "4 workers x 2 hosts", "evidence": ["gunicorn.conf.py:3-4"], "basis": "assumed", "verify_with": "load test: mean request time" },
+      "limit_source": "4 workers x 2 hosts", "evidence": [{ "cite": "gunicorn.conf.py:3-4", "quote": "workers = 4" }],
+      "basis": "assumed", "verify_with": "load test: mean request time" },
     { "name": "db storage", "type": "storage", "per_gb": 1, "limit": 100,
-      "evidence": ["infra/rds.tf:9"] }
+      "evidence": [{ "cite": "infra/rds.tf:9", "quote": "allocated_storage = 100" }] }
   ]
 }
 ```
@@ -39,13 +40,15 @@ Read when writing `model.json` or `plan.json`.
 
 **Users.** Optional `baseline.users`: `{ "active_users": 21600, "requests_per_user_per_day": 10, "peak_to_average": 2, "status": "measured", "source": "ops/analytics.csv:4" }`. Peak load in rps = `active_users * requests_per_user_per_day / 86400 * peak_to_average`; omit `load`, or give one within 1% of it (anything else is rejected). The model must be per second, not batch. `status` and `source` follow the baseline rules. `peak_to_average` (at least 1) is `assumed` unless `peak_to_average_status` says otherwise, and the derived load takes the weaker of the two statuses, so an assumed ratio makes the baseline `assumed`. Every component row and `first_failure` then report `break_users` = `active_users * break_multiplier`, which assumes users, load and data grow together.
 
-**Component evidence.** Optional `evidence` (`"path:line"` or `"path:start-end"` strings), `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row. Contention limits (pools, workers, locks, concurrency) derived from configuration are `"basis": "theoretical"`; `verify_with` names the load test that would confirm each.
+**Component evidence.** `evidence` is a list of `{ "cite": "path:line" or "path:start-end", "quote": "<verbatim text>" }`. Copy the quote from the cited lines as written. `check_artifacts.py` fails a bare string, a missing quote, and a quote it cannot find in those lines (only whitespace is normalised). Components a plan step adds (`add_components`) follow the same rule. Optional `basis` (`measured`, `documented`, `theoretical`, `assumed`) and `verify_with` (the measurement that would confirm the number) pass through to every output row. Contention limits (pools, workers, locks, concurrency) derived from configuration are `"basis": "theoretical"`; `verify_with` names the load test that would confirm each.
 
 **Rules.**
 - Use per-second arrival rates for concurrency math; never substitute records per run for arrivals per second.
 - Little's law needs mean residence/hold time; a p50 latency understates it under skew, so label a median-based hold as an assumption (`basis`) and name the measurement that replaces it (`verify_with`).
 - Separate traffic and storage scenario factors when appropriate (`{"name": "more data", "load_factor": 1, "data_factor": 10}`); disclose a shared linear multiplier when used.
 - Zero modelled demand means no demand in that scenario, not unlimited capacity.
+
+**capacity.json** is the unedited output of `capacity_calc.py model.json --format json` for the final `model.json`. Rerun it after every model change: the checker recomputes `first_failure` and every scenario row and fails a missing or stale file.
 
 **First failure** ranks by the load at which each component breaks (`first_failure.break_load`), matching multiplier order when load > 0. With load 0, throughput, cache and per-second concurrency or memory rank by absolute break point; read storage from its rows.
 

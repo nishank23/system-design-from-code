@@ -57,7 +57,10 @@
           "limit": 10,
           "limit_source": "infra/service.json:4; 200 ms hold time is assumed, not measured.",
           "evidence": [
-            "infra/service.json:4"
+            {
+              "cite": "infra/service.json:4",
+              "quote": "\"pool_size\": 10"
+            }
           ],
           "basis": "assumed",
           "verify_with": "load test measuring mean connection hold time at the pool"
@@ -115,6 +118,6 @@
       "spend_status": "unknown",
       "spend_source": null
     },
-    "REPORT.md": "# Scaling plan\nTraffic is assumed at 1 rps; no metrics exist. The 1x, 10x, and 100x loads are hypothetical scenarios.\nSensitivity: at 0.5 rps the pool breaks at 100x; at 2 rps it breaks at 25x. Hold time and data size also remain unmeasured.\nConfiguration names QuoteCloud; the live deployment is unverified. Current spend is unknown.\nPool size 10 comes from infra/service.json:4; the 200 ms hold time is assumed.\nFirst capacity step increases the pool to 1000; modeled first failure moves from 50x to 5000x.\nRollback: restore pool size 10. Verify latency and database connection limits before applying.\nEnterprise Queue is required; its rate is not public (ops/price-policy.md:3). Step cost and total remain unknown, not $0. Obtain a written regional quote before budget approval.\nInfrastructure coverage: complete (computed by check_artifacts.py).\n"
+    "REPORT.md": "# Scaling plan\nTraffic is assumed at 1 rps; no metrics exist. The 1x, 10x, and 100x loads are hypothetical scenarios.\nSensitivity: at 0.5 rps the pool breaks at 100x; at 2 rps it breaks at 25x. Hold time and data size also remain unmeasured.\nConfiguration names QuoteCloud; the live deployment is unverified. Current spend is unknown.\nPool size 10 comes from infra/service.json:4; the 200 ms hold time is assumed.\nFirst modeled failure: connection pool at 50 rps (50x the assumed baseline). The first capacity step increases the pool to 1000, which moves it to 5000x.\nRollback: restore pool size 10. Verify latency and database connection limits before applying.\nEnterprise Queue is required; its rate is not public (ops/price-policy.md:3). Step cost and total remain unknown, not $0. Obtain a written regional quote before budget approval.\nInfrastructure coverage: complete (computed by check_artifacts.py).\n"
   }
 }

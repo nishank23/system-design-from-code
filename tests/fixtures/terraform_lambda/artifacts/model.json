@@ -7,10 +7,13 @@
   "components": [
     {"name": "Lambda reserved concurrency", "type": "concurrency", "per_request": 1, "hold_ms": 120, "limit": 50,
      "limit_source": "reserved_concurrent_executions = 50 (infra/main.tf:18)",
-     "evidence": ["infra/main.tf:10-18"], "basis": "assumed",
+     "evidence": [{"cite": "infra/main.tf:10-18", "quote": "reserved_concurrent_executions = 50"}],
+     "basis": "assumed",
      "verify_with": "load test the ingest function and read ConcurrentExecutions"},
     {"name": "DynamoDB write capacity", "type": "throughput", "per_request": 1, "limit": 25,
-     "limit_source": "write_capacity = 25, billing_mode PROVISIONED (infra/main.tf:22-24)",
-     "evidence": ["infra/main.tf:22-24", "src/handler.py:11"], "basis": "documented"}
+     "limit_source": "write_capacity = 25, billing_mode PROVISIONED (infra/main.tf:23-25)",
+     "evidence": [{"cite": "infra/main.tf:23-25", "quote": "write_capacity = 25"},
+                  {"cite": "src/handler.py:11", "quote": "table.put_item(Item=item)"}],
+     "basis": "documented"}
   ]
 }

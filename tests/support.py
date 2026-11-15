@@ -45,6 +45,13 @@ def workspace(case, name):
     return base / "repo", base / "out"
 
 
+def refresh_capacity(out):
+    """Rewrite out/capacity.json from out/model.json, as rerunning capacity_calc.py would."""
+    import capacity_calc
+    model = json.loads((out / "model.json").read_text())
+    (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(model), indent=2) + "\n")
+
+
 def edit_json(path, change):
     """Load a JSON file, pass it to change(data), and write it back."""
     data = json.loads(path.read_text())

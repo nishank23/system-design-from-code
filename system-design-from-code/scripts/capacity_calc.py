@@ -92,6 +92,14 @@ def normalize_per_unit(d):
         d["per_request"] = d.pop("per_unit")
 
 
+def _evidence_entry(e):
+    """True for {"cite": "path:line", "quote": "<text>"} or a legacy 'path:line' string.
+    Only the shape is checked here; check_artifacts.py requires the quote and looks it up in the source."""
+    if isinstance(e, dict):
+        return isinstance(e.get("cite"), str) and bool(e["cite"].strip()) and isinstance(e.get("quote", ""), str)
+    return isinstance(e, str) and bool(e.strip())
+
+
 def validate_component(c, where):
     if not isinstance(c, dict):
         fail(f"{where} must be an object")
@@ -124,8 +132,8 @@ def validate_component(c, where):
             fail(f"{where} '{c['name']}'.curve needs 'by', one of {CURVE_DRIVERS}")
         _number(curve.get("exponent"), f"{where} '{c['name']}'.curve.exponent")
     ev = c.get("evidence", [])
-    if not isinstance(ev, list) or not all(isinstance(e, str) and e.strip() for e in ev):
-        fail(f"{where} '{c['name']}'.evidence must be a list of 'path:line' strings")
+    if not isinstance(ev, list) or not all(_evidence_entry(e) for e in ev):
+        fail(f"{where} '{c['name']}'.evidence must be a list of {{'cite': 'path:line', 'quote': '...'}} objects")
     if c.get("basis") is not None and c["basis"] not in BASES:
         fail(f"{where} '{c['name']}'.basis must be one of {BASES}")
     if c.get("verify_with") is not None and not isinstance(c["verify_with"], str):

@@ -4,13 +4,13 @@ An agent skill that plans how an existing system must change to handle growth, g
 
 Given a repository, the agent:
 
-1. Reads the code and infrastructure files and maps the architecture, citing `path:line` for every modelled component.
+1. Reads the code and infrastructure files and maps the architecture, citing `path:line` and a verbatim quote for every modelled component.
 2. Establishes traffic and data numbers, labelling each `measured`, `user-provided`, `documented`, `assumed` or `unknown`.
 3. Calculates what breaks first at 1x, 10x and 100x load.
 4. Fetches current prices from official pages and saves the pages it quoted.
 5. Writes an ordered scaling plan with a monthly cost per step.
 
-Three standard-library Python scripts keep the agent honest: `capacity_calc.py` does the arithmetic, `check_prices.py` verifies each price against its saved page, and `check_artifacts.py` checks citations, provenance, infrastructure coverage and plan completeness. The skill never changes the target's code; it writes only to a new `.scale-plan/` directory.
+Three standard-library Python scripts keep the agent honest: `capacity_calc.py` does the arithmetic, `check_prices.py` verifies each price against its saved page, and `check_artifacts.py` checks that every quoted citation is in the source, that `capacity.json` and the report's headline match the calculator, and provenance, infrastructure coverage and plan completeness. The skill never changes the target's code; it writes only to a new `.scale-plan/` directory.
 
 ## Install
 
@@ -89,7 +89,7 @@ A capacity model is not a load test. Read every number this skill produces with 
 - **Config shows intent, not what is running.** Deployment stays `unverified` and current spend stays unknown unless you supply evidence from outside the repo.
 - **Prices are public list prices.** They do not reflect negotiated rates, free-tier eligibility or tiered pricing, and currencies are never converted. `check_prices.py` proves a quote matches the page the agent saved, not that the page is still current.
 - **Coverage is partly self-reported.** The checker verifies that every infrastructure file it finds is listed, not that the agent actually read it in full.
-- **The agent can still be wrong.** The checkers catch missing citations, unverified prices and incomplete plans; they cannot catch a misread code path.
+- **The agent can still be wrong.** The checkers catch quotes that are not in the cited lines, stale capacity results, a headline the calculator does not support, unverified prices and incomplete plans. They cannot tell whether a quoted line means what the model says it means.
 
 ## Layout
 

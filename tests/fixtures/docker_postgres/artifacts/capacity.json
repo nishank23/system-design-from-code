@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "name": "items-api (fixture)",
+  "baseline": {
+    "load": 20,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "user-provided",
+    "source": "user: about 20 requests per second at peak"
+  },
+  "warn_at": 0.7,
+  "headroom_threshold": 0.7,
+  "scaling_assumption": "Numeric scenarios scale load and data together; object scenarios use independent factors.",
+  "scenarios": [
+    {
+      "name": "1x",
+      "load_factor": 1,
+      "data_factor": 1,
+      "shared_multiplier": true,
+      "load": 20,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "app DB connection pool",
+          "type": "concurrency",
+          "limit": 40,
+          "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
+          "demand": 0.8,
+          "utilization": 0.02,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 50.0,
+          "safe_multiplier": 35.0,
+          "break_arrival_rate": 1000.0,
+          "evidence": [
+            {
+              "cite": "Dockerfile:6",
+              "quote": "\"--workers\", \"4\""
+            },
+            {
+              "cite": "app/db.py:6",
+              "quote": "pool_size=10, max_overflow=0"
+            },
+            {
+              "cite": "app/main.py:11-12",
+              "quote": "with engine.connect() as conn:"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test GET /items and sample pool checkout time"
+        },
+        {
+          "name": "Postgres max_connections",
+          "type": "concurrency",
+          "limit": 50,
+          "limit_source": "max_connections=50 (docker-compose.yml:12)",
+          "demand": 0.8,
+          "utilization": 0.016,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 62.5,
+          "safe_multiplier": 43.75,
+          "break_arrival_rate": 1250.0,
+          "evidence": [
+            {
+              "cite": "docker-compose.yml:12",
+              "quote": "command: postgres -c max_connections=50"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test GET /items and sample pg_stat_activity"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "10x",
+      "load_factor": 10,
+      "data_factor": 10,
+      "shared_multiplier": true,
+      "load": 200,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "app DB connection pool",
+          "type": "concurrency",
+          "limit": 40,
+          "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
+          "demand": 8.0,
+          "utilization": 0.2,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 50.0,
+          "safe_multiplier": 35.0,
+          "break_arrival_rate": 1000.0,
+          "evidence": [
+            {
+              "cite": "Dockerfile:6",
+              "quote": "\"--workers\", \"4\""
+            },
+            {
+              "cite": "app/db.py:6",
+              "quote": "pool_size=10, max_overflow=0"
+            },
+            {
+              "cite": "app/main.py:11-12",
+              "quote": "with engine.connect() as conn:"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test GET /items and sample pool checkout time"
+        },
+        {
+          "name": "Postgres max_connections",
+          "type": "concurrency",
+          "limit": 50,
+          "limit_source": "max_connections=50 (docker-compose.yml:12)",
+          "demand": 8.0,
+          "utilization": 0.16,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 62.5,
+          "safe_multiplier": 43.75,
+          "break_arrival_rate": 1250.0,
+          "evidence": [
+            {
+              "cite": "docker-compose.yml:12",
+              "quote": "command: postgres -c max_connections=50"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test GET /items and sample pg_stat_activity"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "100x",
+      "load_factor": 100,
+      "data_factor": 100,
+      "shared_multiplier": true,
+      "load": 2000,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "app DB connection pool",
+          "type": "concurrency",
+          "limit": 40,
+          "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
+          "demand": 80.0,
+          "utilization": 2.0,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 50.0,
+          "safe_multiplier": 35.0,
+          "break_arrival_rate": 1000.0,
+          "evidence": [
+            {
+              "cite": "Dockerfile:6",
+              "quote": "\"--workers\", \"4\""
+            },
+            {
+              "cite": "app/db.py:6",
+              "quote": "pool_size=10, max_overflow=0"
+            },
+            {
+              "cite": "app/main.py:11-12",
+              "quote": "with engine.connect() as conn:"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test GET /items and sample pool checkout time"
+        },
+        {
+          "name": "Postgres max_connections",
+          "type": "concurrency",
+          "limit": 50,
+          "limit_source": "max_connections=50 (docker-compose.yml:12)",
+          "demand": 80.0,
+          "utilization": 1.6,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 62.5,
+          "safe_multiplier": 43.75,
+          "break_arrival_rate": 1250.0,
+          "evidence": [
+            {
+              "cite": "docker-compose.yml:12",
+              "quote": "command: postgres -c max_connections=50"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "load test GET /items and sample pg_stat_activity"
+        }
+      ],
+      "failed_components": [
+        "app DB connection pool",
+        "Postgres max_connections"
+      ],
+      "covered": false,
+      "ready": false
+    }
+  ],
+  "first_failure": {
+    "component": "app DB connection pool",
+    "multiplier": 50.0,
+    "safe_multiplier": 35.0,
+    "break_load": 1000.0,
+    "break_load_unit": "rps",
+    "multiplier_basis": "user-provided baseline",
+    "status": "modeled linear break point"
+  },
+  "warnings": [],
+  "target": null,
+  "target_ready": null
+}
