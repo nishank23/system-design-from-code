@@ -5,19 +5,32 @@ Usage:
   render_report.py OUTPUT_DIR
 
 Reads capacity.json, plan.json, prices.json and checks.json from OUTPUT_DIR and writes
-OUTPUT_DIR/report.html: inline CSS, no scripts, no external requests, light and dark.
-Every number is copied from those files and carries its provenance label; nothing is
-recalculated, and a missing or null value is shown as "unknown". A missing file is named
-in the page. Exit 0 written, 2 unreadable input. Standard library only.
+OUTPUT_DIR/report.html: inline CSS, no scripts, no external requests, light and dark, no
+sideways scrolling on a phone. Every number is copied from those files; each row or card
+carries one provenance label, and a missing or null value is shown as "unknown". A missing
+file is named in the page.
+
+Two optional inputs: the "For the owner" section of REPORT.md is copied to the top when it
+exists, and the state after each plan step (first to fail, usage cost) is the "plan" block
+of capacity.json or, when capacity_calc.py was run without --plan, that same calculator's
+result for model.json, plan.json and prices.json. Without either it is "unknown".
+Exit 0 written, 2 unreadable input. Standard library only.
 """
 import argparse
 import html
 import json
+import re
 import sys
 from pathlib import Path
 
-FILES = ("capacity.json", "plan.json", "prices.json", "checks.json")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import capacity_calc  # noqa: E402
+
+FILES = ("capacity.json", "plan.json", "prices.json", "checks.json", "model.json")
 UNKNOWN = "unknown"
+BREAK_UNITS = {"break_arrival_rate": "arrivals/s", "break_data_gb": "GB"}  # break_load uses the baseline load unit
+OWNER_HEADING = re.compile(r"^\s*(?:#+\s*|\*\*)For the owner\b[*:\s]*", re.I)
+NEXT_SECTION = re.compile(r"^\s*(?:#|(?:\*\*)?\d+\.\s)")
 
 CSS = """
 :root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--text:#16181d;--muted:#5b6370;--line:#d9dde3;
@@ -25,28 +38,35 @@ CSS = """
 @media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#1a1d24;--text:#e8eaee;--muted:#9aa3b0;
 --line:#2c313a;--track:#2a2f38;--ok:#4cc38a;--warn:#f0a43a;--fail:#ff7b72;--tag:#262b34}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+body{margin:0;background:var(--bg);color:var(--text);overflow-wrap:anywhere;
+font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:860px;margin:0 auto;padding:16px}
 h1{font-size:1.4rem;margin:8px 0 2px}h2{font-size:1.1rem;margin:28px 0 8px}h3{font-size:1rem;margin:16px 0 6px}
 p{margin:6px 0}.muted{color:var(--muted)}.num{font-variant-numeric:tabular-nums;font-weight:600}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:8px 0}
-.hero{border-left:6px solid var(--fail)}.hero .big{font-size:1.5rem;font-weight:700;overflow-wrap:anywhere}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:8px 0;min-width:0}
+.owner{border-left:6px solid var(--muted)}
+.hero{border-left:6px solid var(--fail)}.hero .big{font-size:1.5rem;font-weight:700}
 .tag{display:inline-block;background:var(--tag);color:var(--muted);border-radius:4px;padding:0 6px;
-font-size:.72rem;line-height:1.5;white-space:normal;overflow-wrap:anywhere;vertical-align:middle}
+font-size:.72rem;line-height:1.5;vertical-align:middle}
 .badge{display:inline-block;border-radius:4px;padding:0 8px;font-size:.78rem;font-weight:700;color:#fff}
-.badge.ok,.badge.pass{background:var(--ok)}.badge.warn{background:var(--warn)}.badge.fail{background:var(--fail)}
+.badge.ok{background:var(--ok)}.badge.warn{background:var(--warn)}.badge.fail{background:var(--fail)}
 .badge.unknown{background:var(--muted)}
 @media (prefers-color-scheme:dark){.badge{color:#111318}}
 .row{display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap}
-.name{font-weight:600;overflow-wrap:anywhere}
+.name{font-weight:600}
 .bar{position:relative;height:14px;background:var(--track);border-radius:7px;margin:6px 0;overflow:hidden}
 .fill{display:block;height:100%;border-radius:7px}.fill.ok{background:var(--ok)}.fill.warn{background:var(--warn)}
 .fill.fail{background:var(--fail)}.mark{position:absolute;top:0;bottom:0;width:2px;background:var(--text);opacity:.55}
-.facts{font-size:.9rem;color:var(--muted)}.facts span{white-space:nowrap}
+.facts{font-size:.9rem;color:var(--muted)}
+.checks{font-weight:700}.checks.pass{color:var(--ok)}.checks.fail{color:var(--fail)}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.9rem}
 th,td{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid var(--line)}
-th{color:var(--muted);font-weight:600;white-space:nowrap}td.money{min-width:9.5em}
-ul{margin:6px 0;padding-left:20px}li{overflow-wrap:anywhere}
+th{color:var(--muted);font-weight:600}
+ul{margin:6px 0;padding-left:20px}
+@media (max-width:640px){
+thead{display:none}table,tbody,tr,td{display:block;width:100%}
+tr{padding:8px 0;border-bottom:1px solid var(--line)}tr:last-child{border-bottom:0}
+td{border:0;padding:2px 0}td::before{content:attr(data-label) ": ";color:var(--muted);font-weight:600}}
 """
 
 
@@ -78,6 +98,10 @@ def percent(value):
     return f"{value:.0%}" if is_num(value) else UNKNOWN
 
 
+def times(multiplier):
+    return f"{multiplier:.2f}x" if is_num(multiplier) else UNKNOWN
+
+
 def money(value, currency, sign=""):
     return f"{currency or '?'} {value:{sign},.2f}" if is_num(value) else UNKNOWN
 
@@ -87,18 +111,26 @@ def money_field(source, name):
     return source.get(name, source.get(f"{name}_usd"))
 
 
+def figure(text):
+    return f'<span class="num">{esc(text)}</span>'
+
+
 def tag(label):
+    """The provenance label, shown once per row or card."""
     return f'<span class="tag">{esc(label or UNKNOWN)}</span>'
 
 
-def value(text, label):
-    """One figure with its provenance label; an unknown figure is labelled unknown."""
-    return f'<span class="num">{esc(text)}</span> {tag(UNKNOWN if text == UNKNOWN else label)}'
-
-
 def badge(status):
-    known = status if status in ("ok", "warn", "fail", "pass") else "unknown"
+    known = status if status in ("ok", "warn", "fail") else "unknown"
     return f'<span class="badge {known}">{esc(str(status).upper())}</span>'
+
+
+def table(headers, rows):
+    """A table in its own scroll box; on a narrow screen each row stacks, with the header as a cell label."""
+    body = "".join("<tr>" + "".join(f'<td data-label="{esc(h)}">{cell}</td>' for h, cell in zip(headers, row)) + "</tr>"
+                   for row in rows)
+    return ('<div class="card scroll"><table><thead><tr>' + "".join(f"<th>{esc(h)}</th>" for h in headers)
+            + f"</tr></thead><tbody>{body}</tbody></table></div>")
 
 
 def missing(name):
@@ -109,63 +141,86 @@ def baseline_label(capacity):
     return obj(capacity.get("baseline")).get("status") or UNKNOWN
 
 
-def users_label(capacity):
-    users = obj(obj(capacity.get("baseline")).get("users"))
-    return f"modeled · {users.get('load_status') or users.get('status') or UNKNOWN} users"
+def component_label(row):
+    return f"modeled · {row.get('basis')}" if row.get("basis") else "modeled"
+
+
+def owner_html(report):
+    """The "For the owner" section of REPORT.md, copied as written; empty when the report has none."""
+    lines, inside = [], False
+    for line in report.splitlines() if isinstance(report, str) else []:
+        if not inside and OWNER_HEADING.match(line):
+            inside, line = True, OWNER_HEADING.sub("", line)
+        elif inside and NEXT_SECTION.match(line):
+            break
+        if inside:
+            lines.append(line.strip())
+    paragraphs = [" ".join(p.split()).lstrip("-* ").replace("**", "") for p in "\n".join(lines).split("\n\n")]
+    paragraphs = [p for p in paragraphs if p]
+    if not paragraphs:
+        return ""
+    return ('<h2>For the owner</h2><div class="card owner">' + "".join(f"<p>{esc(p)}</p>" for p in paragraphs)
+            + f'<p>{tag("copied from REPORT.md")}</p></div>')
+
+
+def break_point(row, capacity):
+    """A component's absolute break point with its unit, or why it has none."""
+    key = next((k for k in sorted(row) if k.startswith("break_") and k not in ("break_multiplier", "break_users")), None)
+    if key is None or not is_num(row[key]):
+        return "no demand" if row.get("demand_status") == "no demand under this scenario" else UNKNOWN
+    unit = BREAK_UNITS.get(key) or obj(capacity.get("baseline")).get("load_unit") or ""
+    return num(row[key], unit)
 
 
 def first_failure_html(capacity):
     if not capacity:
         return missing("capacity.json")
     failure = obj(capacity.get("first_failure"))
-    label = f"{failure.get('status') or 'modeled'} · {failure.get('multiplier_basis') or UNKNOWN}"
-    unit = failure.get("break_load_unit") or ""
     lines = [f'<p class="big">{esc(failure.get("component") or "none modeled")}</p>',
-             f'<p>Breaks at {value(num(failure.get("break_load"), unit), label)}</p>',
-             f'<p>Multiplier {value(times(failure.get("multiplier")), label)}'
-             f' · with headroom {value(times(failure.get("safe_multiplier")), label)}</p>']
+             f'<p>Breaks at {figure(num(failure.get("break_load"), failure.get("break_load_unit") or ""))}</p>',
+             f'<p>Multiplier {figure(times(failure.get("multiplier")))}'
+             f' · with headroom {figure(times(failure.get("safe_multiplier")))}</p>']
     if "break_users" in failure:
-        lines.append(f'<p>About {value(num(failure["break_users"], "active users"), users_label(capacity))}</p>')
-    return f'<div class="card hero">{"".join(lines)}</div>'
+        lines.append(f'<p>About {figure(num(failure["break_users"], "active users"))}</p>')
+    label = f"{failure.get('status') or 'modeled'} · {failure.get('multiplier_basis') or UNKNOWN}"
+    lines.append(f"<p>{tag(label)}</p>")
+    # Break points do not change between scenarios, so each component is listed once, lowest first.
+    scenarios = items(capacity.get("scenarios"))
+    components = items(scenarios[0].get("components")) if scenarios else []
+    components.sort(key=lambda c: c["break_multiplier"] if is_num(c.get("break_multiplier")) else float("inf"))
+    with_users = any("break_users" in c for c in components)
+    headers = ["Component", "Breaks at", "Multiplier"] + (["Active users"] if with_users else []) + ["Source"]
+    rows = [[esc(c.get("name") or UNKNOWN), figure(break_point(c, capacity)), figure(times(c.get("break_multiplier")))]
+            + ([figure(num(c.get("break_users")))] if with_users else []) + [tag(component_label(c))]
+            for c in components]
+    return (f'<div class="card hero">{"".join(lines)}</div>'
+            + (f'<h3>Break point of each component</h3>{table(headers, rows)}' if rows else ""))
 
 
-def times(multiplier):
-    return f"{multiplier:.2f}x" if is_num(multiplier) else UNKNOWN
-
-
-def component_html(row, warn_at, capacity):
+def component_html(row, warn_at):
     status = row.get("status") if row.get("status") in ("ok", "warn", "fail") else UNKNOWN
     util = row.get("utilization")
-    label = f"modeled · {row.get('basis')}" if row.get("basis") else "modeled"
     fill = (f'<span class="fill {status}" style="width:{min(max(util, 0), 1) * 100:.1f}%"></span>'
             if is_num(util) and status != UNKNOWN else "")
     mark = f'<i class="mark" style="left:{warn_at * 100:.1f}%"></i>' if is_num(warn_at) and 0 < warn_at < 1 else ""
-    facts = [f'<span>demand {value(num(row.get("demand")), label)}</span>',
-             f'<span>limit {value(num(row.get("limit")), row.get("limit_source") or "unverified")}</span>']
-    if row.get("demand_status") == "no demand under this scenario":
-        facts.append(f'<span>{esc(row["demand_status"])}</span>')
-    else:
-        facts.append(f'<span>breaks at {value(times(row.get("break_multiplier")), label)}</span>')
-        for key in sorted(k for k in row if k.startswith("break_") and k not in ("break_multiplier", "break_users")):
-            facts.append(f'<span>{esc(key[6:].replace("_", " "))} {value(num(row[key]), label)}</span>')
-    if "break_users" in row:
-        facts.append(f'<span>about {value(num(row["break_users"], "active users"), users_label(capacity))}</span>')
-    return (f'<div class="card"><div class="row"><span class="name">{esc(row.get("name") or UNKNOWN)}</span>'
-            f'<span>{value(percent(util), label)} {badge(status)}</span></div>'
+    label = f"{component_label(row)} · limit: {row.get('limit_source') or 'unverified'}"
+    return (f'<div class="card comp"><div class="row"><span class="name">{esc(row.get("name") or UNKNOWN)}</span>'
+            f'<span>{figure(percent(util))} {badge(status)}</span></div>'
             f'<div class="bar" role="img" aria-label="utilisation {esc(percent(util))}, {esc(status)}">{fill}{mark}</div>'
-            f'<div class="facts">{" · ".join(facts)}</div></div>')
+            f'<div class="facts">demand {figure(num(row.get("demand")))} · limit {figure(num(row.get("limit")))}</div>'
+            f'<div>{tag(label)}</div></div>')
 
 
 def scenarios_html(capacity):
     if not capacity:
         return missing("capacity.json")
     warn_at = capacity.get("warn_at")
-    out = [f'<p class="muted">Bar marker: warn at {value(percent(warn_at), "model setting")}; '
-           f'fail at 100% of the limit.</p>']
+    out = [f'<p class="muted">Bar marker: warn at {figure(percent(warn_at))}; fail at 100% of the limit. '
+           f'{tag("model setting")}</p>']
     for scenario in items(capacity.get("scenarios")):
         load = num(scenario.get("load"), scenario.get("load_unit") or "")
-        out.append(f'<h3>{esc(scenario.get("name") or UNKNOWN)} · {value(load, baseline_label(capacity))}</h3>')
-        out.extend(component_html(row, warn_at, capacity) for row in items(scenario.get("components")))
+        out.append(f'<h3>{esc(scenario.get("name") or UNKNOWN)} · {figure(load)} {tag(baseline_label(capacity))}</h3>')
+        out.extend(component_html(row, warn_at) for row in items(scenario.get("components")))
     return "".join(out)
 
 
@@ -193,95 +248,122 @@ def step_cost_label(step, prices, checks):
     return "assumed" if delta == 0 else "unverified"
 
 
-def usage_cell(scenarios, capacity):
+def usage_cell(scenarios):
     """Usage cost per scenario, from scenario rows the calculator wrote."""
-    label = f"modeled · {baseline_label(capacity)} baseline"
     if not any("monthly_usage_cost" in s for s in scenarios):
         return '<span class="muted">none modelled</span>'
     return "<br>".join(f'{esc(s.get("name") or UNKNOWN)} '
-                       f'{value(money(s.get("monthly_usage_cost"), s.get("usage_currency")), label)}'
-                       for s in scenarios)
+                       f'{figure(money(s.get("monthly_usage_cost"), s.get("usage_currency")))}' for s in scenarios)
 
 
-def plan_html(capacity, plan, prices, checks):
+def failure_cell(failure):
+    """First component to fail and its absolute break point, from a calculator first_failure block."""
+    if not failure:
+        return figure(UNKNOWN)
+    if not failure.get("component"):
+        return "none modeled"
+    return (f'{esc(failure["component"])} at '
+            f'{figure(num(failure.get("break_load"), failure.get("break_load_unit") or ""))}')
+
+
+def plan_html(capacity, plan, prices, checks, plan_check):
     if not plan:
         return missing("plan.json")
     currency = str(plan.get("currency") or "USD").upper()
-    # capacity.json holds a "plan" block only when the calculator was run with --plan.
-    checked = obj(capacity.get("plan"))
-    after = {s.get("index"): s for s in items(checked.get("steps"))}
-    current = items(obj(checked.get("initial")).get("scenarios")) or items(capacity.get("scenarios"))
-    spend = money_field(plan, "baseline_monthly_cost")
-    rows = [f'<tr><td>0</td><td>Current</td><td class="money">{value(money(spend, currency), "plan.json")}</td>'
-            f'<td class="money">{usage_cell(current, capacity) if capacity else UNKNOWN}</td></tr>']
+    modeled = f"modeled · {baseline_label(capacity)} baseline"
+    after = {s.get("index"): s for s in items(plan_check.get("steps"))}
+    initial = obj(plan_check.get("initial"))
+    current = items(initial.get("scenarios")) or items(capacity.get("scenarios"))
+    rows = [["0", "Current", figure(money(money_field(plan, "baseline_monthly_cost"), currency)),
+             usage_cell(current) if capacity or initial else figure(UNKNOWN),
+             failure_cell(obj(initial.get("first_failure")) or obj(capacity.get("first_failure"))),
+             tag(f"fixed: plan.json; other figures: {modeled}")]]
     for index, step in enumerate(items(plan.get("steps")), 1):
         title = esc(step.get("title") or UNKNOWN)
         if step.get("status") == "conditional":
             title += f'<br><span class="muted">conditional: {esc(step.get("condition") or UNKNOWN)}</span>'
-        fixed = value(money(money_field(step, "monthly_cost_delta"), currency, "+"), step_cost_label(step, prices, checks))
+        fixed = figure(money(money_field(step, "monthly_cost_delta"), currency, "+"))
+        label = f"fixed: {step_cost_label(step, prices, checks)}"
         row = after.get(index)
         if row:
-            fixed += (f'<br><span class="muted">total</span> '
-                      f'{value(money(money_field(row, "total_monthly_cost"), currency), "modeled")}')
-            usage = usage_cell(items(row.get("scenarios")), capacity)
-        elif "usage_costs" in step or "remove_usage_costs" in step:
-            usage = value(UNKNOWN, UNKNOWN) + '<br><span class="muted">this step changes usage cost</span>'
-        elif any("monthly_usage_cost" in s for s in current):
-            usage = '<span class="muted">unchanged by this step</span>'
+            fixed += f'<br><span class="muted">total</span> {figure(money(money_field(row, "total_monthly_cost"), currency))}'
+            usage, failure = usage_cell(items(row.get("scenarios"))), failure_cell(obj(row.get("first_failure")))
+            label += f"; other figures: {modeled}"
+        elif plan_check:
+            usage = failure = (f'<span class="muted">not applied '
+                               f'(stop reason: {esc(plan_check.get("stop_reason") or UNKNOWN)})</span>')
         else:
-            usage = '<span class="muted">none modelled</span>'
-        rows.append(f'<tr><td>{index}</td><td>{title}</td><td class="money">{fixed}</td>'
-                    f'<td class="money">{usage}</td></tr>')
-    return ('<div class="card scroll"><table><thead><tr><th>#</th><th>Step</th><th>Fixed cost per month</th>'
-            '<th>Usage cost per month</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
-            '<p class="muted">Fixed and usage cost are separate and never added.</p>')
+            failure = figure(UNKNOWN)
+            if "usage_costs" in step or "remove_usage_costs" in step:
+                usage = figure(UNKNOWN) + '<br><span class="muted">this step changes usage cost</span>'
+            elif any("monthly_usage_cost" in s for s in current):
+                usage = '<span class="muted">unchanged by this step</span>'
+            else:
+                usage = '<span class="muted">none modelled</span>'
+        rows.append([str(index), title, fixed, usage, failure, tag(label)])
+    headers = ["#", "Step", "Fixed cost per month", "Usage cost per month", "First to fail after", "Source"]
+    return table(headers, rows) + '<p class="muted">Fixed and usage cost are separate and never added.</p>'
 
 
 def prices_html(prices, checks):
     if not prices:
         return missing("prices.json")
-    rows = "".join(
-        f'<tr><td>{esc(e.get("id") or UNKNOWN)}</td>'
-        f'<td class="money">{value(money(e.get("unit_price"), e.get("currency")), price_label(e.get("id"), prices, checks))}</td>'
-        f'<td>{esc(e.get("unit") or UNKNOWN)}</td><td>{esc(e.get("region") or UNKNOWN)}</td>'
-        f'<td>{esc(e.get("fetched_at") or UNKNOWN)}</td></tr>' for e in items(prices.get("entries")))
-    return ('<div class="card scroll"><table><thead><tr><th>Price</th><th>Unit price</th><th>Unit</th><th>Region</th>'
-            f'<th>Fetched</th></tr></thead><tbody>{rows}</tbody></table></div>')
+    rows = [[esc(e.get("id") or UNKNOWN), figure(money(e.get("unit_price"), e.get("currency"))),
+             esc(e.get("unit") or UNKNOWN), esc(e.get("region") or UNKNOWN), esc(e.get("fetched_at") or UNKNOWN),
+             tag(price_label(e.get("id"), prices, checks))] for e in items(prices.get("entries"))]
+    return table(["Price", "Unit price", "Unit", "Region", "Fetched", "Source"], rows)
 
 
 def checks_html(checks):
     if not checks:
-        return ('<div class="card"><p>Checker status: ' + badge("not run") + '</p>'
+        return ('<div class="card"><p class="checks">Checks: not run</p>'
                 '<p class="muted">checks.json is missing; run check_artifacts.py.</p></div>')
     computed = obj(checks.get("computed"))
     failures = checks.get("failures") if isinstance(checks.get("failures"), list) else []
+    status = checks.get("status") if checks.get("status") in ("pass", "fail") else UNKNOWN
     facts = [("Infrastructure coverage", obj(computed.get("coverage")).get("status")),
              ("Plan complete", obj(computed.get("plan")).get("plan_complete")),
              ("Stop reason", obj(computed.get("plan")).get("stop_reason")),
              ("Prices", obj(computed.get("prices")).get("status"))]
-    lines = "".join(f'<li>{esc(name)}: {esc(UNKNOWN if fact is None else str(fact).lower())} {tag("computed")}</li>'
-                    for name, fact in facts)
+    lines = "".join(f'<li>{esc(name)}: {esc(UNKNOWN if fact is None else str(fact).lower())}</li>' for name, fact in facts)
     failed = "".join(f"<li>{esc(f)}</li>" for f in failures)
-    return (f'<div class="card"><p>Checker status: {badge(checks.get("status") or UNKNOWN)} '
-            f'{value(str(len(failures)), "computed")} failures</p><ul>{lines}</ul>'
-            + (f'<h3>Failures</h3><ul>{failed}</ul>' if failed else "") + '</div>')
+    return (f'<div class="card"><p class="checks {status}">Checks: {esc(status)}, {len(failures)} '
+            f'failure{"" if len(failures) == 1 else "s"}</p><ul>{lines}</ul>'
+            + (f'<h3>Failures</h3><ul>{failed}</ul>' if failed else "")
+            + f'<p>{tag("computed by check_artifacts.py")}</p></div>')
 
 
-def render(capacity, plan, prices, checks):
-    """The report page for the four parsed artifacts; pass None for a missing one."""
+def checked_plan(capacity, model, plan, prices):
+    """State after each plan step: capacity.json's "plan" block or, when the calculator was run without
+    --plan, its result for the same model, plan and prices. Empty when neither is available."""
+    if isinstance(obj(capacity).get("plan"), dict):
+        return capacity["plan"]
+    if not isinstance(model, dict) or not isinstance(plan, dict):
+        return {}
+    try:
+        return capacity_calc.analyze(model, plan, prices if isinstance(prices, dict) else None)["plan"]
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return {}  # the checker reports a rejected model or plan
+
+
+def render(capacity, plan, prices, checks, report=None, plan_check=None):
+    """The report page for the parsed artifacts; pass None for a missing one. report is REPORT.md's text;
+    plan_check is a calculator "plan" result (default: the one inside capacity.json, if any)."""
     capacity, plan, prices, checks = obj(capacity), obj(plan), obj(prices), obj(checks)
+    plan_check = obj(plan_check) or obj(capacity.get("plan"))
     warnings = [w for w in capacity.get("warnings") or [] if isinstance(w, str)] if capacity else []
     name = capacity.get("name") or "system"
     return ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>Scale plan: {esc(name)}</title><style>{CSS}</style></head><body><main>'
             f'<h1>Scale plan: {esc(name)}</h1>'
-            '<p class="muted">A capacity model, not a load test. Each figure carries its provenance label.</p>'
+            '<p class="muted">A capacity model, not a load test. Each row or card carries its provenance label.</p>'
+            f'{owner_html(report)}'
             f'<h2>First failure</h2>{first_failure_html(capacity)}'
             f'<h2>Utilisation by scenario</h2>{scenarios_html(capacity)}'
-            f'<h2>Ordered plan</h2>{plan_html(capacity, plan, prices, checks)}'
+            f'<h2>Ordered plan</h2>{plan_html(capacity, plan, prices, checks, plan_check)}'
             f'<h2>Prices</h2>{prices_html(prices, checks)}'
-            f'<h2>Checker</h2>{checks_html(checks)}'
+            f'<h2>Checks</h2>{checks_html(checks)}'
             + ('<h2>Warnings</h2><ul>' + "".join(f"<li>{esc(w)}</li>" for w in warnings) + '</ul>' if warnings else "")
             + '</main></body></html>\n')
 
@@ -294,8 +376,11 @@ def main(argv=None):
     try:
         if not out.is_dir():
             raise OSError(f"{out} is not a directory")
-        art = [json.loads((out / n).read_text(encoding="utf-8")) if (out / n).exists() else None for n in FILES]
-        (out / "report.html").write_text(render(*art), encoding="utf-8")
+        capacity, plan, prices, checks, model = (
+            json.loads((out / n).read_text(encoding="utf-8")) if (out / n).exists() else None for n in FILES)
+        report = (out / "REPORT.md").read_text(encoding="utf-8") if (out / "REPORT.md").exists() else None
+        page = render(capacity, plan, prices, checks, report, checked_plan(capacity, model, plan, prices))
+        (out / "report.html").write_text(page, encoding="utf-8")
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2
