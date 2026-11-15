@@ -2,12 +2,17 @@
 """Check analysis artifacts against the source tree before reporting.
 
 Usage:
-  check_artifacts.py --repo SOURCE_ROOT --out OUTPUT_DIR [--since ISO_TIME]
+  check_artifacts.py --repo SOURCE_ROOT --out OUTPUT_DIR [--since ISO_TIME] [--mode full|quick]
 
 Reads model.json, capacity.json, plan.json, deployment.json, infra-coverage.json,
 prices.json, REPORT.md and architecture.md from OUTPUT_DIR. Writes OUTPUT_DIR/checks.json
-({"status", "failures", "computed"}), rewrites infra-coverage.json "status"
+({"status", "mode", "failures", "computed"}), rewrites infra-coverage.json "status"
 with the computed coverage status, and prints one line per failure.
+--mode quick is for a run that stops after the capacity model: model.json, capacity.json and
+REPORT.md are required, the report must say it is a quick run, and plan.json, prices.json,
+deployment.json, infra-coverage.json and architecture.md are checked only when present.
+When OUTPUT_DIR has a run.json with a UTC start and end per stage, checks.json reports
+each stage's duration under computed.timings.
 OUTPUT_DIR is one run directory (.scale-plan/<UTC timestamp>/). Given a folder that holds
 no artifacts but whose subfolders do, it exits 2 and names the newest run.
 Exit 0 pass, 1 fail, 2 unreadable input. Standard library only.
@@ -18,6 +23,7 @@ import math
 import os
 import re
 import sys
+from datetime import timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,6 +65,18 @@ INFRA_CONTENT = re.compile(r"apiVersion:|AWSTemplateFormatVersion|AWS::|\"rewrit
 # Remote definitions the checkout does not contain: kustomize/helm URLs, reusable CI workflows.
 REMOTE_REF = re.compile(r"^\s*(?:-\s*|repository:\s*)[\"']?((?:https?|git|ssh)://\S+|git@\S+|github\.com/\S+)"
                         r"|^\s*uses:\s*[\"']?([\w.-]+/[\w./-]+\.ya?ml@\S+)", re.M)
+# A CI workflow matters to capacity only when it builds, deploys or sets runtime resources. Anything that
+# might (an image or artefact build, a deploy tool, a cloud CLI, a deployment environment) counts.
+CI_DEPLOY = re.compile(
+    r"\b(?:deploy\w*|release\w*|publish\w*|rollout|provision\w*|build\w*|upload-artifact|"
+    r"docker|buildx|podman|kaniko|ghcr\.io|gcr\.io|ecr|registry|"
+    r"terraform|tofu|pulumi|cdk|cloudformation|serverless|ansible|packer|"
+    r"kubectl|helm|kustomize|skaffold|argocd|"
+    r"aws|gcloud|azure|firebase|vercel|netlify|heroku|flyctl|superfly|wrangler|scalingo|dokku|"
+    r"ssh|scp|rsync|replicas|autoscal\w*)\b"
+    r"|--(?:memory|cpus?|concurrency|(?:max|min)-instances)\b"
+    r"|^\s*environment:|\bsam\s+(?:deploy|build|package)|\baz\s+\w", re.I | re.M)
+QUICK_RUN = re.compile(r"\bquick\s+(?:run|mode)\b", re.I)
 CITATION = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 MIN_QUOTE_CHARS = 8  # non-space characters; a shorter quote matches almost any line
 MAX_CITED_LINES = 40  # a wider range cites a block, not the lines that set the value
@@ -268,9 +286,11 @@ def is_infra(rel, text):
     return bool(RUNTIME_SETTING.search(text) or (suffix in {".yaml", ".yml", ".json"} and INFRA_CONTENT.search(text)))
 
 
-def discover_infra(repo, out):
-    """Return (infra files, external/unresolved references) under repo."""
-    files, refs = [], []
+def walk_repo(repo, out):
+    """Yield (path, repo-relative path) for every file an analysis may read, in a stable order. Left out:
+    dependency, cache and virtualenv directories, earlier runs and the output directory, symlinks, state
+    files, keys, every .env* file that is not a committed sample, and build output (dist/, build/) other
+    than nginx.conf and systemd units."""
     for directory, dirs, names in os.walk(repo):
         here = Path(directory)
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (here / d).is_symlink()
@@ -284,19 +304,45 @@ def discover_infra(repo, out):
                     or (any(p.lower() in BUILD_DIRS for p in rel.parts[:-1])
                         and name.lower() != "nginx.conf" and path.suffix.lower() != ".service"):
                 continue
-            text = path.read_text(errors="replace") if path.stat().st_size < 2_000_000 else ""
-            if not is_infra(rel, text):
-                continue
-            files.append(rel.as_posix())
-            for match in module_sources(text):
-                target, line = match.group(1), text[:match.start()].count("\n") + 1
-                local = target.startswith(("./", "../"))
-                if not local or not (path.parent / target).resolve().is_relative_to(repo) \
-                        or not (path.parent / target).resolve().exists():
-                    refs.append(f"{rel.as_posix()}:{line} {target}")
-            for match in REMOTE_REF.finditer(text):
-                refs.append(f"{rel.as_posix()}:{text[:match.start()].count(chr(10)) + 1} {match.group(1) or match.group(2)}")
+            yield path, rel
+
+
+def discover_infra(repo, out):
+    """Return (infra files, external/unresolved references) under repo."""
+    files, refs = [], []
+    for path, rel in walk_repo(repo, out):
+        text = path.read_text(errors="replace") if path.stat().st_size < 2_000_000 else ""
+        if not is_infra(rel, text):
+            continue
+        files.append(rel.as_posix())
+        for match in module_sources(text):
+            target, line = match.group(1), text[:match.start()].count("\n") + 1
+            local = target.startswith(("./", "../"))
+            if not local or not (path.parent / target).resolve().is_relative_to(repo) \
+                    or not (path.parent / target).resolve().exists():
+                refs.append(f"{rel.as_posix()}:{line} {target}")
+        for match in REMOTE_REF.finditer(text):
+            refs.append(f"{rel.as_posix()}:{text[:match.start()].count(chr(10)) + 1} {match.group(1) or match.group(2)}")
     return files, refs
+
+
+def is_ci(rel):
+    """True for a CI pipeline definition: a GitHub workflow, .gitlab-ci.yml or a CircleCI config."""
+    parts = [p.lower() for p in Path(rel).parts]
+    return parts[:2] == [".github", "workflows"] or parts[-1] == ".gitlab-ci.yml" or ".circleci" in parts[:-1]
+
+
+def ci_non_deploy(repo, files):
+    """The discovered CI files that only test or lint: nothing in them builds, deploys or sets a runtime
+    resource. A file that calls a remote workflow, or is too large to read here, is not one of them."""
+    found = []
+    for rel in files:
+        path = repo / rel
+        if is_ci(rel) and path.stat().st_size < 2_000_000:
+            text = path.read_text(errors="replace")
+            if not CI_DEPLOY.search(text) and not RUNTIME_SETTING.search(text) and not REMOTE_REF.search(text):
+                found.append(rel)
+    return found
 
 
 def module_sources(text):
@@ -311,20 +357,25 @@ def module_sources(text):
             yield match
 
 
-def check_coverage(repo, out, coverage, report):
+def check_coverage(repo, out, coverage, report, quick=False):
     discovered, refs = discover_infra(repo, out)
     known = coverage if isinstance(coverage, dict) else {}  # main() records a non-object file as a failure
     listed = {f.get("path"): f for f in known.get("files", []) if isinstance(f, dict)}
-    missing = [p for p in discovered if p not in listed]
-    unread = [p for p in discovered if p in listed and listed[p].get("read_status") != "complete"]
+    # CI that only tests or lints sets no capacity: it is listed here and need not be read or listed.
+    skipped = ci_non_deploy(repo, discovered)
+    required = [p for p in discovered if p not in skipped]
+    missing = [p for p in required if p not in listed]
+    unread = [p for p in required if p in listed and listed[p].get("read_status") != "complete"]
     unresolved = known.get("unresolved") or []
     status = ("absent" if not discovered else
               "complete" if not missing and not unread and not refs and not unresolved else "partial")
     computed = {"status": status, "discovered_files": discovered, "missing_files": missing,
-                "unread_files": unread, "external_references": refs,
+                "unread_files": unread, "ci_non_deploy_files": skipped, "external_references": refs,
                 "note": "read_status is self-reported; the checker verifies listing, not reading"}
     failures = []
-    if coverage is None:
+    if coverage is None and quick:  # a quick run does not review infrastructure coverage
+        computed["status"] = status = "not reviewed"
+    elif coverage is None:
         failures.append("infra-coverage.json is missing")
     elif isinstance(coverage, dict):
         declared = coverage.get("declared_status", coverage.get("status")) \
@@ -334,7 +385,8 @@ def check_coverage(repo, out, coverage, report):
     for n, line in enumerate(report.splitlines(), 1):
         if status != "complete" and COVERAGE_CLAIM.search(line):
             failures.append(f"REPORT.md:{n} claims complete infrastructure coverage; computed status is {status}")
-    if report and not any("coverage" in l.lower() and status in l.lower() for l in report.splitlines()):
+    if report and not (quick and coverage is None) \
+            and not any("coverage" in l.lower() and status in l.lower() for l in report.splitlines()):
         failures.append(f"REPORT.md does not state the computed coverage status '{status}'")
     return failures, computed
 
@@ -545,6 +597,30 @@ def check_costs(prices, plan, pages, since):
     return failures, computed
 
 
+def check_timings(run):
+    """Stage durations from run.json: {"stages": [{"stage", "start", "end"}]} with UTC ISO times. Reported, never
+    a failure: a stage whose times cannot be read gets seconds null and a note."""
+    stages = run.get("stages") if isinstance(run, dict) else None
+    if not isinstance(stages, list):
+        return {"stages": [], "total_seconds": None, "notes": ["run.json has no stages list"]}
+    rows, notes = [], []
+    for i, stage in enumerate(stages, 1):
+        stage = stage if isinstance(stage, dict) else {}
+        name, seconds = str(stage.get("stage") or i), None
+        try:
+            start, end = (check_prices._time(stage.get(key)) for key in ("start", "end"))
+            start, end = (t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in (start, end))
+            seconds = (end - start).total_seconds()
+            if seconds < 0:
+                seconds = None
+                notes.append(f"stage '{name}' ends before it starts")
+        except (ValueError, TypeError):
+            notes.append(f"stage '{name}' has no readable start and end")
+        rows.append({"stage": name, "start": stage.get("start"), "end": stage.get("end"), "seconds": seconds})
+    known = [r["seconds"] for r in rows if r["seconds"] is not None]
+    return {"stages": rows, "total_seconds": sum(known) if known else None, "notes": notes}
+
+
 def newest_run(out):
     """Newest subfolder of out that holds artifacts, or None. Folders named by a UTC timestamp sort by name
     (rerunning the checker rewrites files in an old run); any other folder by its newest artifact."""
@@ -568,7 +644,10 @@ def main(argv=None):
     ap.add_argument("--repo", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--since", help="ISO time the analysis started; omit to skip price freshness")
+    ap.add_argument("--mode", choices=("full", "quick"), default="full",
+                    help="quick: a run that stops after the capacity model; artifacts it omits are not required")
     args = ap.parse_args(argv)
+    quick = args.mode == "quick"
     repo, out = Path(args.repo).resolve(), Path(args.out).resolve()
     try:
         if not repo.is_dir() or not out.is_dir():
@@ -581,8 +660,9 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2
-    failures = [f"{n} is missing" for n in ("model.json", "plan.json", "REPORT.md", "architecture.md",
-                                              "prices.json", "capacity.json") if art[n] is None]
+    needed = ("model.json", "REPORT.md", "capacity.json") if quick else \
+        ("model.json", "plan.json", "REPORT.md", "architecture.md", "prices.json", "capacity.json")
+    failures = [f"{n} is missing" for n in needed if art[n] is None]
     failures += [f"{n} must be a JSON object" for n in ("model.json", "plan.json", "deployment.json",
                                                          "infra-coverage.json", "prices.json", "capacity.json")
                  if art[n] is not None and not isinstance(art[n], dict)]
@@ -592,24 +672,48 @@ def main(argv=None):
     failures += check_citations(repo, model)
     failures += check_traffic(repo, model, docs)
     failures += check_steps(repo, plan)
-    failures += check_deployment(repo, out, art["deployment.json"], plan, model)
+    if not (quick and art["deployment.json"] is None):
+        failures += check_deployment(repo, out, art["deployment.json"], plan, model)
     coverage_failures, computed_coverage = check_coverage(repo, out, art["infra-coverage.json"],
-                                                          art["REPORT.md"] or "")
+                                                          art["REPORT.md"] or "", quick)
     failures += coverage_failures
-    plan_failures, computed_plan = check_plan(model, plan)
-    failures += plan_failures + check_contention(model)
-    cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
-    failures += cost_failures
+    if quick and art["plan.json"] is None:
+        computed_plan = {"skipped": "quick mode"}
+        try:  # with no plan to check, the model is still run through the calculator
+            capacity_calc.analyze(model)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            failures.append(f"capacity_calc rejected model: {exc}")
+    else:
+        plan_failures, computed_plan = check_plan(model, plan)
+        failures += plan_failures
+    failures += check_contention(model)
+    if quick and art["prices.json"] is None:
+        computed_prices = {"skipped": "quick mode"}
+    else:
+        cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
+        failures += cost_failures
+    if quick and art["REPORT.md"] and not QUICK_RUN.search(art["REPORT.md"]):
+        failures.append("REPORT.md does not say this is a quick run (no prices, no plan)")
     fresh = fresh_capacity(model, art["prices.json"])
     failures += check_capacity(art["capacity.json"], fresh)
     failures += check_report(model, plan, art["REPORT.md"], fresh)
-    result = {"status": "fail" if failures else "pass", "failures": failures,
+    result = {"status": "fail" if failures else "pass", "mode": args.mode, "failures": failures,
               "computed": {"coverage": computed_coverage, "plan": computed_plan, "prices": computed_prices}}
+    try:
+        run = load(out, "run.json")
+    except (OSError, ValueError):
+        run = "unreadable"
+    if run is not None:
+        timings = result["computed"]["timings"] = check_timings(run)
+        print("stage durations: " + (", ".join(f"{r['stage']} {r['seconds']:.0f}s" if r["seconds"] is not None
+                                                else f"{r['stage']} unknown" for r in timings["stages"]) or "none")
+              + ("" if timings["total_seconds"] is None else f"; total {timings['total_seconds']:.0f}s"))
     (out / "checks.json").write_text(json.dumps(result, indent=2) + "\n")
     for failure in failures:
         print(f"FAIL {failure}")
-    print(f"checks: {result['status']} ({len(failures)} failures); coverage: {computed_coverage['status']} "
-          "(read_status is self-reported)")
+    print(f"checks: {result['status']} ({len(failures)} failures); "
+          + ("mode: quick (no prices, no plan); " if quick else "")
+          + f"coverage: {computed_coverage['status']} (read_status is self-reported)")
     return 1 if failures else 0
 
 

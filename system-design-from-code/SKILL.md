@@ -11,7 +11,15 @@ Write every artifact to one new run directory, `.scale-plan/<UTC timestamp>/` (f
 
 Each stage names the reference to read first; it holds that stage's rules and file formats.
 
+Record when each stage starts and ends, in UTC, in `<out>/run.json`: `{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z", "end": "2026-11-15T07:51:30Z"}]}`. Write the times as you go, not from memory at the end; the checker reports each duration.
+
+## Quick mode
+
+When the user asks only what breaks first, or at how many users, and not for prices or a plan, do a quick run: stages 1 to 3 only. Write `model.json`, `capacity.json` and a short `REPORT.md` that says it is a quick run, then run `python3 scripts/check_artifacts.py --repo <target> --out <out> --mode quick`. Skip prices, the plan, `report.html` and the coverage inventory; trace only the paths the model needs. Every rule on evidence, provenance and ranges still applies. End with the quick "Closing reply" in reporting.md, which offers the full run.
+
 ## 1. Read the code and infrastructure
+
+First run `python3 scripts/scan_repo.py <target> --out <out>`: it lists lines that look like capacity settings (pools, workers, concurrency, timeouts, instance counts, memory, CPU, queues, rate limits, storage) with path, line and quote. They are places to look, not findings: read the code around each one and decide, and look for limits it has no name for.
 
 Read [infra-review.md](references/infra-review.md) to inventory infrastructure and write `infra-coverage.json` and `deployment.json`, then [code-signals.md](references/code-signals.md) to trace each critical request or job to the resources it uses. Write `architecture.md`. Model only components the code uses; each cites `path:line` with a verbatim quote in its `evidence`. Config files prove intent only, not what is running or what it costs.
 
@@ -28,7 +36,7 @@ Read [model-schema.md](references/model-schema.md), write `model.json`, then run
 
 ## 4. Fetch live prices
 
-Read [pricing.md](references/pricing.md). Fetch official prices during this run, save each page under `<out>/pages/`, write `prices.json`, then run `python3 scripts/check_prices.py <out>/prices.json --since <run start>`. A missing price stays `null`.
+Read [pricing.md](references/pricing.md). Fetch official prices during this run, save each page under `<out>/pages/`, write `prices.json`, then run `python3 scripts/check_prices.py <out>/prices.json --since <run start>`. A missing price stays `null`. For AWS, `python3 scripts/fetch_prices.py --provider aws --service <code> --region <region> --filter <name>=<value> ... --out <out>` downloads the bulk feed, saves the matching records and prints the entries.
 
 ## 5. Produce an ordered plan with cost per step
 

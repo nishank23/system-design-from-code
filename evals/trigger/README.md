@@ -22,5 +22,3 @@ The 20-case set has 10 positives and 10 near-misses. Each case has two trials by
 ```sh
 python3 -m unittest discover -s evals/trigger -v
 ```
-
-[Results and diagnosis](../../skill-kit/system-design-from-code/EVALS.md#trigger-tests)

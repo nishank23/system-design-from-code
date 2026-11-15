@@ -13,12 +13,13 @@ import check_artifacts
 
 
 class ArtifactCase(unittest.TestCase):
-    def check(self, name, change=None, since=support.SINCE):
+    def check(self, name, change=None, since=support.SINCE, mode=None):
         """Copy a fixture, apply change(repo, out), run the checker; return (exit code, checks.json, out)."""
         repo, out = support.workspace(self, name)
         if change:
             change(repo, out)
-        argv = ["--repo", str(repo), "--out", str(out)] + (["--since", since] if since else [])
+        argv = ["--repo", str(repo), "--out", str(out)] + (["--since", since] if since else []) \
+            + (["--mode", mode] if mode else [])
         code, stdout, stderr = support.run_main(check_artifacts.main, argv)
         path = out / "checks.json"
         self.stdout, self.stderr = stdout, stderr
@@ -890,6 +891,237 @@ class RangeHeadlineTests(ArtifactCase):
             support.edit_json(out / "capacity.json", lambda c: c["sensitivity"][0].update(break_load=9999))
         self.assert_fails_with("docker_postgres", stale,
                                "capacity.json sensitivity differs from a fresh capacity_calc.py run on model.json")
+
+
+
+def stages(*rows):
+    """A change(repo, out) that writes run.json with (stage, start, end) rows."""
+    def apply(repo, out):
+        (out / "run.json").write_text(json.dumps(
+            {"stages": [{"stage": name, "start": start, "end": end} for name, start, end in rows]}))
+    return apply
+
+
+class TimingTests(ArtifactCase):
+    def test_stage_durations_are_reported(self):
+        code, checks, _ = self.check("docker_postgres", stages(
+            ("1 read", "2026-11-15T07:44:00Z", "2026-11-15T07:51:30Z"),
+            ("2 traffic", "2026-11-15T07:51:30Z", "2026-11-15T07:52:00Z"),
+            ("3 capacity", "2026-11-15T09:52:00+02:00", "2026-11-15T07:55:10Z")))  # an offset is converted
+        self.assertEqual((code, checks["failures"]), (0, []))
+        timings = checks["computed"]["timings"]
+        self.assertEqual([(r["stage"], r["seconds"]) for r in timings["stages"]],
+                         [("1 read", 450), ("2 traffic", 30), ("3 capacity", 190)])
+        self.assertEqual((timings["total_seconds"], timings["notes"]), (670, []))
+        self.assertEqual(timings["stages"][0]["start"], "2026-11-15T07:44:00Z")
+        self.assertIn("stage durations: 1 read 450s, 2 traffic 30s, 3 capacity 190s; total 670s", self.stdout)
+
+    def test_no_run_file_no_timings(self):
+        _, checks, _ = self.check("docker_postgres")
+        self.assertNotIn("timings", checks["computed"])
+        self.assertNotIn("stage durations", self.stdout)
+
+    def test_unreadable_times_are_noted_and_never_fail_the_run(self):
+        code, checks, _ = self.check("docker_postgres", stages(
+            ("1 read", "2026-11-15T07:44:00Z", "2026-11-15T07:50:00Z"), ("2 traffic", "07:50", None),
+            ("3 capacity", "2026-11-15T08:00:00Z", "2026-11-15T07:00:00Z")))
+        self.assertEqual((code, checks["status"]), (0, "pass"))
+        timings = checks["computed"]["timings"]
+        self.assertEqual([r["seconds"] for r in timings["stages"]], [360, None, None])
+        self.assertEqual(timings["total_seconds"], 360)
+        self.assertEqual(timings["notes"], ["stage '2 traffic' has no readable start and end",
+                                            "stage '3 capacity' ends before it starts"])
+        for text in ("not json", "[]", '{"stages": "soon"}'):
+            with self.subTest(text=text):
+                code, checks, _ = self.check("docker_postgres",
+                                             lambda repo, out: (out / "run.json").write_text(text))
+                self.assertEqual((code, checks["computed"]["timings"]["stages"]), (0, []))
+                self.assertEqual(checks["computed"]["timings"]["notes"], ["run.json has no stages list"])
+
+
+OMITTED = ("plan.json", "prices.json", "deployment.json", "infra-coverage.json", "architecture.md")
+
+
+def quick_run(*lines, keep=()):
+    """A change(repo, out) that turns a fixture into a quick run: no plan, prices, deployment, coverage or
+    architecture file, and a short report that says so."""
+    def apply(repo, out):
+        for name in OMITTED:
+            if name not in keep:
+                (out / name).unlink()
+        shutil.rmtree(out / "pages")
+        text = (out / "REPORT.md").read_text()
+        text = "\n".join(l for l in text.splitlines() if "coverage" not in l.lower() or "infra-coverage.json" in keep)
+        (out / "REPORT.md").write_text(text + "\n" + "".join(l + "\n" for l in lines))
+    return apply
+
+
+QUICK_LINE = "Quick run: no prices, no plan, infrastructure coverage not reviewed."
+
+
+class QuickModeTests(ArtifactCase):
+    def both(self, *changes):
+        return lambda repo, out: [change(repo, out) for change in changes]
+
+    def test_quick_run_passes_without_the_artifacts_it_omits(self):
+        for name in support.NAMES:
+            with self.subTest(fixture=name):
+                code, checks, out = self.check(name, quick_run(QUICK_LINE), mode="quick")
+                self.assertEqual((code, checks["failures"]), (0, []))
+                self.assertEqual((checks["status"], checks["mode"]), ("pass", "quick"))
+                computed = checks["computed"]
+                self.assertEqual(computed["plan"], {"skipped": "quick mode"})
+                self.assertEqual(computed["prices"], {"skipped": "quick mode"})
+                self.assertEqual(computed["coverage"]["status"], "not reviewed")
+                self.assertIn("checks: pass (0 failures); mode: quick (no prices, no plan); coverage: not reviewed",
+                              self.stdout)
+                self.assertFalse((out / "infra-coverage.json").exists())
+
+    def test_full_mode_is_the_default_and_still_needs_everything(self):
+        code, checks, _ = self.check("docker_postgres", quick_run(QUICK_LINE))
+        self.assertEqual((code, checks["mode"]), (1, "full"))
+        for name in OMITTED:
+            self.assertIn(f"{name} is missing", checks["failures"])
+        code, checks, _ = self.check("docker_postgres")
+        self.assertEqual((code, checks["mode"]), (0, "full"))
+
+    def test_report_must_say_it_is_a_quick_run(self):
+        want = "REPORT.md does not say this is a quick run (no prices, no plan)"
+        checks, _ = self.assert_fails_with("docker_postgres", quick_run(), want, mode="quick")
+        self.assertEqual(checks["failures"], [want])
+        for line in ("This was a **quick run**.", "Quick mode: capacity only."):
+            with self.subTest(line=line):
+                code, checks, _ = self.check("docker_postgres", quick_run(line), mode="quick")
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_model_capacity_and_report_are_still_required(self):
+        for name in ("model.json", "capacity.json", "REPORT.md"):
+            with self.subTest(missing=name):
+                self.assert_fails_with("docker_postgres",
+                                       self.both(quick_run(QUICK_LINE), lambda repo, out: (out / name).unlink()),
+                                       f"{name} is missing", mode="quick")
+
+    def test_evidence_capacity_and_headline_checks_are_unchanged(self):
+        cases = (
+            (set_evidence(0, {"cite": "app/db.py:6", "quote": "pool_size=99, max_overflow=0"}),
+             "quote is not in the cited lines"),
+            (set_evidence(0), "has no evidence citation"),
+            (edit_model(lambda m: m["components"][0].update(limit=80), refresh=False),
+             "capacity.json first_failure differs from a fresh capacity_calc.py run on model.json"),
+            (replace_in_report("1000 rps", "5000 rps"), "as capacity_calc.py prints it: '1000 rps'"),
+            (replace_in_report("app DB connection pool", "the database"), "does not name the first modeled failure"),
+            (report("Handles 50,000 users."), "states a number of users"),
+            (report("Measured peak traffic is 20 rps."), "describes traffic as measured"),
+            (edit_model(lambda m: m["components"][0].pop("verify_with")), "has no verify_with load test"),
+            (edit_model(lambda m: m["components"][0].update(ranges={"hold_ms": {"low": 20, "high": 80}})),
+             "as the range capacity_calc.py prints: '500 rps to 2000 rps'"),
+            (report("Infrastructure coverage: complete."), "claims complete infrastructure coverage"),
+            (edit_model(lambda m: m["components"][0].update(limit=0), refresh=False),
+             "capacity_calc rejected model"),
+        )
+        for change, failure in cases:
+            with self.subTest(failure=failure):
+                self.assert_fails_with("docker_postgres", self.both(quick_run(QUICK_LINE), change), failure,
+                                       mode="quick")
+
+    def test_artifacts_that_are_present_are_checked_as_in_a_full_run(self):
+        def empty_plan(repo, out):
+            support.edit_json(out / "plan.json", lambda p: p.update(steps=[]))
+        self.assert_fails_with("docker_postgres", self.both(quick_run(QUICK_LINE, keep=("plan.json",)), empty_plan),
+                               "capacity_calc rejected model/plan", mode="quick")
+
+        def unlist(repo, out):
+            support.edit_json(out / "infra-coverage.json", lambda c: c["files"].pop())
+        checks, _ = self.assert_fails_with(
+            "docker_postgres", self.both(quick_run(QUICK_LINE, keep=("infra-coverage.json",)), unlist),
+            "claims complete infrastructure coverage; computed status is partial", mode="quick")
+        self.assertEqual(checks["computed"]["coverage"]["missing_files"], ["docker-compose.yml"])
+        self.assert_fails_with(
+            "docker_postgres", self.both(quick_run(QUICK_LINE, keep=("deployment.json",)),
+                                         lambda repo, out: support.edit_json(out / "deployment.json",
+                                                                             lambda d: d.update(spend_status="guess"))),
+            "spend_status 'guess'", mode="quick")
+
+    def test_unknown_mode_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            self.check("docker_postgres", mode="fast")
+
+
+LINT = "name: lint\non: [push]\nconcurrency:\n  group: lint\njobs:\n  rubocop:\n    steps:\n      - run: bundle exec rubocop\n"
+DEPLOYS = {
+    "image.yml": "jobs:\n  image:\n    steps:\n      - run: docker build -t app .\n",
+    "release.yml": "jobs:\n  ship:\n    steps:\n      - uses: docker/build-push-action@v6\n",
+    "k8s.yml": "jobs:\n  apply:\n    steps:\n      - run: kubectl apply -f k8s/\n",
+    "infra.yml": "jobs:\n  plan:\n    steps:\n      - run: terraform apply -auto-approve\n",
+    "assets.yml": "jobs:\n  assets:\n    steps:\n      - run: npm run build\n",
+    "prod.yml": "jobs:\n  go:\n    environment: production\n    steps:\n      - run: ./script/ship\n",
+    "run.yml": "jobs:\n  go:\n    steps:\n      - run: gcloud run services update api --max-instances=10\n",
+    "cloud.yml": "jobs:\n  go:\n    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n",
+    "shared.yml": "jobs:\n  go:\n    uses: example-org/workflows/.github/workflows/ci.yml@v3\n",
+    "scale.yml": "jobs:\n  go:\n    steps:\n      - run: ./bin/set --limit maxInstances=4\n",
+}
+
+
+class CiClassificationTests(ArtifactCase):
+    """A CI workflow is read in full only when it builds, deploys or sets runtime resources."""
+
+    def repo_with(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name).resolve()
+        for path, text in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(text)
+        return repo
+
+    def test_workflows_are_classified_by_content_not_name(self):
+        files = {f".github/workflows/{name}": text for name, text in DEPLOYS.items()}
+        files.update({".github/workflows/deploy-docs-lint.yml": LINT,  # the name says deploy; the content does not
+                      ".github/workflows/test.yml": "jobs:\n  t:\n    steps:\n      - run: pytest -q\n",
+                      ".circleci/config.yml": "jobs:\n  t:\n    steps:\n      - run: go test ./...\n",
+                      ".gitlab-ci.yml": "test:\n  script:\n    - cargo test\n",
+                      "Dockerfile": "FROM scratch\n"})
+        repo = self.repo_with(files)
+        discovered, _ = check_artifacts.discover_infra(repo, repo / ".scale-plan")
+        self.assertEqual(len(discovered), len(files))  # every one is still discovered
+        self.assertEqual(sorted(check_artifacts.ci_non_deploy(repo, discovered)),
+                         [".circleci/config.yml", ".github/workflows/deploy-docs-lint.yml",
+                          ".github/workflows/test.yml", ".gitlab-ci.yml"])
+
+    def test_non_deploy_workflow_does_not_block_complete_coverage(self):
+        def unlist(repo, out):
+            support.edit_json(out / "infra-coverage.json", lambda c: c.update(
+                files=[f for f in c["files"] if f["path"] != ".github/workflows/test.yml"]))
+        for change in (unlist, lambda repo, out: support.edit_json(
+                out / "infra-coverage.json",
+                lambda c: [f.update(read_status="unread", classification="ci-non-deploy") for f in c["files"]
+                           if f["path"] == ".github/workflows/test.yml"])):
+            code, checks, _ = self.check("rails_sidekiq", change)
+            coverage = checks["computed"]["coverage"]
+            self.assertEqual((code, checks["failures"], coverage["status"]), (0, [], "complete"))
+            self.assertEqual(coverage["ci_non_deploy_files"], [".github/workflows/test.yml"])
+            self.assertIn(".github/workflows/test.yml", coverage["discovered_files"])
+            self.assertEqual((coverage["missing_files"], coverage["unread_files"]), ([], []))
+
+    def test_deploy_workflow_must_still_be_listed_and_read(self):
+        def add(repo, out):
+            (repo / ".github/workflows/deploy.yml").write_text(DEPLOYS["k8s.yml"])
+        checks, _ = self.assert_fails_with("rails_sidekiq", add, "computed status is partial")
+        coverage = checks["computed"]["coverage"]
+        self.assertEqual(coverage["missing_files"], [".github/workflows/deploy.yml"])
+        self.assertEqual(coverage["ci_non_deploy_files"], [".github/workflows/test.yml"])
+
+        def listed_unread(repo, out):
+            add(repo, out)
+            support.edit_json(out / "infra-coverage.json", lambda c: c["files"].append(
+                {"path": ".github/workflows/deploy.yml", "read_status": "unread", "classification": "ci-non-deploy"}))
+        checks, _ = self.assert_fails_with("rails_sidekiq", listed_unread, "computed status is partial")
+        self.assertEqual(checks["computed"]["coverage"]["unread_files"], [".github/workflows/deploy.yml"])
+
+    def test_other_fixtures_have_no_ci_files(self):
+        for name in ("docker_postgres", "firebase_functions", "terraform_lambda"):
+            _, checks, _ = self.check(name)
+            self.assertEqual(checks["computed"]["coverage"]["ci_non_deploy_files"], [])
 
 
 if __name__ == "__main__":
