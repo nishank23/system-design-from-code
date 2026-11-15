@@ -55,5 +55,38 @@ class RangeAndTierTests(unittest.TestCase):
         self.assertIn("| `tiers` |", (SKILL / "references" / "pricing.md").read_text())
 
 
+class SpeedTests(unittest.TestCase):
+    def test_skill_records_stage_times(self):
+        skill = text(SKILL / "SKILL.md")
+        self.assertIn("Record when each stage starts and ends, in UTC, in `<out>/run.json`", skill)
+        self.assertIn('{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z"', skill)
+
+    def test_stage_1_runs_the_scan_first_and_treats_it_as_candidates(self):
+        skill = (SKILL / "SKILL.md").read_text()
+        stage = skill[skill.index("## 1. Read the code and infrastructure"):skill.index("## 2.")]
+        self.assertLess(stage.index("scripts/scan_repo.py <target> --out <out>"), stage.index("infra-review.md"))
+        self.assertIn("places to look, not findings", stage)
+        self.assertIn("read the code around each one and decide", stage)
+
+    def test_quick_mode_keeps_the_evidence_rules_and_offers_the_full_run(self):
+        skill, reporting = text(SKILL / "SKILL.md"), text(SKILL / "references" / "reporting.md")
+        self.assertIn("stages 1 to 3 only", skill)
+        self.assertIn("--mode quick", skill)
+        self.assertIn("Every rule on evidence, provenance and ranges still applies", skill)
+        self.assertIn("Quick run: no prices, no plan, infrastructure coverage not reviewed", reporting)
+        self.assertIn("one line offering the full run", reporting)
+
+    def test_price_fetcher_never_stands_in_for_a_price(self):
+        pricing = text(SKILL / "references" / "pricing.md")
+        self.assertIn("scripts/fetch_prices.py --provider aws", pricing)
+        self.assertIn("record that blocker and leave the price `null`", pricing)
+
+    def test_ci_workflows_are_read_only_when_they_build_or_deploy(self):
+        review = text(SKILL / "references" / "infra-review.md")
+        self.assertIn("only when it builds, deploys or sets runtime resources", review)
+        self.assertIn("`ci_non_deploy_files`", review)
+        self.assertIn("`ci-non-deploy`", review)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ Read when writing the final artifacts. Persist a report even when stages block; 
 
 In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
 
-Use the skill's scripts for every calculation, check and rendering step (`ingest_metrics.py`, `capacity_calc.py`, `check_prices.py`, `check_artifacts.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
+Use the skill's scripts for every calculation, check and rendering step (`scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
 
 ## REPORT.md
 
@@ -35,6 +35,10 @@ The checker reads the whole report for user numbers ("50,000 users", "5k active 
 
 Do not invent a safe-load number when limits are unknown.
 
+## Quick run
+
+A quick run (SKILL.md, "Quick mode") writes a short `REPORT.md`, about 400 words: the line "Quick run: no prices, no plan, infrastructure coverage not reviewed", then **For the owner**, the first failure with its break point (and range), each load input with its provenance, the break point of every modelled component, and the unknowns. The rules above on user numbers, ranges, provenance labels and the headline apply unchanged; so does every evidence rule. Do not state a coverage status, a cost or a plan step. `check_artifacts.py --mode quick` fails a report that does not say it is a quick run.
+
 ## Closing reply
 
 After the checks, run `python3 scripts/render_report.py <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order:
@@ -45,5 +49,7 @@ After the checks, run `python3 scripts/render_report.py <out>` to write `report.
 4. The paths to `REPORT.md` and `report.html`.
 
 No other prose.
+
+After a quick run, skip `render_report.py` and reply with items 1 to 3 (the status as "pass, quick mode" or "fail, quick mode" with the failure count), the path to `REPORT.md`, and one line offering the full run: live prices, an ordered plan with the cost of each step, and the infrastructure coverage review.
 
 Example: [examples/sample-run/REPORT.md](../examples/sample-run/REPORT.md).

@@ -79,6 +79,8 @@ Open your agent inside the project and ask in your own words:
 
 If you have real traffic data, give the agent a CSV or JSON export of request counts covering at least 24 hours. It uses the measured peak in place of a guess. Without data, it asks you one question or uses a named scenario and labels it as assumed.
 
+If you ask only what breaks first, or at how many users, you get a quick run: the capacity model and a short report, no prices and no plan, and an offer to do the full run.
+
 The skill only reads your project. Everything it writes goes into a new folder for that run, `.scale-plan/<UTC timestamp>/` (for example `.scale-plan/20261115T074400Z/`), so an earlier run is never overwritten:
 
 | File | What it is |
@@ -88,16 +90,19 @@ The skill only reads your project. Everything it writes goes into a new folder f
 | `model.json`, `capacity.json`, `plan.json` | The inputs and results of the calculation |
 | `prices.json`, `pages/` | Each price used, with a saved copy of the page it came from |
 | `architecture.md`, `deployment.json`, `infra-coverage.json` | What the agent found in the repo and which files it read |
-| `checks.json` | The result of the checks below |
+| `run.json` | When each stage started and ended |
+| `checks.json` | The result of the checks below, with how long each stage took |
 
 ## How the answer is checked
 
-An agent can write a confident report that is wrong. Five small scripts, all standard-library Python, limit how wrong it can be.
+An agent can write a confident report that is wrong. Seven small scripts, all standard-library Python, do the mechanical work and limit how wrong it can be.
 
 | Script | What it does |
 |---|---|
+| `scan_repo.py` | Lists the lines that look like capacity settings, so the agent knows where to start reading. It proposes; the agent still reads the code and decides. |
 | `capacity_calc.py` | Does all the arithmetic, so no number is worked out in the agent's head |
 | `ingest_metrics.py` | Turns a metrics export into a measured peak and average. It refuses an export shorter than 24 hours as a peak. |
+| `fetch_prices.py` | Downloads the official AWS bulk price feed and saves only the records asked for. If the download fails it says so and writes nothing. |
 | `check_prices.py` | Confirms each price appears on the saved copy of the page it is said to come from |
 | `check_artifacts.py` | Confirms each quoted line is in the file at the cited place, that the saved results match a fresh calculation, and that the report's headline matches those results |
 | `render_report.py` | Builds `report.html` from the result files only |
