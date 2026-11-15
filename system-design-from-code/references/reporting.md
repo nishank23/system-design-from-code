@@ -1,16 +1,50 @@
 # Report contract
 
-Read when writing the final artifacts. Persist a report even when stages block; never present planned checks as completed evidence.
+Read when writing the final artifacts. The default run ends in a decision card (`decision.md`); `REPORT.md`, `report.html`, prices and the plan are written only when the user asks for the full report or a costed plan. Persist what a run produced even when stages block; never present planned checks as completed evidence.
 
 ## Artifacts
 
-In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) write `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
+In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) a default run writes `model.json`, `capacity.json`, `decision.md` and, through the checker, `checks.json`. A full report also writes `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
 
-Use the skill's scripts for every calculation, check and rendering step (`scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
+Use the skill's scripts for every calculation, check and rendering step (`scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `compare_runs.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
+
+## Decision card
+
+`decision.md` holds one card: what to do about the first limit at the target load. Each card is at most 150 words, in exactly this shape:
+
+```markdown
+## Decision: change a setting
+
+- **Why:** app DB connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
+- **Change:** `app/db.py:6` `pool_size` from `10` to `25`
+- **Cost:** USD 0.00 per month
+- **Check first:** mean time a request holds a connection, from a load test of GET /items. Above 80 ms this change is not enough.
+- **Next limit after this:** Postgres max_connections at 1250 rps
+```
+
+**Decision** is one of `keep`, `change a setting`, `add capacity`, `measure first`, read from `capacity.json` at the model's `target`:
+
+| The card's component at the target | Decision |
+|---|---|
+| Every modelled component stays under the warn level, at the low end of every assumed range too | `keep` |
+| It is at or above the warn level, or fails | `change a setting` or `add capacity` |
+| It has an assumed input whose range spans the target: it fails at the low end and holds at the high end | `measure first`, and nothing else |
+| The baseline load is `assumed` or `unknown` | `measure first` is also allowed |
+
+- **Why:** name the component as `model.json` writes it and give its break point as `capacity_calc.py` prints it (`1000 rps`, or both ends of its range: `500 rps to 2000 rps`). Then one citation: the `path:line` and the quoted text there, each in backticks. The first card is about the first failure, or a component that can fail at the target.
+- **Change:** for `change a setting`, the `path:line`, the `setting`, its `old value` and the `new value`, each in backticks; the old value must be on that line. For `add capacity`, the exact resource to add (type, size, count). For `keep`, `none`.
+- **Cost:** per month. Write `unknown` unless it is 0 for a setting change, or an amount from a price in `prices.json` that `check_prices.py` verified; fetch that one price (stage 4) only when the user wants the cost.
+- **Check first:** one measurement, how to get it, and the result that would reverse the decision.
+- **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 scripts/capacity_calc.py model.json --plan next.json`. For `keep`, the first failure itself.
+- **Since last run:** only when an earlier run sits next to this one: the line `python3 scripts/compare_runs.py <out>` prints, copied as it is. It exits 1 when there is no earlier run; then leave the line out.
+
+Add up to two further cards, ranked, only for independent decisions about other components; never a second card for the same component, and never a further `keep`. State a number of users only when `baseline.users` supplies one.
+
+`check_artifacts.py` checks every card: the decision against `capacity.json`, the break point against the calculator, the quote against the cited lines, the old value against the cited line, the cost against the verified prices, the "Since last run" line against `compare_runs.py`, and the 150 words.
 
 ## REPORT.md
 
-Keep `REPORT.md` to about 3,000 words. Summarise in it and leave the detail in the JSON files, named where a reader needs them: every component row and evidence quote (`model.json`, `capacity.json`), every plan step's full state (`plan.json`), every price record (`prices.json`) and every discovered file (`infra-coverage.json`). Do not paste those files or tables of all their rows into the report.
+Written for the full report only. Keep `REPORT.md` to about 3,000 words. Summarise in it and leave the detail in the JSON files, named where a reader needs them: every component row and evidence quote (`model.json`, `capacity.json`), every plan step's full state (`plan.json`), every price record (`prices.json`) and every discovered file (`infra-coverage.json`). Do not paste those files or tables of all their rows into the report.
 
 Start with **For the owner**, before section 1: 3 to 5 plain sentences, no jargon, file paths or multipliers.
 
@@ -35,13 +69,11 @@ The checker reads the whole report for user numbers ("50,000 users", "5k active 
 
 Do not invent a safe-load number when limits are unknown.
 
-## Quick run
-
-A quick run (SKILL.md, "Quick mode") writes a short `REPORT.md`, about 400 words: the line "Quick run: no prices, no plan, infrastructure coverage not reviewed", then **For the owner**, the first failure with its break point (and range), each load input with its provenance, the break point of every modelled component, and the unknowns. The rules above on user numbers, ranges, provenance labels and the headline apply unchanged; so does every evidence rule. Do not state a coverage status, a cost or a plan step. `check_artifacts.py --mode quick` fails a report that does not say it is a quick run.
-
 ## Closing reply
 
-After the checks, run `python3 scripts/render_report.py <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order:
+**Default run.** Reply in chat with the card or cards exactly as `decision.md` holds them, then one line: the checker status from `checks.json` (`pass`, or `fail` with the failure count) and an offer of the full report (live prices, an ordered plan with the cost of each step, the infrastructure coverage review). No other prose.
+
+**Full report.** After the checks, run `python3 scripts/render_report.py <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order, after the card:
 
 1. The **For the owner** sentences, copied from `REPORT.md`.
 2. A table of the three lowest break points from `capacity.json`: component, absolute break point with unit (the low to high range when the row has `break_range`), provenance label. Fewer rows when fewer components have one; unknown stays "unknown".
@@ -49,7 +81,5 @@ After the checks, run `python3 scripts/render_report.py <out>` to write `report.
 4. The paths to `REPORT.md` and `report.html`.
 
 No other prose.
-
-After a quick run, skip `render_report.py` and reply with items 1 to 3 (the status as "pass, quick mode" or "fail, quick mode" with the failure count), the path to `REPORT.md`, and one line offering the full run: live prices, an ordered plan with the cost of each step, and the infrastructure coverage review.
 
 Example: [examples/sample-run/REPORT.md](../examples/sample-run/REPORT.md).

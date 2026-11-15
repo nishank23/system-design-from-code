@@ -1,12 +1,26 @@
 # system-design-from-code
 
-A skill for coding agents (Claude Code, Codex, OpenCode). Point it at a project you already have and ask what breaks first when traffic grows. It reads the code and the infrastructure files, works out the load at which each part runs out, and writes a plan with a monthly cost for each fix.
+A skill for coding agents (Claude Code, Codex, OpenCode). Point it at a project you already have and ask what breaks first when traffic grows. It reads the code and the infrastructure files, works out the load at which each part runs out, and answers with one decision: keep it as it is, change a setting, add capacity, or measure something first. Ask for the full report and it adds a plan with a monthly cost for each fix.
 
 Every number in the answer points at the line of code it came from, and the sums are done by a script, so you can check them.
 
 ## What a run looks like
 
-One of the test projects in this repo is a small API. Its `Dockerfile` starts 4 gunicorn workers, and `app/db.py` gives each worker a pool of 10 database connections. Asked what breaks first at 10x and 100x, the skill produces this:
+One of the test projects in this repo is a small API. Its `Dockerfile` starts 4 gunicorn workers, and `app/db.py` gives each worker a pool of 10 database connections. Asked whether it copes with 100 times today's load, the skill answers with a decision card:
+
+```markdown
+## Decision: change a setting
+
+- **Why:** app DB connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
+- **Change:** `app/db.py:6` `pool_size` from `10` to `25`
+- **Cost:** USD 0.00 per month
+- **Check first:** mean time a request holds a connection, from a load test of GET /items. Above 80 ms this change is not enough.
+- **Next limit after this:** Postgres max_connections at 1250 rps
+```
+
+A card is at most 150 words. The decision is `keep` when every part stays under the warn level at the target, and `measure first` when a number the skill had to assume decides the outcome. On a second run the card adds one line saying what changed since the last one and which source lines explain it.
+
+Ask for the full report and you also get the calculation behind the card:
 
 ```text
 | Component | Type | Limit | 1x | 10x | 100x | Breaks at (absolute / multiplier) |
@@ -75,27 +89,36 @@ cp -R system-design-from-code <project>/.opencode/skills/
 
 Open your agent inside the project and ask in your own words:
 
-> What breaks first at 10x and 100x our load? Give me a step-by-step scaling plan with the monthly AWS cost of each step. Don't modify the code.
+> Will this cope with 10x our load? Don't modify the code.
+
+That gets you a decision card. For the report, the prices and the plan, ask for them:
+
+> What breaks first at 10x and 100x our load? Give me the full report with a step-by-step scaling plan and the monthly AWS cost of each step. Don't modify the code.
 
 If you have real traffic data, give the agent a CSV or JSON export of request counts covering at least 24 hours. It uses the measured peak in place of a guess. Without data, it asks you one question or uses a named scenario and labels it as assumed.
-
-If you ask only what breaks first, or at how many users, you get a quick run: the capacity model and a short report, no prices and no plan, and an offer to do the full run.
 
 The skill only reads your project. Everything it writes goes into a new folder for that run, `.scale-plan/<UTC timestamp>/` (for example `.scale-plan/20261115T074400Z/`), so an earlier run is never overwritten:
 
 | File | What it is |
 |---|---|
-| `REPORT.md` | The full report. It opens with a few plain sentences for a non-technical reader. |
-| `report.html` | The same numbers on one page, with a bar per component. Made to be sent to a client. |
-| `model.json`, `capacity.json`, `plan.json` | The inputs and results of the calculation |
-| `prices.json`, `pages/` | Each price used, with a saved copy of the page it came from |
-| `architecture.md`, `deployment.json`, `infra-coverage.json` | What the agent found in the repo and which files it read |
+| `decision.md` | The decision card |
+| `model.json`, `capacity.json` | The inputs and results of the calculation |
 | `run.json` | When each stage started and ended |
 | `checks.json` | The result of the checks below, with how long each stage took |
 
+The full report adds:
+
+| File | What it is |
+|---|---|
+| `REPORT.md` | The full report. It opens with a few plain sentences for a non-technical reader. |
+| `report.html` | The same numbers on one page, with a bar per component. Made to be sent to a client. |
+| `plan.json` | The ordered plan, rechecked by the calculator after every step |
+| `prices.json`, `pages/` | Each price used, with a saved copy of the page it came from |
+| `architecture.md`, `deployment.json`, `infra-coverage.json` | What the agent found in the repo and which files it read |
+
 ## How the answer is checked
 
-An agent can write a confident report that is wrong. Seven small scripts, all standard-library Python, do the mechanical work and limit how wrong it can be.
+An agent can write a confident answer that is wrong. Eight small scripts, all standard-library Python, do the mechanical work and limit how wrong it can be.
 
 | Script | What it does |
 |---|---|
@@ -104,7 +127,8 @@ An agent can write a confident report that is wrong. Seven small scripts, all st
 | `ingest_metrics.py` | Turns a metrics export into a measured peak and average. It refuses an export shorter than 24 hours as a peak. |
 | `fetch_prices.py` | Downloads the official AWS bulk price feed and saves only the records asked for. If the download fails it says so and writes nothing. |
 | `check_prices.py` | Confirms each price appears on the saved copy of the page it is said to come from |
-| `check_artifacts.py` | Confirms each quoted line is in the file at the cited place, that the saved results match a fresh calculation, and that the report's headline matches those results |
+| `check_artifacts.py` | Confirms each quoted line is in the file at the cited place, that the saved results match a fresh calculation, and that the card and the report say what those results say: the decision, the break point, the old value of a setting to change |
+| `compare_runs.py` | Says what changed between two runs (first failure, break point, cost) and which cited source lines explain it |
 | `render_report.py` | Builds `report.html` from the result files only |
 
 You can rerun the checks on a finished run:

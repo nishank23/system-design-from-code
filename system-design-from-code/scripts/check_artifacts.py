@@ -2,15 +2,18 @@
 """Check analysis artifacts against the source tree before reporting.
 
 Usage:
-  check_artifacts.py --repo SOURCE_ROOT --out OUTPUT_DIR [--since ISO_TIME] [--mode full|quick]
+  check_artifacts.py --repo SOURCE_ROOT --out OUTPUT_DIR [--since ISO_TIME] [--mode full|card|quick]
 
 Reads model.json, capacity.json, plan.json, deployment.json, infra-coverage.json,
-prices.json, REPORT.md and architecture.md from OUTPUT_DIR. Writes OUTPUT_DIR/checks.json
-({"status", "mode", "failures", "computed"}), rewrites infra-coverage.json "status"
-with the computed coverage status, and prints one line per failure.
---mode quick is for a run that stops after the capacity model: model.json, capacity.json and
-REPORT.md are required, the report must say it is a quick run, and plan.json, prices.json,
-deployment.json, infra-coverage.json and architecture.md are checked only when present.
+prices.json, REPORT.md, architecture.md and decision.md from OUTPUT_DIR. Writes
+OUTPUT_DIR/checks.json ({"status", "mode", "failures", "computed"}), rewrites
+infra-coverage.json "status" with the computed coverage status, and prints one line per failure.
+--mode card is the default run, which ends in a decision card: model.json, capacity.json and
+decision.md are required, and every other artifact is checked only when present. Each card in
+decision.md is checked against the calculator and the source: its decision type, the break point
+it states, its quoted citation, the old value of a setting it changes, and its length.
+--mode quick is the older short-report run: model.json, capacity.json and a REPORT.md that says
+it is a quick run. In --mode full, decision.md is checked when present.
 When OUTPUT_DIR has a run.json with a UTC start and end per stage, checks.json reports
 each stage's duration under computed.timings.
 OUTPUT_DIR is one run directory (.scale-plan/<UTC timestamp>/). Given a folder that holds
@@ -29,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
 import check_prices  # noqa: E402
+import compare_runs  # noqa: E402
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".next",
              "target", ".terraform", ".tox", ".mypy_cache", ".pytest_cache", "vendor"}
@@ -57,7 +61,7 @@ RUNTIME_NAME = re.compile(r"gunicorn(?:[._-]?conf(?:ig)?)?\.py|gunicorn\.conf|uw
 # Committed samples of an environment file hold settings, not secrets; every other .env* file is never read.
 ENV_SAMPLE = re.compile(r"\.env.*\.(?:sample|example)")
 ARTIFACTS = ("model.json", "capacity.json", "plan.json", "deployment.json", "infra-coverage.json",
-             "prices.json", "REPORT.md", "architecture.md")
+             "prices.json", "REPORT.md", "architecture.md", "decision.md")
 RUN_NAME = re.compile(r"\d{8}T\d{6}Z")  # a run directory named by its UTC start time, as in 20261115T074400Z
 RUNTIME_SETTING = re.compile(r"timeoutSeconds|maxInstances|minInstances|new\s+(?:cdk\.)?Stack|aws_cdk|"
                              r"pulumi\.|max_connections|pool_size|connectionLimit")
@@ -76,6 +80,16 @@ CI_DEPLOY = re.compile(
     r"ssh|scp|rsync|replicas|autoscal\w*)\b"
     r"|--(?:memory|cpus?|concurrency|(?:max|min)-instances)\b"
     r"|^\s*environment:|\bsam\s+(?:deploy|build|package)|\baz\s+\w", re.I | re.M)
+# decision.md: one to three cards, each "## Decision: <type>" followed by labelled lines.
+DECISIONS = ("keep", "change a setting", "add capacity", "measure first")
+CARD_FIELDS = ("Why", "Change", "Cost", "Check first", "Next limit after this", "Since last run")
+MAX_CARD_WORDS = 150
+MAX_CARDS = 3
+CARD_HEADING = re.compile(r"^\s*#{1,6}\s*\**\s*Decision\s*\**\s*:\s*\**\s*(.*?)[\s*.]*$", re.I)
+CARD_FIELD = re.compile(r"^\s*(?:[-*]\s+)?\**\s*(" + "|".join(CARD_FIELDS) + r")\s*\**\s*:\s*\**\s*(.*)$", re.I)
+CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+NOTHING = re.compile(r"^\W*(?:none|no change|nothing|n/a)\b", re.I)
+BREAK_UNIT = {"concurrency": "arrivals/s", "memory": "arrivals/s", "storage": "GB"}  # others: the load unit
 QUICK_RUN = re.compile(r"\bquick\s+(?:run|mode)\b", re.I)
 CITATION = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 MIN_QUOTE_CHARS = 8  # non-space characters; a shorter quote matches almost any line
@@ -83,7 +97,7 @@ MAX_CITED_LINES = 40  # a wider range cites a block, not the lines that set the 
 PROVENANCE = ("measured", "user-provided", "documented", "assumed", "unknown")
 # A line claiming observed traffic needs one of these words unless an input is measured.
 TRAFFIC_CLAIM = re.compile(r"\bmeasured\b|\bcurrent (?:load|traffic)\b|\bobserved (?:peak|traffic)\b", re.I)
-QUALIFIER = re.compile(r"\b(?:not|no|without|assumed|scenario|unknown|if)\b|\bun-?(?:measured|verified|known|observed|confirmed|available)\b|n't\b", re.I)
+QUALIFIER = re.compile(r"\b(?:not|no|without|assumed|scenario|unknown|if|until|once)\b|\bun-?(?:measured|verified|known|observed|confirmed|available)\b|n't\b", re.I)
 COVERAGE_CLAIM = re.compile(r"coverage\W{0,3}(?:status\W{0,3})?complete|complete (?:infrastructure )?coverage|"
                             r"all infrastructure (?:files )?(?:were |was |is )?(?:fully )?read", re.I)
 
@@ -357,7 +371,7 @@ def module_sources(text):
             yield match
 
 
-def check_coverage(repo, out, coverage, report, quick=False):
+def check_coverage(repo, out, coverage, report, light=False):
     discovered, refs = discover_infra(repo, out)
     known = coverage if isinstance(coverage, dict) else {}  # main() records a non-object file as a failure
     listed = {f.get("path"): f for f in known.get("files", []) if isinstance(f, dict)}
@@ -373,7 +387,7 @@ def check_coverage(repo, out, coverage, report, quick=False):
                 "unread_files": unread, "ci_non_deploy_files": skipped, "external_references": refs,
                 "note": "read_status is self-reported; the checker verifies listing, not reading"}
     failures = []
-    if coverage is None and quick:  # a quick run does not review infrastructure coverage
+    if coverage is None and light:  # a card or quick run does not review infrastructure coverage
         computed["status"] = status = "not reviewed"
     elif coverage is None:
         failures.append("infra-coverage.json is missing")
@@ -385,7 +399,7 @@ def check_coverage(repo, out, coverage, report, quick=False):
     for n, line in enumerate(report.splitlines(), 1):
         if status != "complete" and COVERAGE_CLAIM.search(line):
             failures.append(f"REPORT.md:{n} claims complete infrastructure coverage; computed status is {status}")
-    if report and not (quick and coverage is None) \
+    if report and not (light and coverage is None) \
             and not any("coverage" in l.lower() and status in l.lower() for l in report.splitlines()):
         failures.append(f"REPORT.md does not state the computed coverage status '{status}'")
     return failures, computed
@@ -509,19 +523,20 @@ def model_user_counts(results):
     return counts
 
 
-def check_report(model, plan, report, fresh):
+def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
     """REPORT.md names the first failure and its break point as the calculator gives them (the low and high
     of its range when an assumed input drives it), and states a number of users only when baseline.users
-    supplies one."""
+    supplies one. For decision.md (headline=False) only the user numbers are checked here: check_card checks
+    what each card states, and a card need not give a user count."""
     if not report:
         return []
     failures = []
     plain = re.sub(r"[*`]", "", report)  # Markdown emphasis around a name or number
     first = fresh[0]["first_failure"] if fresh else {}
-    if first.get("component"):
+    if first.get("component") and headline:
         name = squash(first["component"])
         if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", squash(plain), re.I):
-            failures.append(f"REPORT.md does not name the first modeled failure '{name}'")
+            failures.append(f"{where} does not name the first modeled failure '{name}'")
         def printed(value):
             point = capacity_calc.fmt_point(value, first["break_load_unit"])
             return re.search(rf"(?<![\w.,]){re.escape(point)}(?!\w)", squash(plain), re.I)
@@ -529,15 +544,15 @@ def check_report(model, plan, report, fresh):
         span = first.get("break_load_range") or {}
         if span.get("low") != span.get("high"):  # an assumed input drives it: the range is the headline
             if not all(printed(end) for end in (span["low"], span["high"]) if end is not None):
-                failures.append("REPORT.md does not state the first failure's break point as the range capacity_calc.py "
+                failures.append(f"{where} does not state the first failure's break point as the range capacity_calc.py "
                                 f"prints: '{capacity_calc.fmt_range(span, first['break_load_unit'])}'")
         elif not printed(first["break_load"]):
-            failures.append("REPORT.md does not state the first failure's break point as capacity_calc.py "
+            failures.append(f"{where} does not state the first failure's break point as capacity_calc.py "
                             f"prints it: '{capacity_calc.fmt_point(first['break_load'], first['break_load_unit'])}'")
     baseline = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
     stated = [(n, match) for n, line in enumerate(plain.splitlines(), 1) for match in USER_COUNT.finditer(line)]
     if "users" not in baseline:
-        return failures + [f"REPORT.md:{n} states a number of users ('{squash(match.group(0))}') but model.json "
+        return failures + [f"{where}:{n} states a number of users ('{squash(match.group(0))}') but model.json "
                            "has no baseline.users" for n, match in stated]
     if not fresh:
         return failures
@@ -553,12 +568,206 @@ def check_report(model, plan, report, fresh):
         named = named or (at_break is not None and any(rounds_to(end, match.group(1), value) for end in ends))
         if not any(rounds_to(count, match.group(1), value) for count in counts):
             limit = "undefined" if at_break is None else f"{at_break:,.0f}"
-            failures.append(f"REPORT.md:{n} states '{squash(match.group(0))}', which does not match "
+            failures.append(f"{where}:{n} states '{squash(match.group(0))}', which does not match "
                             f"first_failure.break_users ({limit}) or another user count in the model")
-    if at_break is not None and not named:
-        failures.append(f"REPORT.md does not state the first modeled failure in active users: about {at_break:,.0f} "
+    if at_break is not None and not named and headline:
+        failures.append(f"{where} does not state the first modeled failure in active users: about {at_break:,.0f} "
                         "(first_failure.break_users)")
     return failures
+
+
+def parse_cards(text):
+    """(cards, stray lines) of a decision.md. A card is {"decision", "fields": {label: text}, "text"}; a stray
+    line is text before the first card other than a heading."""
+    cards, stray, card, field = [], [], None, None
+    for line in text.splitlines():
+        heading = CARD_HEADING.match(line)
+        if heading:
+            card, field = {"decision": squash(heading.group(1)).lower(), "fields": {}, "text": line}, None
+            cards.append(card)
+        elif card is None:
+            if line.strip() and not line.lstrip().startswith("#"):
+                stray.append(line.strip())
+        elif not re.fullmatch(r"\s*[-*_]{3,}\s*", line):  # a rule between cards is not part of either
+            card["text"] += "\n" + line
+            match = CARD_FIELD.match(line)
+            if match:
+                field = next(f for f in CARD_FIELDS if f.lower() == match.group(1).lower())
+                card["fields"][field] = match.group(2).strip()
+            elif field and line.strip():
+                card["fields"][field] += " " + line.strip()
+    return cards, stray
+
+
+def target_rows(model, end=None):
+    """Component rows at model.json's target, by name; None without a target. With end "low" or "high", every
+    ranged input is at the value that breaks earliest or latest."""
+    if end:
+        model = {**model, "components": [capacity_calc._variant(c, end) for c in model["components"]]}
+    target = capacity_calc.analyze(model)["target"]
+    return None if target is None else {c["name"]: c for c in target["components"]}
+
+
+def decision_for(name, rows, baseline_status):
+    """(decision types the calculator supports for one component at the target, why)."""
+    at, low, high = rows[None][name], rows["low"][name], rows["high"][name]
+    if high["status"] == "fail":
+        allowed, why = {"change a setting", "add capacity"}, f"is at {high['utilization']:.0%} of its limit at the " \
+            "target" + (" even at the high end of its range" if high is not at and "break_range" in at else "")
+    elif low["status"] == "fail":
+        allowed, why = {"measure first"}, "has an assumed input whose range spans the target: it fails at the low " \
+            "end and holds at the high end"
+    elif at["status"] == "ok":
+        allowed, why = {"keep"}, f"stays under the warn level at the target ({at['utilization']:.0%} of its limit)"
+    else:
+        allowed, why = {"change a setting", "add capacity"}, \
+            f"is at {at['utilization']:.0%} of its limit at the target, at or above the warn level"
+    if baseline_status in ("assumed", "unknown"):
+        allowed = allowed | {"measure first"}  # the load itself is a guess: measuring it first is always sound
+    return allowed, why
+
+
+def stated(text, point):
+    """True when text states a break point exactly as capacity_calc.py prints it."""
+    return bool(re.search(rf"(?<![\w.,]){re.escape(point)}(?!\w)", squash(text), re.I))
+
+
+def break_points(component, base):
+    """The ways a card may state one component's break point, each a list of strings that must all appear: in
+    the load unit (as first_failure prints it) or in the component's own unit (as its row prints it). A
+    component with ranged inputs gives the low and high ends."""
+    def ends(fn, unit):
+        span = capacity_calc._spread(component, fn)
+        values = [span["low"], span["high"]] if span["low"] != span["high"] else [span["value"]]
+        return [capacity_calc.fmt_point(v, unit) for v in values if v is not None]
+    own = BREAK_UNIT.get(component["type"], base["load_unit"])
+    return [ends(lambda c: capacity_calc._rank(c, base), base["load_unit"]),
+            ends(lambda c: capacity_calc.break_point(c, base), own)]
+
+
+def check_card(repo, out, model, text, fresh, priced):
+    """decision.md against the calculator and the source: each card's decision type, the break point it states,
+    its quoted citation, the old value of the setting it changes, its fields and its length."""
+    where = "decision.md"
+    cards, stray = parse_cards(text)
+    failures = [f"{where} has text outside a card: '{stray[0][:60]}'"] if stray else []
+    if not cards:
+        return failures + [f"{where} has no card; start one with '## Decision: ' and one of: {', '.join(DECISIONS)}"], {}
+    if len(cards) > MAX_CARDS:
+        failures.append(f"{where} has {len(cards)} cards; at most {MAX_CARDS} (one decision, up to two further)")
+    computed = {"cards": [], "previous_run": None}
+    try:
+        normal = json.loads(json.dumps(model))
+        capacity_calc.validate_model(normal)
+        rows = {end: target_rows(normal, end) for end in (None, "low", "high")}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        normal, rows = None, None  # the rejected model is reported by the capacity checks
+    if rows and rows[None] is None:
+        failures.append("model.json has no target; a decision card needs the load the decision is for")
+    components = {c["name"]: c for c in normal["components"]} if normal else {}
+    base = normal["baseline"] if normal else {}
+    first = fresh[0]["first_failure"].get("component") if fresh else None
+    judged = bool(rows and rows[None])
+    urgent = {first} | ({n for n, row in rows["low"].items() if row["status"] == "fail"} if judged else set())
+    subjects = []
+    for n, card in enumerate(cards[:MAX_CARDS], 1):
+        at, fields, decision = f"{where} card {n}", card["fields"], card["decision"]
+        words = sum(1 for word in card["text"].split() if re.search(r"\w", word))
+        if words > MAX_CARD_WORDS:
+            failures.append(f"{at} has {words} words; at most {MAX_CARD_WORDS}")
+        if decision not in DECISIONS:
+            failures.append(f"{at} decision '{decision}' is not one of: {', '.join(DECISIONS)}")
+        for label in CARD_FIELDS[:-1]:
+            if not fields.get(label):
+                failures.append(f"{at} has no '{label}' line")
+        why = re.sub(r"[*`]", "", fields.get("Why", ""))
+        named = sorted((squash(why).lower().find(squash(name).lower()), name) for name in components
+                       if re.search(rf"(?<!\w){re.escape(squash(name))}(?!\w)", squash(why), re.I))
+        subject = named[0][1] if named else None
+        computed["cards"].append({"decision": decision, "component": subject, "words": words})
+        if components and subject is None:
+            failures.append(f"{at} Why does not name a modelled component as model.json writes it")
+        elif subject:
+            # The number: the component's break point, or both ends of its range, as the calculator prints them.
+            options = break_points(components[subject], base)
+            if any(options) and not any(option and all(stated(why, point) for point in option) for option in options):
+                failures.append(f"{at} Why does not state the break point of '{subject}' as capacity_calc.py prints "
+                                f"it: '{' to '.join(options[0] or options[1])}'")
+            if subject in subjects:
+                failures.append(f"{at} is about '{subject}' again; further cards are for independent decisions")
+            subjects.append(subject)
+            if n == 1 and first and subject not in urgent:
+                failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' "
+                                "or a component that can fail at the target")
+        if subject and judged and decision in DECISIONS:
+            allowed, reason = decision_for(subject, rows, base.get("status"))
+            over = [f"{name} at {row['utilization']:.0%}" for name, row in rows[None].items() if row["status"] != "ok"]
+            risky = [name for name, row in rows["low"].items() if row["status"] == "fail"]
+            if decision == "keep" and n > 1:
+                failures.append(f"{at} decision 'keep' belongs on the first card only")
+            elif decision == "keep" and (over or risky):
+                failures.append(f"{at} decision 'keep' does not match capacity.json: every modelled component must "
+                                "stay under the warn level at the target, and " + (
+                                    ", ".join(over) + " of its limit" if over else
+                                    f"{', '.join(risky)} can fail there at the low end of an assumed input"))
+            elif decision not in allowed:
+                failures.append(f"{at} decision '{decision}' does not match capacity.json: '{subject}' {reason}; "
+                                f"the decision is {' or '.join(sorted(allowed))}")
+        # The citation: `path:line` then the quoted text, each in backticks, checked like model evidence.
+        spans = [span.strip() for _, span in CODE_SPAN.findall(fields.get("Why", ""))]
+        cite = next((i for i, span in enumerate(spans[:-1]) if CITATION.match(span)), None)
+        if fields.get("Why") and cite is None:
+            failures.append(f"{at} Why needs one citation: `path:line` and then the quoted text, each in backticks")
+        elif cite is not None:
+            error = evidence_error(repo, {"cite": spans[cite], "quote": spans[cite + 1]})
+            if error:
+                failures.append(f"{at} Why: {error}")
+        change = fields.get("Change", "")
+        if decision == "change a setting" and change:
+            parts = [span.strip() for _, span in CODE_SPAN.findall(change)]
+            if len(parts) < 4 or not CITATION.match(parts[0]):
+                failures.append(f"{at} Change needs `path:line`, the `setting`, its `old value` and the `new value`, "
+                                "each in backticks")
+            else:
+                (path, name, old, new), (error, line) = parts[:4], cited_text(repo, parts[0])
+                if error:
+                    failures.append(f"{at} Change: {error}")
+                elif name not in line or not re.search(rf"(?<![\w.]){re.escape(old)}(?![\w.])", line):
+                    failures.append(f"{at} Change: '{name}' with the old value '{old}' is not on {path}")
+                if old == new:
+                    failures.append(f"{at} Change: the new value is the old value")
+        elif decision == "add capacity" and NOTHING.match(change):
+            failures.append(f"{at} Change must name the exact resource to add")
+        elif decision == "keep" and change and not NOTHING.match(change):
+            failures.append(f"{at} decision 'keep' changes nothing; Change must be 'none'")
+        cost = fields.get("Cost", "")
+        amounts = [float(a.replace(",", "")) for a in re.findall(r"\d[\d,]*(?:\.\d+)?", cost)]
+        if cost and not amounts and "unknown" not in cost.lower():
+            failures.append(f"{at} Cost must be a monthly amount or 'unknown'")
+        elif any(amounts) and not priced:
+            failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; "
+                            "write 'unknown'")
+        if fields.get("Check first") and NOTHING.match(fields["Check first"]):
+            failures.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
+        after = re.sub(r"[*`]", "", fields.get("Next limit after this", ""))
+        if after and components and not NOTHING.match(after) and "unknown" not in after.lower() \
+                and not any(re.search(rf"(?<!\w){re.escape(squash(name))}(?!\w)", squash(after), re.I)
+                            for name in components):
+            failures.append(f"{at} Next limit after this must name a modelled component, or say none or unknown")
+    # One line about the previous run, as compare_runs.py prints it, when there is one.
+    since = re.sub(r"[*`]", "", cards[0]["fields"].get("Since last run", ""))
+    previous = compare_runs.previous_run(out)
+    try:
+        line = compare_runs.compare(previous, out)["since_last_run"] if previous else None
+    except (OSError, ValueError):
+        line = None
+    if previous and line:
+        computed["previous_run"] = str(previous)
+        if squash(line.split(":", 1)[1]).rstrip(".").lower() not in squash(since).lower():
+            failures.append(f"{where} card 1 needs the line compare_runs.py prints for the previous run: '{line}'")
+    elif since:
+        failures.append(f"{where} card 1 has a 'Since last run' line but there is no previous run next to this one")
+    return failures, computed
 
 
 def check_contention(model, where="model.json"):
@@ -644,10 +853,11 @@ def main(argv=None):
     ap.add_argument("--repo", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--since", help="ISO time the analysis started; omit to skip price freshness")
-    ap.add_argument("--mode", choices=("full", "quick"), default="full",
-                    help="quick: a run that stops after the capacity model; artifacts it omits are not required")
+    ap.add_argument("--mode", choices=("full", "card", "quick"), default="full",
+                    help="card: the default run, ending in decision.md; quick: the older short-report run. "
+                         "Artifacts those runs omit are not required")
     args = ap.parse_args(argv)
-    quick = args.mode == "quick"
+    quick, light = args.mode == "quick", args.mode != "full"
     repo, out = Path(args.repo).resolve(), Path(args.out).resolve()
     try:
         if not repo.is_dir() or not out.is_dir():
@@ -660,25 +870,26 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2
-    needed = ("model.json", "REPORT.md", "capacity.json") if quick else \
-        ("model.json", "plan.json", "REPORT.md", "architecture.md", "prices.json", "capacity.json")
+    needed = {"quick": ("model.json", "REPORT.md", "capacity.json"),
+              "card": ("model.json", "capacity.json", "decision.md")}.get(
+        args.mode, ("model.json", "plan.json", "REPORT.md", "architecture.md", "prices.json", "capacity.json"))
     failures = [f"{n} is missing" for n in needed if art[n] is None]
     failures += [f"{n} must be a JSON object" for n in ("model.json", "plan.json", "deployment.json",
                                                          "infra-coverage.json", "prices.json", "capacity.json")
                  if art[n] is not None and not isinstance(art[n], dict)]
     model = art["model.json"] if isinstance(art["model.json"], dict) else {}
     plan = art["plan.json"] if isinstance(art["plan.json"], dict) else {}
-    docs = {n: art[n] for n in ("REPORT.md", "architecture.md") if art[n]}
+    docs = {n: art[n] for n in ("REPORT.md", "architecture.md", "decision.md") if art[n]}
     failures += check_citations(repo, model)
     failures += check_traffic(repo, model, docs)
     failures += check_steps(repo, plan)
-    if not (quick and art["deployment.json"] is None):
+    if not (light and art["deployment.json"] is None):
         failures += check_deployment(repo, out, art["deployment.json"], plan, model)
     coverage_failures, computed_coverage = check_coverage(repo, out, art["infra-coverage.json"],
-                                                          art["REPORT.md"] or "", quick)
+                                                          art["REPORT.md"] or "", light)
     failures += coverage_failures
-    if quick and art["plan.json"] is None:
-        computed_plan = {"skipped": "quick mode"}
+    if light and art["plan.json"] is None:
+        computed_plan = {"skipped": f"{args.mode} mode"}
         try:  # with no plan to check, the model is still run through the calculator
             capacity_calc.analyze(model)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -687,8 +898,8 @@ def main(argv=None):
         plan_failures, computed_plan = check_plan(model, plan)
         failures += plan_failures
     failures += check_contention(model)
-    if quick and art["prices.json"] is None:
-        computed_prices = {"skipped": "quick mode"}
+    if light and art["prices.json"] is None:
+        computed_prices = {"skipped": f"{args.mode} mode"}
     else:
         cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
         failures += cost_failures
@@ -697,8 +908,13 @@ def main(argv=None):
     fresh = fresh_capacity(model, art["prices.json"])
     failures += check_capacity(art["capacity.json"], fresh)
     failures += check_report(model, plan, art["REPORT.md"], fresh)
-    result = {"status": "fail" if failures else "pass", "mode": args.mode, "failures": failures,
-              "computed": {"coverage": computed_coverage, "plan": computed_plan, "prices": computed_prices}}
+    computed = {"coverage": computed_coverage, "plan": computed_plan, "prices": computed_prices}
+    if art["decision.md"]:
+        entries = art["prices.json"].get("entries") if isinstance(art["prices.json"], dict) else None
+        priced = isinstance(entries, list) and len(entries) > len(computed_prices.get("unverified", entries))
+        card_failures, computed["decision"] = check_card(repo, out, model, art["decision.md"], fresh, priced)
+        failures += card_failures + check_report(model, plan, art["decision.md"], fresh, "decision.md", headline=False)
+    result = {"status": "fail" if failures else "pass", "mode": args.mode, "failures": failures, "computed": computed}
     try:
         run = load(out, "run.json")
     except (OSError, ValueError):
@@ -712,7 +928,8 @@ def main(argv=None):
     for failure in failures:
         print(f"FAIL {failure}")
     print(f"checks: {result['status']} ({len(failures)} failures); "
-          + ("mode: quick (no prices, no plan); " if quick else "")
+          + ({"quick": "mode: quick (no prices, no plan); ", "card": "mode: card (no report, prices or plan); "}
+             .get(args.mode, ""))
           + f"coverage: {computed_coverage['status']} (read_status is self-reported)")
     return 1 if failures else 0
 

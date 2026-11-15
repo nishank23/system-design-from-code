@@ -68,13 +68,50 @@ class SpeedTests(unittest.TestCase):
         self.assertIn("places to look, not findings", stage)
         self.assertIn("read the code around each one and decide", stage)
 
-    def test_quick_mode_keeps_the_evidence_rules_and_offers_the_full_run(self):
+    def test_default_run_is_a_decision_card_and_the_report_is_on_request(self):
         skill, reporting = text(SKILL / "SKILL.md"), text(SKILL / "references" / "reporting.md")
-        self.assertIn("stages 1 to 3 only", skill)
-        self.assertIn("--mode quick", skill)
+        self.assertIn("Unless the user asks for the full report or a costed plan, run stages 1 to 3 only and answer "
+                      "with a decision card", skill)
+        self.assertIn("--mode card", skill)
         self.assertIn("Every rule on evidence, provenance and ranges still applies", skill)
-        self.assertIn("Quick run: no prices, no plan, infrastructure coverage not reviewed", reporting)
-        self.assertIn("one line offering the full run", reporting)
+        self.assertIn("scripts/compare_runs.py <out>", skill)
+        for heading in ("## 4. Fetch live prices (full report only)", "## Report (full report only)",
+                        "## 5. Produce an ordered plan with cost per step (full report only)"):
+            self.assertIn(heading, skill)
+        self.assertIn("written only when the user asks for the full report or a costed plan", reporting)
+        self.assertIn("an offer of the full report", reporting)
+
+    def test_card_rules_match_the_checker(self):
+        import check_artifacts
+        reporting = text(SKILL / "references" / "reporting.md")
+        self.assertIn(f"Each card is at most {check_artifacts.MAX_CARD_WORDS} words", reporting)
+        for decision in check_artifacts.DECISIONS:
+            self.assertIn(f"`{decision}`", reporting)
+        for label in check_artifacts.CARD_FIELDS:
+            self.assertIn(f"- **{label}:**", reporting)
+        self.assertIn("has an assumed input whose range spans the target", reporting)
+        self.assertIn("Every modelled component stays under the warn level", reporting)
+
+    def test_card_example_in_the_document_passes_the_checker(self):
+        import json
+        import shutil
+        import tempfile
+        from pathlib import Path
+        import check_artifacts
+        raw = (SKILL / "references" / "reporting.md").read_text()
+        example = raw[raw.index("```markdown\n") + len("```markdown\n"):]
+        example = example[:example.index("```")]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            shutil.copytree(support.FIXTURES / "docker_postgres" / "artifacts", out)
+            support.edit_json(out / "model.json", lambda m: m.update(target="100x"))
+            support.refresh_capacity(out)
+            (out / "decision.md").write_text(example)
+            repo = support.FIXTURES / "docker_postgres" / "repo"
+            code, _, _ = support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out), "--mode", "card",
+                                                                  "--since", support.SINCE])
+            self.assertEqual(json.loads((out / "checks.json").read_text())["failures"], [])
+            self.assertEqual(code, 0)
 
     def test_price_fetcher_never_stands_in_for_a_price(self):
         pricing = text(SKILL / "references" / "pricing.md")

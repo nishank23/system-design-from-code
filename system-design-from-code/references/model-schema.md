@@ -38,6 +38,8 @@ Read when writing `model.json` or `plan.json`.
 
 **Baseline.** Set `status` and `source`. `status`: `measured`, `user-provided`, `documented`, `assumed` or `unknown` (missing: `unknown`); `measured` requires `source`. `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
 
+**Target.** Optional `target`: the load a decision is for. A scenario name (`"10x"`), a multiplier (`50`) or `{ "name": "launch", "load_factor": 50, "data_factor": 10 }`. The output's `target` block holds every component's row at that load. A decision card needs it: the checker reads the decision from those rows.
+
 **Measured baseline from an export.** `python3 scripts/ingest_metrics.py <export> --timestamp <col> (--count <col> | --rate <col>) --bucket-seconds <n> [--users <col>]` reads a CSV (header row) or a `.json` list of objects and prints JSON. Run it from the analysed repository with a repository-relative path, so `source` resolves.
 
 - Columns: `--timestamp` is each bucket's start (ISO 8601 or Unix seconds; no offset means UTC); `--count` is requests in the bucket, `--rate` is requests per second; `--bucket-seconds` is the bucket size.
