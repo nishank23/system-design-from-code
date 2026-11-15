@@ -145,7 +145,7 @@ The full history, including the failed and abandoned runs, is in [`EVALS.md`](sk
 | Folder | Contents |
 |---|---|
 | `system-design-from-code/` | The skill you install: `SKILL.md`, `references/`, `scripts/` and an example report |
-| `tests/` | Tests for the scripts, with three small test projects |
+| `tests/` | Tests for the scripts, with four small test projects |
 | `evals/` | Test prompts, expected answers, and the harness that runs agents with and without the skill |
 | `skill-kit/system-design-from-code/` | Spec, evaluation history and changelog |
 
