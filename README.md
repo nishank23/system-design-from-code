@@ -143,8 +143,6 @@ Three things to know before you rely on that table:
 - Nobody has load-tested these projects to confirm the limits.
 - In the one side-by-side test so far (one fixture, one run each), Codex with the skill and Codex without it both found the right first limit. The skill run put the fix first in its plan and passed one more automated check, but used about 25% more tokens and a reviewer scored it 10 out of 12 against 11 for the run without the skill. One run each proves nothing in either direction.
 
-The full history, including the failed and abandoned runs, is in [`EVALS.md`](skill-kit/system-design-from-code/EVALS.md).
-
 ## Repository layout
 
 | Folder | Contents |
@@ -152,7 +150,6 @@ The full history, including the failed and abandoned runs, is in [`EVALS.md`](sk
 | `system-design-from-code/` | The skill you install: `SKILL.md`, `references/`, `scripts/` and an example report |
 | `tests/` | Tests for the scripts, with four small test projects |
 | `evals/` | Test prompts, expected answers, and the harness that runs agents with and without the skill |
-| `skill-kit/system-design-from-code/` | Spec, evaluation history and changelog |
 
 ## Tests
 
