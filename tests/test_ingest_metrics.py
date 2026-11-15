@@ -69,6 +69,44 @@ class CleanExportTests(unittest.TestCase):
         self.assertIn("bursts inside a bucket are higher than peak_rps", " ".join(hourly()["warnings"]))
 
 
+def minutes(case, spike_count):
+    """A day of one-minute buckets at 600 requests (10 rps), with `spike_count` requests in line 702."""
+    rows = [f"{1790000000 + 60 * i},{spike_count if i == 700 else 600}" for i in range(1440)]
+    return ingest_metrics.ingest(export(case, "epoch,count\n" + "\n".join(rows) + "\n"), "epoch", 60, count="count")
+
+
+class PercentileTests(unittest.TestCase):
+    def test_percentiles_are_observed_bucket_rates(self):
+        result = hourly()  # 25 buckets at 10 rps and one at 40: rank 25 of 26 is 10, rank 26 is the peak
+        self.assertEqual((result["p95_rps"], result["p99_rps"]), (10, 40))
+        self.assertEqual(gappy()["p95_rps"], 20)
+        self.assertEqual(short()["p99_rps"], short()["peak_rps"])  # reported even when the peak is refused
+
+    def test_peak_far_above_p99_is_flagged_as_a_possible_one_off(self):
+        result = minutes(self, 6000)
+        self.assertEqual((result["peak_rps"], result["p95_rps"], result["p99_rps"], result["peak_row"]), (100, 10, 10, 702))
+        (warning,) = [w for w in result["warnings"] if "may be a one-off" in w]
+        self.assertIn("peak_rps 100 (row 702, 2026-09-22T01:53:20Z)", warning)
+        self.assertIn("is more than 3x p99_rps 10; that row may be a one-off", warning)
+
+    def test_one_off_check_that_could_not_run_is_reported(self):
+        result = hourly()  # 26 buckets: nearest-rank p99 is the peak itself
+        self.assertEqual(result["p99_rps"], result["peak_rps"])
+        self.assertIn("p99_rps equals the peak at 26 bucket(s), so the one-off check could not run; "
+                      "export finer buckets (for example one-minute) for it.", result["warnings"])
+        self.assertNotIn("could not run", " ".join(minutes(self, 600)["warnings"]))  # 1,440 buckets
+
+    def test_flagged_peak_is_still_the_baseline_load(self):
+        result = minutes(self, 6000)
+        self.assertEqual(result["baseline"]["load"], 100)
+        self.assertEqual(result["baseline"]["status"], "measured")
+
+    def test_peak_at_three_times_p99_or_below_is_not_flagged(self):
+        for result in (minutes(self, 1800), hourly(), gappy()):  # 1800 requests is exactly 3x the 10 rps p99
+            self.assertNotIn("may be a one-off", " ".join(result["warnings"]))
+        self.assertEqual(minutes(self, 1800)["peak_rps"], 30)
+
+
 class UsersTests(unittest.TestCase):
     def test_users_block_reproduces_the_peak(self):
         users = hourly(users="dau")["baseline"]["users"]
