@@ -243,6 +243,32 @@ class QuotedEvidenceTests(ArtifactCase):
                                edit_model(lambda m: m["components"][0].update(evidence={"cite": self.CITE}), refresh=False),
                                "evidence must be a list")
 
+    def test_quote_needs_eight_non_space_characters(self):
+        # "{ m a x" and "10" are both on line 10, but neither says what the component claims.
+        for quote, count in (("10", 2), ("maxInst", 7), ("{ m a x I n", 6)):
+            with self.subTest(quote=quote):
+                checks, _ = self.fails(f"citation 'functions/index.js:10': quote has {count} non-space characters; "
+                                       "at least 8 are needed", {"cite": self.CITE, "quote": quote})
+                self.assertEqual(len(checks["failures"]), 1)
+        code, checks, _ = self.check("firebase_functions", set_evidence(0, {"cite": self.CITE, "quote": "maxInsta"}))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def long_file(self, cite):
+        """Evidence quoting line 1 of a 60-line file added to the repo, cited as `cite`."""
+        def apply(repo, out):
+            (repo / "functions" / "limits.js").write_text(
+                "const MAX_INSTANCES = 10;\n" + "".join(f"// filler line {n}\n" for n in range(2, 61)))
+            set_evidence(0, {"cite": cite, "quote": "const MAX_INSTANCES = 10;"})(repo, out)
+        return apply
+
+    def test_cited_range_spans_at_most_forty_lines(self):
+        checks, _ = self.assert_fails_with(
+            "firebase_functions", self.long_file("functions/limits.js:1-41"),
+            "citation 'functions/limits.js:1-41' spans 41 lines; a cited range may span at most 40")
+        self.assertEqual(len(checks["failures"]), 1)
+        code, checks, _ = self.check("firebase_functions", self.long_file("functions/limits.js:1-40"))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
     ADDED = {"name": "queue worker", "type": "throughput", "per_request": 0.1, "limit": 1000, "limit_source": "test"}
 
     def add_component(self, evidence, **step):

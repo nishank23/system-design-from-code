@@ -29,4 +29,15 @@ The checker reads the whole report for user numbers ("50,000 users", "5k active 
 
 Do not invent a safe-load number when limits are unknown.
 
+## Closing reply
+
+After the checks, run `python3 scripts/render_report.py <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order:
+
+1. The **For the owner** sentences, copied from `REPORT.md`.
+2. A table of the three lowest break points from `capacity.json`: component, absolute break point with unit, provenance label. Fewer rows when fewer components have one; unknown stays "unknown".
+3. The checker status from `checks.json` (`pass`, or `fail` with the failure count).
+4. The paths to `REPORT.md` and `report.html`.
+
+No other prose.
+
 Example: [examples/sample-run/REPORT.md](../examples/sample-run/REPORT.md).

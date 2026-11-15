@@ -13,8 +13,8 @@ the traffic column with exactly one of ``--count`` (requests in the bucket) or
 bucket size. ``--users`` names a column of daily active users and adds
 ``baseline.users``.
 
-Prints JSON: ``peak_rps``, ``average_rps``, ``peak_to_average``,
-``window_start``, ``window_end``, ``sample_count``, the ``gaps`` and
+Prints JSON: ``peak_rps``, ``p95_rps``, ``p99_rps``, ``average_rps``,
+``peak_to_average``, ``window_start``, ``window_end``, ``sample_count``, the ``gaps`` and
 ``rejected_rows`` it found, and a ``baseline`` block to paste into model.json
 with status ``measured`` and source ``<file>:<row range>``. Rows are CSV line
 numbers (the header is line 1) or 1-based JSON list positions. Run it from the
@@ -25,6 +25,11 @@ interpolated. The peak is the busiest bucket's average rate, so a bucket longer
 than one second understates the true per-second peak. Fewer than 24 hours of
 observed buckets do not cover one daily cycle, so their maximum is not a peak:
 ``baseline`` is then null and ``peak_source.reason`` says why.
+``p95_rps`` and ``p99_rps`` are nearest-rank percentiles of the observed bucket
+rates (an observed value, never interpolated). A peak above 3x ``p99_rps`` gets
+a warning naming its row as a possible one-off; ``baseline.load`` stays the peak.
+With 100 or fewer buckets ``p99_rps`` is the peak, so that check cannot run and
+a warning says so.
 Exit 0 with a baseline, 1 when the export is refused as a peak source, 2 on
 unusable input. Standard library only.
 """
@@ -38,6 +43,7 @@ from pathlib import Path
 
 DAY = 86400
 SPACING_TOLERANCE = 0.1  # share of a bucket two neighbouring timestamps may drift before it is a gap or an error
+ONE_OFF_RATIO = 3  # a peak above this many times p99_rps is flagged as a possible one-off
 
 
 def fail(msg):
@@ -87,6 +93,11 @@ def _time(value):
 
 def _iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _percentile(ordered, share):
+    """Nearest-rank percentile of an ascending list: the smallest value with at least `share` of values at or below it."""
+    return ordered[max(math.ceil(share * len(ordered)), 1) - 1]
 
 
 def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
@@ -140,6 +151,8 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
     rates = [r for _, r, _ in samples]
     peak_at, peak, peak_row = max(samples, key=lambda s: s[1])
     average = sum(rates) / len(rates)  # over observed buckets only; gaps are not counted as zero traffic
+    ordered = sorted(rates)
+    p95, p99 = _percentile(ordered, 0.95), _percentile(ordered, 0.99)
     ratio = peak / average if average > 0 else None
     start, end = samples[0][0], samples[-1][0] + timedelta(seconds=bucket_seconds)
     covered = len(samples) * bucket_seconds
@@ -154,6 +167,12 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
         warnings.append(f"{len(gaps)} gap(s) left unfilled; the true peak may lie inside one.")
     if rejected:
         warnings.append(f"{len(rejected)} row value(s) rejected and left out, not filled.")
+    if len(samples) <= 100:  # nearest rank: the 99th percentile of 100 or fewer values is their maximum
+        warnings.append(f"p99_rps equals the peak at {len(samples)} bucket(s), so the one-off check could not run; "
+                        "export finer buckets (for example one-minute) for it.")
+    if peak > ONE_OFF_RATIO * p99:
+        warnings.append(f"peak_rps {peak:g} (row {peak_row}, {_iso(peak_at)}) is more than {ONE_OFF_RATIO}x p99_rps "
+                        f"{p99:g}; that row may be a one-off. baseline.load is still the peak.")
 
     reason = None
     if covered < DAY:
@@ -180,7 +199,7 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
     return {"file": path.as_posix(), "bucket_seconds": bucket_seconds, "sample_count": len(samples),
             "window_start": _iso(start), "window_end": _iso(end), "window_seconds": (end - start).total_seconds(),
             "covered_seconds": covered, "peak_rps": peak, "peak_at": _iso(peak_at), "peak_row": peak_row,
-            "average_rps": average, "peak_to_average": ratio, "gaps": gaps, "rejected_rows": rejected,
+            "p95_rps": p95, "p99_rps": p99, "average_rps": average, "peak_to_average": ratio, "gaps": gaps, "rejected_rows": rejected,
             "peak_source": {"accepted": reason is None, "reason": reason}, "warnings": warnings,
             "baseline": baseline}
 

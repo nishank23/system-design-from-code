@@ -41,6 +41,8 @@ INFRA_CONTENT = re.compile(r"apiVersion:|AWSTemplateFormatVersion|AWS::|\"rewrit
 REMOTE_REF = re.compile(r"^\s*(?:-\s*|repository:\s*)[\"']?((?:https?|git|ssh)://\S+|git@\S+|github\.com/\S+)"
                         r"|^\s*uses:\s*[\"']?([\w.-]+/[\w./-]+\.ya?ml@\S+)", re.M)
 CITATION = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
+MIN_QUOTE_CHARS = 8  # non-space characters; a shorter quote matches almost any line
+MAX_CITED_LINES = 40  # a wider range cites a block, not the lines that set the value
 PROVENANCE = ("measured", "user-provided", "documented", "assumed", "unknown")
 # A line claiming observed traffic needs one of these words unless an input is measured.
 TRAFFIC_CLAIM = re.compile(r"\bmeasured\b|\bcurrent (?:load|traffic)\b|\bobserved (?:peak|traffic)\b", re.I)
@@ -75,6 +77,8 @@ def cited_text(repo, cite):
     lines = target.read_text(errors="replace").splitlines()
     if start < 1 or end < start or end > len(lines):
         return f"citation '{cite}' is outside lines 1-{len(lines)}", None
+    if end - start + 1 > MAX_CITED_LINES:
+        return f"citation '{cite}' spans {end - start + 1} lines; a cited range may span at most {MAX_CITED_LINES}", None
     return None, "\n".join(lines[start - 1:end])
 
 
@@ -89,7 +93,8 @@ def squash(text):
 
 def evidence_error(repo, entry):
     """Problem with one evidence entry, or None. An entry is {"cite": "path:line", "quote": "<verbatim text>"}
-    and the quote must appear in the cited lines once whitespace is normalised."""
+    and the quote must appear in the cited lines once whitespace is normalised. The quote needs at least
+    MIN_QUOTE_CHARS non-space characters and the range may span at most MAX_CITED_LINES lines."""
     if not isinstance(entry, dict):
         return f"evidence {json.dumps(entry)} must be an object with 'cite' and 'quote'"
     cite, quote = entry.get("cite"), entry.get("quote")
@@ -100,6 +105,9 @@ def evidence_error(repo, entry):
         return error
     if not isinstance(quote, str) or not squash(quote):
         return f"citation '{cite}' has no quote"
+    if len("".join(quote.split())) < MIN_QUOTE_CHARS:
+        return (f"citation '{cite}': quote has {len(''.join(quote.split()))} non-space characters; "
+                f"at least {MIN_QUOTE_CHARS} are needed")
     if squash(quote) not in squash(text):
         return f"citation '{cite}': quote is not in the cited lines"
     return None

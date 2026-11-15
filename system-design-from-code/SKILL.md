@@ -39,3 +39,5 @@ Read [pricing.md](references/pricing.md). Fetch official prices during this run,
 ## Report
 
 Read [reporting.md](references/reporting.md) and write `REPORT.md`. Coverage status is the checker's computed value, never declared.
+
+After the checks, run `python3 scripts/render_report.py <out>` to write `report.html`, then end with the "Closing reply" in reporting.md and nothing else.
