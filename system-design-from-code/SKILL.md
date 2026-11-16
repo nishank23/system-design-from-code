@@ -40,7 +40,7 @@ Read [infra-review.md](references/infra-review.md) to inventory infrastructure a
 
 ## 3. Calculate what breaks at 1x/10x/100x
 
-Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Give each assumed input its low and high (`ranges`) and set `"sensitivity": true` for the what-if table. Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
+Read [model-schema.md](references/model-schema.md), write `model.json`, then run `python3 scripts/capacity_calc.py model.json --format json > capacity.json`; rerun it after any model change. Give each component a plain `label`, each assumed input its low and high (`ranges`), and set `"sensitivity": true` for the what-if table. A limit must follow from the numbers in its evidence quotes (`limit_factors`), or be marked `documented` or `assumed` (`limit_basis`). Take limits from effective configuration or current provider documentation; [limits.md](references/limits.md) lists defaults to verify, not account capacity.
 
 ## 4. Fetch live prices (full report only)
 
@@ -49,6 +49,7 @@ Read [pricing.md](references/pricing.md). Fetch official prices during this run,
 ## 5. Produce an ordered plan with cost per step (full report only)
 
 - Order steps by the first bottleneck; keep demonstrated correctness, security and availability fixes separate from capacity steps.
+- A step that raises a thread, connection, memory or storage limit declares what provides it and what that costs (`provided_by` in model-schema.md); a limit raised for free on the same hosts is not a plan.
 - Write `plan.json` and recheck it with `python3 scripts/capacity_calc.py model.json --plan plan.json`. Missing evidence never ends the plan: add a conditional step. Always show 100x outcomes.
 - Run `python3 scripts/check_artifacts.py --repo <target> --out <out> --since <run start>`; fix every failure or list it as open in `REPORT.md`.
 

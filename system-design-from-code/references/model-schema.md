@@ -62,6 +62,16 @@ Read when writing `model.json` or `plan.json`.
 
 **Sensitivity.** Optional `"sensitivity": true` (or a list of factors; `true` is `[0.5, 2]`; any other value is kept as your own notes and adds nothing) adds a `sensitivity` list to the output: one row per component input (`limit`, `per_request`, `per_request_mb`, `per_gb`, `hold_ms`, `hit_ratio`) and case, with one input changed and the rest as written. A ranged input is taken at its `low` and `high`, any other at each factor. Each row has `component`, `input`, `case`, `value`, `break_load`, `break_multiplier`, `break_users` (with `baseline.users`) and `first_failure` under that change. Use it for any "what if this number is wrong" table; do not write a sensitivity or costing file of your own.
 
+**Label.** Optional `label`: what a decision card calls the component, in plain words an owner would use (`"database connection pool"`, not `"sidekiq default (5x25)"`): letters and spaces, at most 5 words. A card can only name a component that has one.
+
+**Where a limit comes from.** `check_artifacts.py` fails a limit that claims code evidence its quotes do not contain. `limit_basis` says which of three it is:
+
+- `evidence` (the default): the limit is a number in the component's evidence quotes, or the product of `limit_factors`, each of which is a number in those quotes: `"limit": 40, "limit_factors": [4, 10]` with quotes `"--workers", "4"` and `pool_size=10`. A unit conversion (60, 1000, 1024, 3600, 86400) may be a factor. Quote the lines that hold every factor.
+- `documented`: the limit is a provider's or product's published figure. Needs `source_url` and `checked` (`YYYY-MM-DD`, the day you read it).
+- `assumed`: nothing in the code or the documentation gives it. Say so; give the input a range where one applies.
+
+A limit you derived by subtraction, by a rule of thumb or from memory is `assumed`. A card cites a file only for an `evidence` limit.
+
 **Rules.**
 - Use per-second arrival rates for concurrency math; never substitute records per run for arrivals per second.
 - Little's law needs mean residence/hold time; a p50 latency understates it under skew, so label a median-based hold as an assumption (`basis`) and name the measurement that replaces it (`verify_with`).
@@ -114,6 +124,18 @@ Costs come from `prices.json`; values below are placeholders.
 ```
 
 Steps accumulate in order: `changes` overrides fields, `add_components` adds, `remove_components` (names) deletes.
+
+**Capacity is paid for.** A step that raises the limit of a `concurrency`, `memory` or `storage` component says what provides the new limit:
+
+```json
+"provided_by": { "background job threads": { "units_per_host": 50, "count": 3, "existing_count": 1, "price_ref": "container-m" } }
+```
+
+- `units_per_host`: what one host, node, container or volume carries after the step (threads, connections, MB, GB). `count`: how many there are after the step. `existing_count` (default 0): how many of those already run and are already paid for. `price_ref`: the `prices.json` entry for one of them, hourly or monthly; needed whenever `count` is above `existing_count`.
+- The checker fails a step when `units_per_host x count` is below the new limit, and when its `monthly_cost_delta` is below `(count - existing_count) x unit price`, times 730 for an hourly price. An unknown step cost is not compared.
+- Components served by the same hosts each declare them; the cost is compared for each on its own, not summed.
+- A setting raised on hosts that already run (`count` equal to `existing_count`) costs nothing, but `units_per_host` still has to be believable: [limits.md](limits.md) has assumed threads and workers per vCPU. More threads on the same host also need the database connections and memory those threads use.
+- When exactly one component is raised, `provided_by` may be the inner object alone.
 
 - `currency` (ISO code, default `USD`) is the currency of `monthly_cost_delta`, `baseline_monthly_cost` and `monthly_budget`, and must match every cited price; nothing is converted. Each `*_usd` name (`monthly_cost_delta_usd`, ...) is a legacy alias: a field given in both forms with different values is rejected, and USD results repeat each money key under its `*_usd` name.
 - Unknown cost: `null` with `"cost_status": "unknown"`; totals become unknown, never zero.

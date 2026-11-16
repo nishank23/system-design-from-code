@@ -24,6 +24,7 @@
       "components": [
         {
           "name": "puma request threads",
+          "label": "web request threads",
           "type": "concurrency",
           "limit": 10,
           "limit_source": "2 puma workers (config/puma.rb:2) x 5 threads (config/puma.rb:3)",
@@ -54,6 +55,7 @@
         },
         {
           "name": "sidekiq job threads",
+          "label": "background job threads",
           "type": "concurrency",
           "limit": 10,
           "limit_source": ":concurrency: 10 (config/sidekiq.yml:1), one process (Procfile:2)",
@@ -84,6 +86,7 @@
         },
         {
           "name": "web database pool",
+          "label": "web database connections",
           "type": "concurrency",
           "limit": 10,
           "limit_source": "pool 5 per process (config/database.yml:3) x 2 puma workers (config/puma.rb:2)",
@@ -124,6 +127,7 @@
       "components": [
         {
           "name": "puma request threads",
+          "label": "web request threads",
           "type": "concurrency",
           "limit": 10,
           "limit_source": "2 puma workers (config/puma.rb:2) x 5 threads (config/puma.rb:3)",
@@ -154,6 +158,7 @@
         },
         {
           "name": "sidekiq job threads",
+          "label": "background job threads",
           "type": "concurrency",
           "limit": 10,
           "limit_source": ":concurrency: 10 (config/sidekiq.yml:1), one process (Procfile:2)",
@@ -184,6 +189,7 @@
         },
         {
           "name": "web database pool",
+          "label": "web database connections",
           "type": "concurrency",
           "limit": 10,
           "limit_source": "pool 5 per process (config/database.yml:3) x 2 puma workers (config/puma.rb:2)",
@@ -226,6 +232,7 @@
       "components": [
         {
           "name": "puma request threads",
+          "label": "web request threads",
           "type": "concurrency",
           "limit": 10,
           "limit_source": "2 puma workers (config/puma.rb:2) x 5 threads (config/puma.rb:3)",
@@ -256,6 +263,7 @@
         },
         {
           "name": "sidekiq job threads",
+          "label": "background job threads",
           "type": "concurrency",
           "limit": 10,
           "limit_source": ":concurrency: 10 (config/sidekiq.yml:1), one process (Procfile:2)",
@@ -286,6 +294,7 @@
         },
         {
           "name": "web database pool",
+          "label": "web database connections",
           "type": "concurrency",
           "limit": 10,
           "limit_source": "pool 5 per process (config/database.yml:3) x 2 puma workers (config/puma.rb:2)",

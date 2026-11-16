@@ -106,6 +106,7 @@ class SpeedTests(unittest.TestCase):
             shutil.copytree(support.FIXTURES / "docker_postgres" / "artifacts", out)
             support.edit_json(out / "model.json", lambda m: m.update(target="100x"))
             support.refresh_capacity(out)
+            (out / "plan.json").unlink()  # a default run has no plan for the card to agree with
             (out / "decision.md").write_text(example)
             repo = support.FIXTURES / "docker_postgres" / "repo"
             code, _, _ = support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out), "--mode", "card",
@@ -123,6 +124,32 @@ class SpeedTests(unittest.TestCase):
         self.assertIn("only when it builds, deploys or sets runtime resources", review)
         self.assertIn("`ci_non_deploy_files`", review)
         self.assertIn("`ci-non-deploy`", review)
+
+
+class PlausibilityTests(unittest.TestCase):
+    """Rules added after a run passed every check with an unusable card and an implausible plan."""
+
+    def test_card_language(self):
+        reporting = text(SKILL / "references" / "reporting.md")
+        self.assertIn("call a component by its `label` in `model.json`", reporting)
+        self.assertIn("break points are in active users only, to two significant figures", reporting)
+        self.assertIn("No rps or other rate anywhere on the card", reporting)
+        self.assertIn("A storage limit is given in GB", reporting)
+
+    def test_card_agrees_with_the_plan_and_measures_first_when_the_model_fails_today(self):
+        reporting = text(SKILL / "references" / "reporting.md")
+        self.assertIn("the first card and step 1 are the same change", reporting)
+        self.assertIn("The low end of the first failure's range is at or below today's load", reporting)
+        self.assertIn("never a load test, and the threshold that confirms or clears the problem", reporting)
+
+    def test_limits_follow_from_evidence_and_capacity_is_paid_for(self):
+        schema = text(SKILL / "references" / "model-schema.md")
+        self.assertIn("fails a limit that claims code evidence its quotes do not contain", schema)
+        for word in ("`limit_factors`", "`limit_basis`", "`source_url`", "`checked`", "`provided_by`",
+                     "`units_per_host`", "`existing_count`", "`price_ref`"):
+            self.assertIn(word, schema)
+        self.assertIn("A card cites a file only for an `evidence` limit", schema)
+        self.assertIn("times 730 for an hourly price", schema)
 
 
 if __name__ == "__main__":

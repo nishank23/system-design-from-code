@@ -11,14 +11,14 @@ One of the test projects in this repo is a small API. Its `Dockerfile` starts 4 
 ```markdown
 ## Decision: change a setting
 
-- **Why:** app DB connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
+- **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
 - **Cost:** USD 0.00 per month
 - **Check first:** mean time a request holds a connection, from a load test of GET /items. Above 80 ms this change is not enough.
-- **Next limit after this:** Postgres max_connections at 1250 rps
+- **Next limit after this:** database connection limit at 1250 rps
 ```
 
-A card is at most 150 words. The decision is `keep` when every part stays under the warn level at the target, and `measure first` when a number the skill had to assume decides the outcome. On a second run the card adds one line saying what changed since the last one and which source lines explain it.
+A card is at most 150 words and uses plain names. When the model knows how many people use the system, it gives limits in people and not in requests per second: "between 540,000 and 2,200,000, most likely 1,100,000 active users". The decision is `keep` when every part stays under the warn level at the target, and `measure first` when a number the skill had to assume decides the outcome. On a second run the card adds one line saying what changed since the last one and which source lines explain it.
 
 Ask for the full report and you also get the calculation behind the card:
 

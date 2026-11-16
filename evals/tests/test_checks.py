@@ -54,7 +54,7 @@ class Workspace:
             "model.json": {"baseline": {"rps": 1, "status": "assumed", "source": "scenario"},
                            "scenarios": [1, 10],
                            "components": [{"name": "api", "type": "throughput", "per_request": 1, "limit": 10,
-                                           "limit_source": "test",
+                                           "limit_source": "test", "limit_basis": "assumed",
                                            "evidence": [{"cite": "app.py:1-2", "quote": "def handler():"}],
                                            "basis": "documented"}]},
             "plan.json": {"steps": [{"title": "Raise API ceiling", "changes": {"api": {"limit": 1000}},
@@ -273,7 +273,7 @@ class ArtifactChecks(unittest.TestCase):
         self.model["baseline"]["load_kind"] = "rate"
         self.model["baseline"]["rate_basis"] = "second"
         self.model["components"].append({"name": "pool", "type": "concurrency", "per_request": 1, "hold_ms": 50,
-                                         "limit": 100, "limit_source": "test",
+                                         "limit": 100, "limit_source": "test", "limit_basis": "assumed",
                                          "evidence": [{"cite": "app.py:1", "quote": "def handler():"}],
                                          "basis": "theoretical"})
         self.assertFails("no verify_with load test")

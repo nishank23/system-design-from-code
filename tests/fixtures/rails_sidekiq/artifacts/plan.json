@@ -3,9 +3,12 @@
   "steps": [
     {"title": "Run 3 sidekiq containers at concurrency 50",
      "changes": {"sidekiq job threads": {"limit": 150}},
+     "provided_by": {"sidekiq job threads": {"units_per_host": 50, "count": 3, "existing_count": 1, "price_ref": "container-m"}},
      "monthly_cost_delta": 30, "price_refs": ["container-m"]},
     {"title": "Run 4 web containers of 2 puma workers x 8 threads, pool 8",
      "changes": {"puma request threads": {"limit": 64}, "web database pool": {"limit": 64}},
+     "provided_by": {"puma request threads": {"units_per_host": 16, "count": 4, "existing_count": 1, "price_ref": "container-m"},
+                     "web database pool": {"units_per_host": 16, "count": 4, "existing_count": 1, "price_ref": "container-m"}},
      "monthly_cost_delta": 45, "price_refs": ["container-m"]}
   ]
 }

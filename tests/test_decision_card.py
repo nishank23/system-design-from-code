@@ -12,7 +12,8 @@ import support
 import check_artifacts
 from test_check_artifacts import ArtifactCase
 
-POOL, POSTGRES = "app DB connection pool", "Postgres max_connections"
+POOL_NAME, POSTGRES_NAME = "app DB connection pool", "Postgres max_connections"  # as model.json names them
+POOL, POSTGRES = "database connection pool", "database connection limit"  # their labels: what a card calls them
 CITE = "`app/db.py:6` sets `pool_size=10, max_overflow=0`"
 CHECK = ("mean time a request holds a connection, from a load test of GET /items. "
          "Above 80 ms this is not enough.")
@@ -84,7 +85,7 @@ class DecisionTests(CardCase):
                 self.assertEqual((code, checks["failures"]), (0, []))
                 self.assertEqual((checks["status"], checks["mode"]), ("pass", "card"))
                 (one,) = checks["computed"]["decision"]["cards"]
-                self.assertEqual((one["decision"], one["component"]), (decision, POOL))
+                self.assertEqual((one["decision"], one["component"]), (decision, POOL_NAME))
                 self.assertLessEqual(one["words"], 150)
                 self.assertEqual(checks["computed"]["plan"], {"skipped": "card mode"})
                 self.assertEqual(checks["computed"]["coverage"]["status"], "not reviewed")
@@ -94,15 +95,15 @@ class DecisionTests(CardCase):
     def test_keep_needs_every_component_under_the_warn_level(self):
         want = "decision 'keep' does not match capacity.json: every modelled component must stay under the warn level"
         checks = self.assert_card_fails(want, "100x", KEEP)  # 2000 rps: both components fail
-        self.assertIn(f"{POOL} at 200%, {POSTGRES} at 160% of its limit", checks["failures"][0])
+        self.assertIn(f"{POOL_NAME} at 200%, {POSTGRES_NAME} at 160% of its limit", checks["failures"][0])
         checks = self.assert_card_fails(want, 40, KEEP)  # 800 rps: the pool is at 80%, over the 70% warn level
-        self.assertIn(f"{POOL} at 80% of its limit", checks["failures"][0])
+        self.assertIn(f"{POOL_NAME} at 80% of its limit", checks["failures"][0])
         code, checks, _ = self.run_card(30, KEEP)  # 600 rps: 60% and 48%
         self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_change_is_not_supported_when_everything_holds(self):
         checks = self.assert_card_fails("decision 'change a setting' does not match capacity.json", "10x", CHANGE)
-        self.assertIn(f"'{POOL}' stays under the warn level at the target (20% of its limit); the decision is keep",
+        self.assertIn(f"'{POOL_NAME}' stays under the warn level at the target (20% of its limit); the decision is keep",
                       checks["failures"][0])
 
     def test_range_that_spans_the_target_requires_measure_first(self):
@@ -152,7 +153,7 @@ class DecisionTests(CardCase):
 
 class EvidenceTests(CardCase):
     def test_break_point_must_be_the_calculators(self):
-        want = f"card 1 Why does not state the break point of '{POOL}' as capacity_calc.py prints it: '1000 rps'"
+        want = f"card 1 Why does not state the break point of '{POOL_NAME}' as capacity_calc.py prints it: '1000 rps'"
         for wrong in ("900 rps", "1,000 rps", "1000 requests per second", "50x"):
             with self.subTest(wrong=wrong):
                 self.assert_card_fails(want, "100x", CHANGE.replace("at 1000 rps", f"at {wrong}"))
@@ -162,19 +163,19 @@ class EvidenceTests(CardCase):
                 self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_range_needs_both_ends(self):
-        want = f"Why does not state the break point of '{POOL}' as capacity_calc.py prints it: '500 rps to 2000 rps'"
+        want = f"Why does not state the break point of '{POOL_NAME}' as capacity_calc.py prints it: '500 rps to 2000 rps'"
         for wrong in ("breaks at 1000 rps", "breaks at 500 rps or more", "breaks at 500 to 2000 rps"):
             with self.subTest(wrong=wrong):
                 self.assert_card_fails(want, 50, MEASURE.replace("breaks at 500 rps to 2000 rps", wrong), HOLD)
 
     def test_why_must_name_a_modelled_component(self):
-        self.assert_card_fails("card 1 Why does not name a modelled component as model.json writes it", "100x",
+        self.assert_card_fails("card 1 Why does not name a modelled component by its label in model.json", "100x",
                                CHANGE.replace(POOL, "the database pool", 1))
 
     def test_first_card_is_about_the_first_failure(self):
         text = card("keep", f"{POSTGRES} breaks at 1250 rps; the target is 200 rps. "
                     "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.", after=f"{POOL} at 1000 rps")
-        self.assert_card_fails(f"card 1 is about '{POSTGRES}'; the first card is about the first failure '{POOL}'",
+        self.assert_card_fails(f"card 1 is about '{POSTGRES_NAME}'; the first card is about the first failure '{POOL_NAME}'",
                                "10x", text)
 
     def test_citation_quote_must_be_in_the_file(self):
@@ -260,7 +261,7 @@ class ShapeTests(CardCase):
 
     def test_check_first_and_next_limit(self):
         self.assert_card_fails("card 1 Check first must name one measurement", "100x", CHANGE.replace(CHECK, "none"))
-        self.assert_card_fails("card 1 Next limit after this must name a modelled component, or say none or unknown",
+        self.assert_card_fails("card 1 Next limit after this must name a modelled component by its label, or say none or unknown",
                                "100x", CHANGE.replace(f"{POSTGRES} at 1250 rps", "the database"))
         for fine in ("none modelled", "unknown until measured", f"{POOL} again, at 2500 rps"):
             with self.subTest(after=fine):
@@ -301,16 +302,16 @@ class FurtherCardTests(CardCase):
         code, checks, _ = self.run_card("100x", CHANGE + "\n---\n\n" + self.SECOND)
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertEqual([(c["decision"], c["component"]) for c in checks["computed"]["decision"]["cards"]],
-                         [("change a setting", POOL), ("change a setting", POSTGRES)])
+                         [("change a setting", POOL_NAME), ("change a setting", POSTGRES_NAME)])
 
     def test_each_further_card_is_checked_too(self):
-        self.assert_card_fails(f"card 2 Why does not state the break point of '{POSTGRES}'", "100x",
+        self.assert_card_fails(f"card 2 Why does not state the break point of '{POSTGRES_NAME}'", "100x",
                                CHANGE + self.SECOND.replace("1250 rps", "1500 rps", 1))
         self.assert_card_fails("card 2 Change: 'max_connections' with the old value '100' is not on "
                                "docker-compose.yml:12", "100x", CHANGE + self.SECOND.replace("`50` to", "`100` to"))
 
     def test_no_second_card_for_the_same_component_and_no_further_keep(self):
-        self.assert_card_fails(f"card 2 is about '{POOL}' again; further cards are for independent decisions",
+        self.assert_card_fails(f"card 2 is about '{POOL_NAME}' again; further cards are for independent decisions",
                                "100x", CHANGE + CHANGE)
         keep = self.SECOND.replace("change a setting", "keep").replace(
             "`docker-compose.yml:12` `max_connections` from `50` to `200`", "none")
@@ -353,10 +354,14 @@ class ModeTests(CardCase):
                 support.refresh_capacity(out)
                 (out / "decision.md").write_text(text)
             return apply
-        paid = CHANGE.replace("USD 0.00 per month", "USD 40.00 per month")
+        paid = card("add capacity", f"{POSTGRES} breaks at 1250 rps, under the 2000 rps target. "
+                    "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
+                    "a larger Postgres host with max_connections 300", "USD 40.00 per month",  # plan.json step 1
+                    check="connections in use in pg_stat_activity at peak. Under 30: leave it.",
+                    after=f"{POOL} at 1000 rps")
         code, checks, _ = self.check("docker_postgres", add(paid))  # full mode: the fixture price verifies
         self.assertEqual((code, checks["failures"], checks["mode"]), (0, [], "full"))
-        self.assertEqual(checks["computed"]["decision"]["cards"][0]["decision"], "change a setting")
+        self.assertEqual(checks["computed"]["decision"]["cards"][0]["decision"], "add capacity")
         code, checks, _ = self.check("docker_postgres", add(KEEP))
         self.assertEqual(code, 1)
         self.assertIn("decision 'keep' does not match capacity.json", checks["failures"][0])

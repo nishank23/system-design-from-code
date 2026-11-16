@@ -24,6 +24,7 @@
       "components": [
         {
           "name": "function concurrent requests",
+          "label": "function instances",
           "type": "concurrency",
           "limit": 800,
           "limit_source": "maxInstances 10 x concurrency 80 (functions/index.js:10)",
@@ -46,6 +47,7 @@
         },
         {
           "name": "sms provider rate limit",
+          "label": "text message sending",
           "type": "throughput",
           "limit": 20,
           "limit_source": "SMS_RATE_LIMIT_PER_SECOND = 20 (functions/index.js:7)",
@@ -86,6 +88,7 @@
       "components": [
         {
           "name": "function concurrent requests",
+          "label": "function instances",
           "type": "concurrency",
           "limit": 800,
           "limit_source": "maxInstances 10 x concurrency 80 (functions/index.js:10)",
@@ -108,6 +111,7 @@
         },
         {
           "name": "sms provider rate limit",
+          "label": "text message sending",
           "type": "throughput",
           "limit": 20,
           "limit_source": "SMS_RATE_LIMIT_PER_SECOND = 20 (functions/index.js:7)",

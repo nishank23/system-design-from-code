@@ -24,6 +24,7 @@
       "components": [
         {
           "name": "app DB connection pool",
+          "label": "database connection pool",
           "type": "concurrency",
           "limit": 40,
           "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
@@ -54,6 +55,7 @@
         },
         {
           "name": "Postgres max_connections",
+          "label": "database connection limit",
           "type": "concurrency",
           "limit": 50,
           "limit_source": "max_connections=50 (docker-compose.yml:12)",
@@ -90,6 +92,7 @@
       "components": [
         {
           "name": "app DB connection pool",
+          "label": "database connection pool",
           "type": "concurrency",
           "limit": 40,
           "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
@@ -120,6 +123,7 @@
         },
         {
           "name": "Postgres max_connections",
+          "label": "database connection limit",
           "type": "concurrency",
           "limit": 50,
           "limit_source": "max_connections=50 (docker-compose.yml:12)",
@@ -156,6 +160,7 @@
       "components": [
         {
           "name": "app DB connection pool",
+          "label": "database connection pool",
           "type": "concurrency",
           "limit": 40,
           "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
@@ -186,6 +191,7 @@
         },
         {
           "name": "Postgres max_connections",
+          "label": "database connection limit",
           "type": "concurrency",
           "limit": 50,
           "limit_source": "max_connections=50 (docker-compose.yml:12)",
