@@ -20,6 +20,22 @@ Read when choosing component limits in Stage 3. These are starting points, not f
 | Google Workspace sending | 2,000 messages per day per user | Lower for trial accounts. |
 | Amazon SES sandbox | 200 messages per 24 hours, 1 per second | Request production access before cutting over. |
 
+## Threads and workers per vCPU
+
+Starting points for `provided_by.units_per_host` when a plan step raises a thread, worker or connection limit and nothing in the repository or a measurement says what one host can carry. These are assumptions, not measurements: common practice for the runtime, not a provider's limit. Label a number taken from here `assumed`, give it a range, and name the measurement that replaces it (CPU and memory per process at peak, queue latency).
+
+| Runtime | Assumed units per vCPU | What bounds it |
+|---|---|---|
+| Puma (Rails, MRI) | 1 worker process per vCPU; 3 to 5 threads per worker for I/O-bound requests | The interpreter lock: more threads add waiting, not CPU. Memory per worker is often the earlier limit. |
+| Sidekiq (MRI) | 1 process per vCPU; 5 to 25 threads per process for I/O-bound jobs, 1 to 5 for CPU-bound jobs | The interpreter lock, memory per process, and one database connection per thread. |
+| gunicorn sync workers | 2 to 4 workers per vCPU; one request per worker | Memory per worker. |
+| gunicorn gthread or uWSGI threads | 1 to 2 workers per vCPU; 2 to 8 threads per worker | The interpreter lock for CPU work; threads help only while requests wait on I/O. |
+| Node.js | 1 process per vCPU; thousands of I/O-bound requests in flight, a few CPU-bound ones | One event loop per process: any CPU-bound request delays every other. |
+| Go, JVM (thread pools) | 50 to 200 blocking I/O threads per vCPU; about 1 runnable thread per vCPU for CPU-bound work | Memory per thread and what the threads wait on: usually the database pool. |
+| PostgreSQL connections | 25 to 100 active connections per vCPU-sized instance step; several times that idle | Memory per backend process. A pooler raises client connections, not active queries. |
+
+A limit that implies far more than these per vCPU (2,500 job threads on a 2 vCPU host) is not capacity until a measurement shows it. Raising a thread count also raises what those threads use: one database connection each, and memory per thread.
+
 ## Platform and API defaults
 
 Same framing: starting points, not facts. Each row was read from the linked official page on the check date; plans, tiers and numbers change, so re-read the source before using a row and record your own check date. Limits that could not be confirmed on an official page are left out, not guessed.

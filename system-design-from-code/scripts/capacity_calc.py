@@ -456,6 +456,18 @@ def fmt_range(span, unit):
                                                      else fmt_point(span["high"], unit))
 
 
+def fmt_users(value, span=None):
+    """A break point in active users as a decision card words it, to two significant figures: a range of
+    assumed inputs as "between LOW and HIGH, most likely VALUE", a single point as "about VALUE"."""
+    def people(count):
+        return f"{float(f'{count:.1e}'):,.0f}"
+    if span and span.get("low") is not None and span["low"] != span.get("high"):
+        if span["high"] is None:
+            return f"at least {people(span['low'])}, most likely {people(span['value'])} active users"
+        return f"between {people(span['low'])} and {people(span['high'])}, most likely {people(span['value'])} active users"
+    return f"about {people(value)} active users"
+
+
 def fmt_point(value, unit):
     return "no demand per unit" if value is None else f"{value:,.0f} {unit}" if value >= 1e4 else f"{value:.4g} {unit}"
 
@@ -645,7 +657,8 @@ def _scenario_result(model, scenario, prices=None):
         u = _number(d / c["limit"], f"utilization for '{c['name']}'")
         m = break_multiplier(c, base)
         m = None if m is None or math.isinf(m) else m
-        rows.append({"name": c["name"], "type": c["type"], "limit": c["limit"],
+        rows.append({"name": c["name"], **({"label": c["label"]} if isinstance(c.get("label"), str) else {}),
+                     "type": c["type"], "limit": c["limit"],
                      "limit_source": c.get("limit_source"), "demand": d,
                      "utilization": u, "ready": u < threshold,
                      "status": "fail" if u >= 1 else ("warn" if u >= warn else "ok"),
@@ -968,6 +981,10 @@ def _render_scenarios(result):
         if span and span["low"] != span["high"]:
             out.append(f"Range: about {span['low']:,.0f} to " +
                        ("no modeled limit" if span["high"] is None else f"{span['high']:,.0f}") + " active users.")
+    if "users" in base and any(c.get("break_users") is not None for c in first):
+        out.append("Card wording (break points in active users, two significant figures):")
+        out.extend(f"- {c.get('label') or c['name']}: {fmt_users(c['break_users'], c.get('break_users_range'))}"
+                   for c in first if c.get("break_users") is not None)
     for s in result["scenarios"]:
         out.append(f"{s['name']}: raw capacity {'covered' if s['covered'] else 'failed'}; headroom {'ready' if s['ready'] else 'not ready'}.")
     if "usage_costs" in result["scenarios"][0]:

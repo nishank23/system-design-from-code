@@ -77,6 +77,13 @@
               "limit": 1000
             }
           },
+          "provided_by": {
+            "connection pool": {
+              "units_per_host": 1000,
+              "count": 1,
+              "existing_count": 1
+            }
+          },
           "monthly_cost_delta_usd": null,
           "price_refs": [
             "enterprise-queue"

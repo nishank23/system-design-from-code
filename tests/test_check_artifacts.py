@@ -291,7 +291,9 @@ def edit_model(change, refresh=True):
 
 
 def set_evidence(index, *entries, **kwargs):
-    return edit_model(lambda m: m["components"][index].update(evidence=list(entries)), **kwargs)
+    """Replace one component's evidence. Its limit is marked assumed, so only the citation rules are in play:
+    whether the quotes still contain the limit is tested in test_card_plausibility.LimitEvidenceTests."""
+    return edit_model(lambda m: m["components"][index].update(evidence=list(entries), limit_basis="assumed"), **kwargs)
 
 
 class QuotedEvidenceTests(ArtifactCase):
@@ -383,7 +385,8 @@ class QuotedEvidenceTests(ArtifactCase):
 
     def add_component(self, evidence, **step):
         def change(repo, out):
-            component = dict(self.ADDED) if evidence is None else {**self.ADDED, "evidence": evidence}
+            # These tests are about the citation; the added limit is declared assumed.
+            component = {**self.ADDED, "limit_basis": "assumed", **({} if evidence is None else {"evidence": evidence})}
             support.edit_json(out / "plan.json", lambda p: p["steps"][0].update(add_components=[component], **step))
         return change
 
@@ -436,7 +439,7 @@ class CapacityFileTests(ArtifactCase):
                                "capacity.json must be a JSON object")
 
     def test_model_changed_after_the_calculator_ran_fails(self):
-        raise_limit = edit_model(lambda m: m["components"][1].update(limit=250), refresh=False)
+        raise_limit = edit_model(lambda m: m["components"][1].update(limit=250, limit_basis="assumed"), refresh=False)
         checks, _ = self.assert_fails_with(
             "terraform_lambda", raise_limit,
             "capacity.json first_failure differs from a fresh capacity_calc.py run on model.json")

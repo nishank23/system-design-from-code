@@ -3,9 +3,11 @@
   "steps": [
     {"title": "Move Postgres to a larger host with max_connections 300",
      "changes": {"Postgres max_connections": {"limit": 300}},
+     "provided_by": {"Postgres max_connections": {"units_per_host": 300, "count": 1, "price_ref": "db-host-large"}},
      "monthly_cost_delta": 40, "price_refs": ["db-host-large"]},
     {"title": "Raise pool_size to 50 per worker",
      "changes": {"app DB connection pool": {"limit": 200}},
+     "provided_by": {"app DB connection pool": {"units_per_host": 200, "count": 1, "existing_count": 1}},
      "monthly_cost_delta": 0}
   ]
 }
