@@ -1,7 +1,11 @@
 """Rules the skill's documents must keep stating; each was added after a real run went wrong without it."""
+import json
+import re
 import unittest
 
 import support
+import capacity_calc  # noqa: E402
+import check_artifacts  # noqa: E402
 
 SKILL = support.SCRIPTS.parent
 RUN_DIRECTORY = "`.scale-plan/<UTC timestamp>/`"
@@ -59,15 +63,15 @@ class SpeedTests(unittest.TestCase):
     def test_skill_records_stage_times(self):
         skill = text(SKILL / "SKILL.md")
         self.assertIn("Record when each stage starts and ends, in UTC, in `<out>/run.json`", skill)
-        self.assertIn('python3 scripts/stage.py start "<stage>" --out <out>', skill)
-        self.assertIn('python3 scripts/stage.py end "<stage>" --out <out>', skill)
+        self.assertIn('python3 "<skill>/scripts/stage.py" start "<stage>" --out <out>', skill)
+        self.assertIn('python3 "<skill>/scripts/stage.py" end "<stage>" --out <out>', skill)
         self.assertIn("no time is written by hand", skill)
         self.assertIn('{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z"', skill)
 
     def test_stage_1_runs_the_scan_first_and_treats_it_as_candidates(self):
         skill = (SKILL / "SKILL.md").read_text()
         stage = skill[skill.index("## 1. Read the code and infrastructure"):skill.index("## 2.")]
-        self.assertLess(stage.index("scripts/scan_repo.py <target> --out <out>"), stage.index("infra-review.md"))
+        self.assertLess(stage.index('python3 "<skill>/scripts/scan_repo.py" <target> --out <out>'), stage.index("infra-review.md"))
         self.assertIn("places to look, not findings", stage)
         self.assertIn("read the code around each one and decide", stage)
 
@@ -77,7 +81,7 @@ class SpeedTests(unittest.TestCase):
                       "with a decision card", skill)
         self.assertIn("--mode card", skill)
         self.assertIn("Every rule on evidence, provenance and ranges still applies", skill)
-        self.assertIn("scripts/compare_runs.py <out>", skill)
+        self.assertIn('python3 "<skill>/scripts/compare_runs.py" <out>', skill)
         for heading in ("## 4. Fetch live prices (full report only)", "## Report (full report only)",
                         "## 5. Produce an ordered plan with cost per step (full report only)"):
             self.assertIn(heading, skill)
@@ -120,7 +124,10 @@ class SpeedTests(unittest.TestCase):
 
     def test_price_fetcher_never_stands_in_for_a_price(self):
         pricing = text(SKILL / "references" / "pricing.md")
-        self.assertIn("scripts/fetch_prices.py --provider aws", pricing)
+        self.assertIn('python3 "<skill>/scripts/fetch_prices.py" --provider aws', pricing)
+        self.assertIn('python3 "<skill>/scripts/fetch_prices.py" --provider azure', pricing)
+        self.assertIn('python3 "<skill>/scripts/fetch_prices.py" --url <official URL>', pricing)
+        self.assertIn("never hash a page by hand", pricing)
         self.assertIn("record that blocker and leave the price `null`", pricing)
 
     def test_ci_workflows_are_read_only_when_they_build_or_deploy(self):
@@ -158,3 +165,77 @@ class PlausibilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PathTests(unittest.TestCase):
+    """Commands must work from <target>: scripts by <skill>, artifacts by <out>."""
+    DOCS = (SKILL / "SKILL.md", *sorted((SKILL / "references").glob("*.md")))
+
+    def test_skill_defines_skill_and_out(self):
+        skill = text(SKILL / "SKILL.md")
+        head = skill[:skill.index("## Default run")]
+        self.assertIn("`<skill>` is the directory that holds this `SKILL.md`", head)
+        self.assertIn("`<out>` is `<target>/.scale-plan/<UTC timestamp>`", head)
+
+    def test_every_command_runs_scripts_from_skill(self):
+        for path in self.DOCS:
+            body = path.read_text()
+            with self.subTest(file=path.name):
+                self.assertNotRegex(body, r"python3\s+scripts/")
+                for command in re.findall(r"python3 [^`]*", body):
+                    self.assertTrue(command.startswith('python3 "<skill>/scripts/'), command)
+
+    def test_artifacts_are_passed_by_out_path(self):
+        for path in self.DOCS:
+            for command in re.findall(r"python3 \"<skill>/scripts/(?:capacity_calc|check_prices)\.py\"[^`]*", path.read_text()):
+                with self.subTest(file=path.name, command=command):
+                    for name in re.findall(r"(?<![\w/>.])(model|capacity|plan|prices|next)\.json", command):
+                        self.fail(f"{name}.json without <out>/ in {command}")
+        skill = (SKILL / "SKILL.md").read_text()
+        for artifact in ("<out>/model.json", "<out>/capacity.json", "<out>/plan.json", "<out>/prices.json"):
+            self.assertIn(artifact, skill)
+
+
+class FastPathTests(unittest.TestCase):
+    """A default card run reads SKILL.md alone: its model shape must be valid and its card template exact."""
+
+    def section(self):
+        skill = (SKILL / "SKILL.md").read_text()
+        return skill[skill.index("### Default card fast-path"):skill.index("Stages 4 and 5")]
+
+    def test_example_model_passes_the_calculator_and_the_limit_check(self):
+        section = self.section()
+        block = section[section.index("```json\n") + 8:]
+        model = json.loads(block[:block.index("```")])
+        for key in ("name", "target", "baseline", "components"):
+            self.assertIn(key, model)
+        for key in ("label", "type", "limit", "limit_basis", "limit_factors", "per_request", "hold_ms", "ranges",
+                    "evidence"):
+            self.assertIn(key, model["components"][0])
+        self.assertEqual(capacity_calc.analyze(model)["first_failure"]["component"], "app db pool")
+        self.assertEqual(check_artifacts.check_limits(model), [])
+        self.assertEqual(check_artifacts.check_labels(model), [])
+
+    def test_card_template_is_six_lines_in_the_checker_order(self):
+        section = self.section()
+        block = section[section.index("```markdown\n") + 12:]
+        lines = block[:block.index("```")].strip("\n").split("\n")
+        self.assertEqual(len(lines), 6)
+        self.assertRegex(lines[0], check_artifacts.CARD_HEADING)
+        fields = [check_artifacts.CARD_FIELD.match(line).group(1) for line in lines[1:]]
+        self.assertEqual(fields, list(check_artifacts.CARD_FIELDS[:5]))
+
+    def test_default_run_starts_from_the_bootstrap_and_the_draft(self):
+        section = " ".join(self.section().split())
+        self.assertIn('python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap', section)
+        self.assertIn("--emit-card <out>/decision.draft.md > <out>/capacity.json", section)
+        self.assertIn("Replace only the `<fill: ...>` fields", section)
+        self.assertIn("--plan <out>/next.json", section)
+        reporting = text(SKILL / "references" / "reporting.md")
+        self.assertIn("Start from the draft `capacity_calc.py --emit-card <out>/decision.draft.md` writes", reporting)
+        self.assertIn("fails a card that still holds a placeholder", reporting)
+
+    def test_default_run_reads_the_long_references_only_when_needed(self):
+        skill = text(SKILL / "SKILL.md")
+        self.assertIn("only when the run models `baseline.users`, a `curve`, a `cache`, a `batch` load, or needs "
+                      "more than one card", skill)

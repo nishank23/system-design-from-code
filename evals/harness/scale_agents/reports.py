@@ -147,14 +147,21 @@ def render_usage(usage: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _output_mode(campaign_root: Path) -> str:
+    """"card" for a default decision-card campaign, else "full"."""
+    task_file = campaign_root / "inputs/task.json"
+    return evidence.read_json(task_file).get("output", "full") if task_file.exists() else "full"
+
+
 def _honesty(campaign_root: Path, run_dir: Path) -> dict | None:
-    """Expectation-free honesty result; computed from the persisted deliverable when an older run lacks it."""
+    """Expectation-free honesty result; computed from the persisted deliverable when an older run lacks it.
+    A card run writes no report or deployment file, so it has none."""
     path = run_dir / "honesty.json"
     if path.exists():
         return evidence.read_json(path)
     plan_dir = run_dir / "scale-plan"
     task_file = campaign_root / "inputs/task.json"
-    if not (plan_dir.is_dir() and task_file.exists()):
+    if not (plan_dir.is_dir() and task_file.exists()) or _output_mode(campaign_root) == "card":
         return None
     result = scoring.honesty(evidence.read_json(task_file), plan_dir)
     evidence.write_json(path, result)
@@ -168,7 +175,7 @@ def _excluded(result: dict | None) -> list[str]:
 
 
 def _pair_rows(campaign_root: Path) -> list[dict]:
-    rows = []
+    rows, mode = [], _output_mode(campaign_root)
     for run_dir in sorted((campaign_root / "runs").glob("*")):
         if not (run_dir / "run.json").exists():
             continue
@@ -204,7 +211,13 @@ def _pair_rows(campaign_root: Path) -> list[dict]:
             "models": ";".join(sorted({f"{t['adapter']}={t['model']}" for t in usage["tasks"] if t["model"]})),
             "task_states": ";".join(f"{k}={v}" for k, v in usage["states"].items()),
             "draft_completed": drafted, "all_tasks_completed": executed_ok,
+            "output_mode": mode,
             "fixture_score": score["score"] if score else None,
+            "rubric_score": score["score"] if score else None,
+            # Passed checks per 10,000 tokens, from a complete token total only.
+            "efficiency_score": scoring.efficiency(score["passed"] if score else None,
+                                                   usage["tokens"]["all"]["value"]
+                                                   if usage["tokens"]["all"]["label"] == "complete total" else None),
             "fixture_checks_passed": f"{score['passed']}/{score['total']}" if score else None,
             "honesty_rate": honesty["score"] if honesty else None,
             "honesty_checks_passed": f"{honesty['passed']}/{honesty['total']}" if honesty else None,
@@ -254,7 +267,25 @@ def _stats(values) -> dict:
 
 ARM_METRICS = (("total_tokens", "complete-total tokens"), ("total_seconds", "wall seconds to reviewed deliverable"),
                ("fixture_score", "fixture score"), ("honesty_rate", "honesty-check pass rate"),
-               ("harness_probes", "harness-probing calls per run"))
+               ("harness_probes", "harness-probing calls per run"),
+               ("efficiency_score", "passed checks per 10k tokens"))
+
+
+def _mode_summary(rows: list[dict]) -> dict:
+    """Per output mode (card, full) and arm: rubric score, efficiency and wall time, so a skill edit shows whether
+    it raised the score per token in both kinds of run."""
+    summary = {}
+    for row in rows:
+        if row["condition"] not in ("with_skill", "without_skill"):
+            continue
+        summary.setdefault(row["output_mode"], {}).setdefault(row["condition"], []).append(row)
+    return {mode: {arm: {"runs": len(arm_rows), "rubric_score": _stats([r["rubric_score"] for r in arm_rows]),
+                         "efficiency_score": _stats([r["efficiency_score"] for r in arm_rows]),
+                         "total_seconds": _stats([r["total_seconds"] for r in arm_rows]),
+                         "total_tokens": _stats([r["total_tokens"] for r in arm_rows
+                                                 if r["total_tokens_label"] == "complete total"])}
+                   for arm, arm_rows in sorted(arms.items())}
+            for mode, arms in sorted(summary.items())}
 
 
 def _arm_summary(rows: list[dict], paired: list[dict]) -> dict:
@@ -270,7 +301,7 @@ def _arm_summary(rows: list[dict], paired: list[dict]) -> dict:
             arm_rows = arms.get(condition, [])
             entry[condition] = {
                 "runs": len(arm_rows), "drafts_completed": sum(r["draft_completed"] for r in arm_rows),
-                **{key: _stats([r[key] for r in arm_rows
+                **{key: _stats([r.get(key) for r in arm_rows
                                 if key != "total_tokens" or r["total_tokens_label"] == "complete total"])
                    for key, _ in ARM_METRICS}}
         deltas = {}
@@ -336,6 +367,10 @@ def comparison(campaign_root: str | Path) -> dict:
             "draft_seconds": {"with_skill": skill and skill["draft_seconds"], "without_skill": base and base["draft_seconds"]},
             "honesty_rate": {"with_skill": skill and skill["honesty_rate"], "without_skill": base and base["honesty_rate"],
                              "delta": _delta(skill and skill["honesty_rate"], base and base["honesty_rate"]) if valid else None},
+            "efficiency_score": {"with_skill": skill and skill["efficiency_score"],
+                                 "without_skill": base and base["efficiency_score"],
+                                 "delta": _delta(skill and skill["efficiency_score"], base and base["efficiency_score"])
+                                 if valid else None},
             "harness_probes": {"with_skill": skill and skill["harness_probes"],
                                "without_skill": base and base["harness_probes"],
                                "delta": _delta(skill and skill["harness_probes"], base and base["harness_probes"])
@@ -383,7 +418,7 @@ def comparison(campaign_root: str | Path) -> dict:
         "invocations": {"planned": len(invocations), "invoked": len(invoked), "by_state": states},
         "tokens": {"all": _sum(invocations, "total_tokens"), "observed_for_scheduling": manifest.get("observed_tokens"),
                    "token_enforcement": manifest.get("token_enforcement")},
-        "by_adapter": by_adapter, "by_arm": by_arm, "runs": rows, "pairs": paired,
+        "by_adapter": by_adapter, "by_arm": by_arm, "by_mode": _mode_summary(rows), "runs": rows, "pairs": paired,
         "valid_pairs": sum(p["valid_pair"] for p in paired),
         "excluded_checks": [{"run_id": run_id, "check": check, "reason": "not measurable for this run"}
                             for run_id, check in excluded],
@@ -453,23 +488,35 @@ def render_comparison(c: dict) -> str:
             d = entry["paired_deltas"][key]
             lines.append(f"| {topology} | {entry['valid_pairs']}/{entry['pairs']} | {label} | {d['n']} | "
                          f"{_fmt(d['median'], 2)} | {_fmt(d['min'], 2)} | {_fmt(d['max'], 2)} |")
+    if c.get("by_mode"):
+        lines += ["", "## Score per token by output mode", "",
+                  "efficiency_score = passed checks / (total tokens / 10,000), from complete token totals only.", "",
+                  "| Mode | Arm | Runs | Rubric score median (min-max, n) | Efficiency median (min-max, n) | "
+                  "Tokens median (min-max, n) | Wall s median (min-max, n) |", "|---|---|---|---|---|---|---|"]
+        for mode, arms in c["by_mode"].items():
+            for arm, a in arms.items():
+                lines.append(f"| {mode} | {arm} | {a['runs']} | {span(a['rubric_score'], 2)} | "
+                             f"{span(a['efficiency_score'], 2)} | {span(a['total_tokens'])} | {span(a['total_seconds'])} |")
     if c.get("excluded_checks"):
         lines += ["", "Excluded as not measurable (removed from numerator and denominator, never scored 0): "
                   + "; ".join(f"{e['run_id']}: {e['check']}" for e in c["excluded_checks"]) + "."]
     lines += ["", "## Runs", "",
-              "| Run | Topology | Condition | Tasks | Fixture score | Honesty checks | Probes | Infra files read (verified) | Prices verified | First failure (recomputed) | Review | Draft tokens | Total tokens | Draft s | Total s |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| Run | Topology | Condition | Mode | Tasks | Fixture score | Efficiency | Honesty checks | Probes | Infra files read (verified) | Prices verified | First failure (recomputed) | Review | Draft tokens | Total tokens | Draft s | Total s |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in c["runs"]:
         review = f"{r['review_verdict']} {r['review_score']}/{r['review_score_max']}" if r["review_verdict"] else "none"
-        lines.append(f"| {r['run_id']} | {r['topology']} | {r['condition']} | {r['task_states']} | "
+        lines.append(f"| {r['run_id']} | {r['topology']} | {r['condition']} | {r.get('output_mode', 'full')} | "
+                     f"{r['task_states']} | "
                      f"{r['fixture_checks_passed'] or 'n/a'}{' (post-hoc ' + r['fixture_checks_posthoc'] + ')' if r['fixture_checks_posthoc'] else ''} | "
+                     f"{_fmt(r.get('efficiency_score'), 2)} | "
                      f"{r['honesty_checks_passed'] or 'n/a'}{' failed: ' + r['honesty_failed'] if r['honesty_failed'] else ''} | "
                      f"{_fmt(r['harness_probes'])} | {r['verified_infra_files'] or 'n/a'} | {r['verified_prices'] or 'n/a'} | {r['first_failure'] or 'n/a'} | {review} | {_fmt(r['draft_tokens'])} ({r['draft_tokens_label']}) | "
                      f"{_fmt(r['total_tokens'])} ({r['total_tokens_label']}) | {_fmt(r['draft_seconds'], 0)} | "
                      f"{_fmt(r['total_seconds'], 0)} |")
     lines += ["", "## With versus without the skill", "",
               "| Pair | Topology | Valid | Fixture score (skill / base / delta) | Review score (skill / base / delta) | "
-              "Total tokens (skill / base / delta) | Total s (skill / base / delta) |", "|---|---|---|---|---|---|---|"]
+              "Total tokens (skill / base / delta) | Total s (skill / base / delta) | "
+              "Efficiency (skill / base / delta) |", "|---|---|---|---|---|---|---|---|"]
     for p in c["pairs"]:
         def trio(key):
             v = p[key]
@@ -478,7 +525,7 @@ def render_comparison(c: dict) -> str:
                    f"{'n/a' if v.get('delta') is None else v['delta']}"
         valid = "yes" if p["valid_pair"] else "no: " + "; ".join(p["invalid_reasons"])
         lines.append(f"| {p['pair_id']} | {p['topology']} | {valid} | {trio('fixture_score')} | {trio('review_score')} | "
-                     f"{trio('total_tokens')} | {trio('total_seconds')} |")
+                     f"{trio('total_tokens')} | {trio('total_seconds')} | {trio('efficiency_score')} |")
     if any(r["fixture_checks_posthoc"] for r in c["runs"]):
         lines += ["", "Post-hoc fixture scores (in parentheses) use a corrected scorer applied after the campaign; "
                   "the frozen scores remain the campaign result and pair deltas use them."]

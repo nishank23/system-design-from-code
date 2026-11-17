@@ -26,7 +26,7 @@ Read every discovered infrastructure file in full, not only matching lines. Foll
 
 ## infra-coverage.json
 
-Write:
+Start from the file `scan_repo.py --bootstrap` writes: every discovered infrastructure file, `unread`, with test-and-lint CI already `ci-non-deploy` and external references already in `unresolved`. Update each entry as you read it. It holds:
 
 - `files[]`: `path` (repo-relative), `read_status` (`complete`, `partial` or `unread`), `classification` (`deployed-intent`, `alternative-environment`, `example/test`, `ci-non-deploy`, `unresolved`), `environment`, resources, resolved values.
 - `unresolved`: external modules, unknown overrides, ambiguous environments, each linked to the affected limit, step or price.
@@ -34,7 +34,7 @@ Write:
 
 **CI workflows.** A CI file (`.github/workflows/`, `.gitlab-ci.yml`, `.circleci/`) must be read in full only when it builds, deploys or sets runtime resources: an image or artefact build, a deploy tool or cloud CLI, a deployment environment, a call to a remote workflow. The checker decides this from the file's content and lists the rest under `ci_non_deploy_files`; those test and lint workflows need not be read or listed, and do not block complete coverage. If you list one, give it `classification` `ci-non-deploy`.
 
-`scripts/check_artifacts.py` discovers infrastructure files itself and overwrites `status` with the computed value (keeping yours as `declared_status`). It is `complete` only when every discovered file other than a `ci-non-deploy` workflow is listed with `read_status: complete`, no external module or unresolved reference exists, and `unresolved` is empty; `absent` when nothing is found; otherwise `partial`. It lists missing and unread files. `read_status` is self-reported, so set it to `complete` only for files you actually read in full. Complete coverage proves source review, not deployed state.
+`"<skill>/scripts/check_artifacts.py"` discovers infrastructure files itself and overwrites `status` with the computed value (keeping yours as `declared_status`). It is `complete` only when every discovered file other than a `ci-non-deploy` workflow is listed with `read_status: complete`, no external module or unresolved reference exists, and `unresolved` is empty; `absent` when nothing is found; otherwise `partial`. It lists missing and unread files. `read_status` is self-reported, so set it to `complete` only for files you actually read in full. Complete coverage proves source review, not deployed state.
 
 ## deployment.json
 

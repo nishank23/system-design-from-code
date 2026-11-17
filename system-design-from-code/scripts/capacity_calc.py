@@ -4,6 +4,11 @@
 Usage:
   capacity_calc.py model.json
   capacity_calc.py model.json --plan plan.json --prices prices.json --format json
+  capacity_calc.py OUT/model.json --format json --emit-card OUT/decision.draft.md > OUT/capacity.json
+
+--emit-card writes a draft decision card for the first failure at model.json's target, with every part the
+calculator decides already in place (see check_artifacts.card_draft); the fields left to write are marked
+<fill: ...>. It reads plan.json and prices.json beside the draft when they exist.
 
 The import API is analyze(model, plan=None, prices=None). It returns JSON-serializable data
 and raises ValueError for invalid inputs. Standard library only.
@@ -33,6 +38,10 @@ RANGE_FIELDS = ("hold_ms", "per_request", "per_request_mb", "hit_ratio")  # inpu
 RANGE_BASES = ("assumed", "theoretical")
 SENSITIVITY_INPUTS = ("limit", "per_request", "per_request_mb", "per_gb", "hold_ms", "hit_ratio")
 SENSITIVITY_FACTORS = (0.5, 2)
+ENDPOINT_FIELDS = ("per_request", "per_request_mb", "hold_ms")  # what an endpoint may say about a component
+QUEUEING_MODELS = ("mmc",)
+LATENCY_CURVE = (0.7, 0.8, 0.9, 0.95)  # utilizations at which the p95 latency multiplier is reported
+P95_TAIL = 0.05
 LOAD_PER_MONTH = {"second": HOURS_PER_MONTH * 3600, "minute": HOURS_PER_MONTH * 60, "hour": HOURS_PER_MONTH,
                   "day": HOURS_PER_MONTH / 24}
 
@@ -142,6 +151,13 @@ def validate_component(c, where):
         fail(f"{where} '{c['name']}'.basis must be one of {BASES}")
     if c.get("verify_with") is not None and not isinstance(c["verify_with"], str):
         fail(f"{where} '{c['name']}'.verify_with must be a string")
+    if "queueing" in c:
+        if c["queueing"] not in QUEUEING_MODELS:
+            fail(f"{where} '{c['name']}'.queueing must be one of {QUEUEING_MODELS}")
+        if c["type"] != "concurrency":
+            fail(f"{where} '{c['name']}'.queueing applies only to concurrency components")
+        if c["limit"] < 1:
+            fail(f"{where} '{c['name']}'.queueing needs a limit of at least 1 (the number of servers)")
     ranges = c.get("ranges")
     if ranges is not None:
         if not isinstance(ranges, dict):
@@ -159,6 +175,120 @@ def validate_component(c, where):
                 fail(f"{at}: needs low <= {key} <= high (a step that changes {key} must change its range too)")
             if key == "hit_ratio" and high > 1:
                 fail(f"{at}.high must be at most 1")
+
+
+def _compile_endpoints(model):
+    """Fold model["endpoints"] into its components, in place: per_request (or per_request_mb) becomes the
+    share-weighted sum over endpoints and hold_ms the demand-weighted mean, so per_request x hold_ms, and with
+    it demand, is exactly the sum of the endpoints' demands. Each compiled component gets "drivers": every
+    endpoint's share of its demand, largest first. A component's own value of a compiled field must equal the
+    compiled one (so a model compiled before compiles the same); otherwise it is an error."""
+    endpoints = model.get("endpoints")
+    if endpoints is None:
+        return
+    if not isinstance(endpoints, list) or not endpoints:
+        fail("endpoints must be a non-empty list")
+    comps = {c.get("name"): c for c in model.get("components") or [] if isinstance(c, dict)}
+    parts, total, names = {}, 0.0, set()
+    for i, e in enumerate(endpoints):
+        at = f"endpoints[{i}]"
+        if not isinstance(e, dict):
+            fail(f"{at} must be an object")
+        name = _text(e.get("name"), f"{at}.name")
+        if name in names:
+            fail(f"duplicate endpoint name '{name}'")
+        names.add(name)
+        share = _number(e.get("share"), f"{at} '{name}'.share", positive=True)
+        if share > 1:
+            fail(f"{at} '{name}'.share must be at most 1 (a fraction of baseline.load)")
+        total += share
+        uses = e.get("components")
+        if not isinstance(uses, dict) or not uses:
+            fail(f"{at} '{name}'.components must map component names to their per-request use")
+        for comp, use in uses.items():
+            where = f"{at} '{name}'.components['{comp}']"
+            if comp not in comps:
+                fail(f"{where}: no component of that name")
+            kind = comps[comp].get("type")
+            if kind not in ("throughput", "concurrency", "memory", "cache"):
+                fail(f"{where}: a {kind} component is not driven per request")
+            if not isinstance(use, dict) or set(use) - set(ENDPOINT_FIELDS):
+                fail(f"{where} must be an object of {ENDPOINT_FIELDS}")
+            field = "per_request_mb" if kind == "memory" else "per_request"
+            per = _number(use.get(field, 1 if kind != "memory" else None), f"{where}.{field}")
+            hold = None
+            if kind in ARRIVAL_TYPES:
+                if "hold_ms" not in use:
+                    fail(f"{where}: a {kind} component needs hold_ms")
+                hold = _number(use["hold_ms"], f"{where}.hold_ms")
+            elif "hold_ms" in use:
+                fail(f"{where}: hold_ms applies only to concurrency and memory components")
+            parts.setdefault(comp, []).append((name, share, per, hold))
+    if total > 1 + 1e-9:
+        fail(f"endpoint shares add up to {total:g}; they are fractions of baseline.load and may total at most 1")
+    for comp, rows in parts.items():
+        c, field = comps[comp], "per_request_mb" if comps[comp]["type"] == "memory" else "per_request"
+        weights = [share * per * (hold if hold is not None else 1) for _, share, per, hold in rows]
+        compiled = {field: sum(share * per for _, share, per, _ in rows)}
+        if c["type"] in ARRIVAL_TYPES:
+            # hold_ms weighted by each endpoint's checkouts, so per_request x hold_ms is the summed demand
+            checkouts = compiled[field]
+            compiled["hold_ms"] = sum(w for w in weights) / checkouts if checkouts else 0.0
+        for key, value in compiled.items():
+            if key in c and not math.isclose(c[key], value, rel_tol=1e-9, abs_tol=1e-12):
+                fail(f"component '{comp}'.{key} is {c[key]:g} but its endpoints give {value:g}; "
+                     "leave it out and let the endpoints set it")
+            c[key] = value
+        whole = sum(weights)
+        c["drivers"] = sorted(({"endpoint": name, "share_of_demand": (w / whole) if whole else 0.0}
+                               for (name, *_), w in zip(rows, weights)),
+                              key=lambda d: (-d["share_of_demand"], d["endpoint"]))
+
+
+def _erlang_c(servers, offered):
+    """Probability that an arrival waits in an M/M/c queue with `servers` and `offered` Erlangs; 1 when the
+    queue is unstable (offered >= servers)."""
+    if offered <= 0:
+        return 0.0
+    if offered >= servers:
+        return 1.0
+    blocking = 1.0  # Erlang B by its stable recursion
+    for k in range(1, servers + 1):
+        blocking = offered * blocking / (k + offered * blocking)
+    return servers * blocking / (servers - offered * (1 - blocking))
+
+
+def _p95_multiplier(servers, offered):
+    """p95 response time (wait plus service) over the unloaded p95 (service alone, S ln 20), for M/M/c with
+    exponential service. None when the queue is unstable. With service time 1, the response tail is
+    P(T > t) = e^-t + Pw (e^-t - e^-theta t) / (theta - 1), theta = servers - offered; solved for 0.05."""
+    if offered >= servers:
+        return None
+    wait, theta = _erlang_c(servers, offered), servers - offered
+
+    def tail(t):
+        if abs(theta - 1) < 1e-9:
+            return math.exp(-t) * (1 + wait * t)
+        return math.exp(-t) + wait * (math.exp(-t) - math.exp(-theta * t)) / (theta - 1)
+    unloaded = math.log(1 / P95_TAIL)
+    low, high = 0.0, unloaded
+    while tail(high) > P95_TAIL:
+        high *= 2
+    for _ in range(100):
+        mid = (low + high) / 2
+        low, high = (mid, high) if tail(mid) > P95_TAIL else (low, mid)
+    return high / unloaded
+
+
+def queueing(c, utilization):
+    """The latency block for a concurrency component with "queueing": "mmc" at one utilization."""
+    servers = max(1, int(c["limit"]))
+    offered = utilization * c["limit"]
+    wait = _erlang_c(servers, offered)
+    stable = offered < servers
+    return {"model": "mmc", "servers": servers, "wait_probability": wait,
+            "mean_latency_multiplier": (1 + wait / (servers - offered)) if stable else None,
+            "p95_latency_multiplier": _p95_multiplier(servers, offered)}
 
 
 def validate_usage_cost(u, where):
@@ -295,6 +425,7 @@ def validate_model(model):
     comps = model.get("components")
     if not isinstance(comps, list) or not comps:
         fail("model needs a non-empty components list")
+    _compile_endpoints(model)
     names = set()
     for i, c in enumerate(comps):
         validate_component(c, f"components[{i}]")
@@ -472,6 +603,11 @@ def fmt_point(value, unit):
     return "no demand per unit" if value is None else f"{value:,.0f} {unit}" if value >= 1e4 else f"{value:.4g} {unit}"
 
 
+def fmt_latency(value):
+    """A p95 latency multiplier as the report words it; None is a queue that never drains."""
+    return "unbounded (the pool is full)" if value is None else f"x{value:.2f}"
+
+
 def fmt_mult(m):
     return "no demand under this scenario" if m is None or math.isinf(m) else f"{m:.2f}x"
 
@@ -493,6 +629,8 @@ def _failure(components, base, threshold):
         return {**out, "status": "no baseline load; no load-driven component to rank" if zero
                 else "no demand under this scenario"}
     out.update(component=c["name"], break_load=key)
+    if c.get("drivers"):
+        out["top_driver"] = c["drivers"][0]
     if any(x.get("ranges") for x in components):
         # Ranges only when the model has any, so a model without them gives the output it always did.
         spans = [(x, _spread(x, lambda v: _rank(v, base))) for x in sorted(components, key=lambda x: _rank(x, base))]
@@ -670,7 +808,9 @@ def _scenario_result(model, scenario, prices=None):
                          **({"break_users_range": _spread(c, lambda v: _users_at(v, base))} if "users" in base else {})}
                         if c.get("ranges") else {}),
                      "evidence": c.get("evidence", []), "basis": c.get("basis"),
-                     "verify_with": c.get("verify_with")})
+                     "verify_with": c.get("verify_with"),
+                     **({"top_driver": c["drivers"][0], "drivers": c["drivers"]} if c.get("drivers") else {}),
+                     **({"latency": queueing(c, u)} if c.get("queueing") else {})})
     return {**scenario, "load": load, "load_unit": base["load_unit"], "data_gb": data,
             "components": rows, "failed_components": [c["name"] for c in rows if c["status"] == "fail"],
             "covered": all(c["utilization"] < 1 for c in rows),
@@ -912,6 +1052,16 @@ def analyze(model, plan=None, prices=None):
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
     result["target_ready"] = result["target"]["ready"] if target else None
+    queued = [c for c in model["components"] if c.get("queueing")]
+    if queued:
+        result["latency_by_utilization"] = {c["name"]: {f"{u:.0%}": queueing(c, u)["p95_latency_multiplier"]
+                                                        for u in LATENCY_CURVE} for c in queued}
+        if target:
+            result["p95_latency_multiplier_at_target"] = {
+                row["name"]: row["latency"]["p95_latency_multiplier"]
+                for row in result["target"]["components"] if "latency" in row}
+        warnings.append("Queueing on " + ", ".join(f"'{c['name']}'" for c in queued) + ": latency multipliers use "
+                        "M/M/c (Erlang C, exponential hold times); burstier traffic or hold times wait longer.")
     if _factors(model):
         result["sensitivity"] = _sensitivity(model, _factors(model))
     if plan is not None:
@@ -985,6 +1135,14 @@ def _render_scenarios(result):
         out.append("Card wording (break points in active users, two significant figures):")
         out.extend(f"- {c.get('label') or c['name']}: {fmt_users(c['break_users'], c.get('break_users_range'))}"
                    for c in first if c.get("break_users") is not None)
+    if failure.get("top_driver"):
+        out.append(f"Largest share of its demand: {failure['top_driver']['endpoint']} "
+                   f"({failure['top_driver']['share_of_demand']:.0%}).")
+    for name, curve in (result.get("latency_by_utilization") or {}).items():
+        at_target = (result.get("p95_latency_multiplier_at_target") or {}).get(name, "absent")
+        out.append(f"Queueing (M/M/c) on {name}: p95 latency " + ", ".join(
+            f"{fmt_latency(value)} at {u}" for u, value in curve.items())
+                   + ("" if at_target == "absent" else f"; {fmt_latency(at_target)} at the target") + ".")
     for s in result["scenarios"]:
         out.append(f"{s['name']}: raw capacity {'covered' if s['covered'] else 'failed'}; headroom {'ready' if s['ready'] else 'not ready'}.")
     if "usage_costs" in result["scenarios"][0]:
@@ -1066,15 +1224,30 @@ def load(path):
         fail(f"cannot read {path}: {e}")
 
 
-def main():
+def emit_card(model, result, path):
+    """Write check_artifacts.card_draft for this model to path. Raises ValueError when no draft can be made."""
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import check_artifacts  # imported here: check_artifacts imports this module
+    path = Path(path)
+    out = path.parent
+    side = {name: json.loads((out / name).read_text()) if (out / name).is_file() else None
+            for name in ("plan.json", "prices.json")}
+    text = check_artifacts.card_draft(model, result, out, side["plan.json"], side["prices.json"])
+    path.write_text(text)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("model")
     parser.add_argument("--plan")
     parser.add_argument("--prices", help="prices.json; without it usage costs are unknown")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
-    args = parser.parse_args()
+    parser.add_argument("--emit-card", metavar="PATH", help="also write a draft decision card (decision.draft.md)")
+    args = parser.parse_args(argv)
     try:
-        result = analyze(load(args.model), load(args.plan) if args.plan else None,
+        model = load(args.model)
+        result = analyze(model, load(args.plan) if args.plan else None,
                          load(args.prices) if args.prices else None)
         if args.format == "json":
             print(json.dumps(result, indent=2, allow_nan=False))
@@ -1085,6 +1258,13 @@ def main():
     except (ValueError, OverflowError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    if args.emit_card:
+        try:
+            emit_card(model, analyze(model) if args.plan else result, args.emit_card)
+        except (ValueError, OSError) as error:
+            print(f"error: no card draft: {error}", file=sys.stderr)
+            return 1
+        print(f"wrote {args.emit_card}", file=sys.stderr)
     return 0
 
 

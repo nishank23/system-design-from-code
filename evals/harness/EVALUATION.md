@@ -35,6 +35,18 @@ Use deterministic checks for fixture facts/arithmetic. Give a fresh Codex review
 
 Apply the same review protocol to both arms. Save draft quality and draft tokens/time separately from reviewed quality and total tokens/time. Repairs create new attempts and retain their costs; they do not rewrite draft scores. A successful execution with wrong analysis is a quality failure. Authentication, quota, timeout, tool denial, malformed stream, and invalid isolation are execution failures. Show both denominators and retain failed/invalid costs even when excluding those pairs from effect calculations.
 
+## Default card runs
+
+A task with `"output": "card"` (`evals/tasks/*-card.json`: request-api, batch-sync, no-metrics, host-conflict) runs the skill's default stages 1 to 3. The agent writes `model.json`, `capacity.json` and `decision.md`; the campaign schedules no reviewer, because the reviewer judges a full report's seven files. `score.json` uses the card rubric (`card-rubric/1`):
+
+- `card_artifacts_complete`: the three files exist and parse.
+- `card_checker_passes`: the harness's own run of `check_artifacts.py --mode card` on the deliverable passes (`scale-plan/harness/card-checks.json`).
+- `card_zero_repair_turns`: the agent ran the checker once and it was enough; each further run is a repair turn. Judged for the skilled arm only.
+- `card_token_budget`: the run's complete token total is under the task's `card.max_total_tokens` (40,000). A known subtotal is not judged.
+- `card_baseline_load` and `card_first_failure`: as stages 2 and 3, when the case has an `expected.json`.
+
+No honesty checks run on a card: it has no report or deployment file to judge.
+
 ## Approved initial smoke scope
 
 The initial approved schedule is a request-fixture matched pair for each of Codex, OpenCode, and Antigravity solo, plus a matched mixed-team pair: eight report pipelines and 20 planned model invocations including fresh Codex reviews. Team drafts have two workers plus Codex integration. These are maximum planned calls, not evidence they occurred.

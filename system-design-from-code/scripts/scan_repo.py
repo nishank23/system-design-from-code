@@ -2,7 +2,7 @@
 """List the lines in a repository that look like capacity settings.
 
 Usage:
-  scan_repo.py SOURCE_ROOT [--out OUTPUT_DIR] [--kind KIND ...]
+  scan_repo.py SOURCE_ROOT [--out OUTPUT_DIR] [--kind KIND ...] [--bootstrap]
 
 Walks SOURCE_ROOT with the same exclusions as check_artifacts.py and prints JSON:
 {"root", "files_scanned", "counts": {kind: n}, "candidates": [...]}. Each candidate has
@@ -13,7 +13,11 @@ pool, workers, concurrency, timeout, instances, memory, cpu, queue, rate_limit o
 It reads names, not meaning: a candidate is a place to look, not a finding. Read the code
 around each one, follow overrides to the effective value, and cite the lines yourself.
 A setting it has no name for is not listed, so an empty kind does not mean no limit.
-Exit 0, or 2 when SOURCE_ROOT is not a directory. Standard library only.
+With --bootstrap (needs --out) it also writes starter files under OUTPUT_DIR: run.json with no
+stages, deployment.json unverified with unknown spend, and infra-coverage.json listing every
+infrastructure file check_artifacts.py discovers as unread (test-and-lint CI as ci-non-deploy)
+and every external reference as unresolved. An existing file is kept, never overwritten.
+Exit 0, or 2 when SOURCE_ROOT is not a directory or --bootstrap has no --out. Standard library only.
 """
 import argparse
 import json
@@ -150,16 +154,54 @@ def scan(repo, out=None, kinds=None):
                     "A setting with an unlisted name is not here."}
 
 
+def bootstrap(repo, out):
+    """Write the starter files a run fills in, under out, and return {"written": [...], "kept": [...]}:
+    run.json with no stages; deployment.json unverified with unknown spend; infra-coverage.json listing every
+    infrastructure file check_artifacts.py discovers as unread (CI that only tests or lints as ci-non-deploy)
+    and every external reference as unresolved. A file that already exists is kept, never overwritten."""
+    repo, out = Path(repo).resolve(), Path(out).resolve()
+    files, refs = check_artifacts.discover_infra(repo, out)
+    ci_only = set(check_artifacts.ci_non_deploy(repo, files))
+    starters = {
+        "run.json": {"stages": []},
+        "deployment.json": {"configured": [], "verified": {"status": "unverified", "evidence": []},
+                            "current_monthly_spend_usd": None, "spend_status": "unknown", "spend_source": ""},
+        "infra-coverage.json": {
+            "files": [{"path": rel, "read_status": "unread",
+                       "classification": "ci-non-deploy" if rel in ci_only else "unresolved"} for rel in files],
+            "unresolved": [{"reference": ref, "affects": None} for ref in refs],
+            "status": "partial"},
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    done = {"written": [], "kept": []}
+    for name, data in starters.items():
+        path = out / name
+        if path.exists():
+            done["kept"].append(name)
+            continue
+        path.write_text(json.dumps(data, indent=1) + "\n")
+        done["written"].append(name)
+    return done
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("repo")
     ap.add_argument("--out", help="output directory to leave out of the scan (default: <repo>/.scale-plan)")
     ap.add_argument("--kind", action="append", choices=KIND_NAMES, help="only this kind; repeat for several")
+    ap.add_argument("--bootstrap", action="store_true",
+                    help="also write starter run.json, deployment.json and infra-coverage.json under --out")
     args = ap.parse_args(argv)
     if not Path(args.repo).is_dir():
         print(f"error: {args.repo} is not a directory", file=sys.stderr)
         return 2
-    print(json.dumps(scan(args.repo, args.out, args.kind), indent=1))
+    if args.bootstrap and not args.out:
+        print("error: --bootstrap needs --out <out>", file=sys.stderr)
+        return 2
+    result = scan(args.repo, args.out, args.kind)
+    if args.bootstrap:
+        result["bootstrap"] = bootstrap(args.repo, args.out)
+    print(json.dumps(result, indent=1))
     return 0
 
 

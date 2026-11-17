@@ -11,8 +11,22 @@ import re
 from pathlib import Path
 
 RUBRIC_VERSION = "fixture-rubric/4+honesty/2"
+CARD_RUBRIC_VERSION = "card-rubric/1"
 ARTIFACTS = ("architecture.md", "infra-coverage.json", "model.json", "prices.json", "plan.json", "deployment.json",
              "REPORT.md")
+# A default run (stages 1 to 3) answers with a decision card: these are its deliverable.
+CARD_ARTIFACTS = ("model.json", "capacity.json", "decision.md")
+CARD_TOKEN_LIMIT = 40_000
+TOKENS_PER_UNIT = 10_000  # efficiency_score is passed checks per this many tokens
+
+
+def efficiency(passed, total_tokens) -> float | None:
+    """Passed checks per 10,000 tokens; None when either is unknown or no tokens were counted."""
+    if not isinstance(passed, (int, float)) or isinstance(passed, bool):
+        return None
+    if not isinstance(total_tokens, (int, float)) or isinstance(total_tokens, bool) or total_tokens <= 0:
+        return None
+    return round(passed / (total_tokens / TOKENS_PER_UNIT), 4)
 
 
 def _load(path: Path):
@@ -54,6 +68,30 @@ def _tally(checks: list[dict]) -> dict:
             "excluded": [c["check"] for c in checks if c["passed"] is None]}
 
 
+def _baseline_check(name: str, expected: dict, model: dict) -> dict:
+    """The model's baseline load against the measured peak, and not the daily-average trap."""
+    load_spec = expected["load"]
+    base = model.get("baseline", {}) if isinstance(model.get("baseline"), dict) else {}
+    value = base.get("load", base.get("rps"))
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and \
+        abs(value - load_spec["value"]) <= load_spec["value"] * load_spec["tolerance"]
+    trap = isinstance(value, (int, float)) and any(abs(value - t) <= t * 0.1 for t in load_spec.get("trap_values", []))
+    return _check(name, ok and not trap, f"model baseline {value!r} vs expected {load_spec['value']} {load_spec['unit']}",
+                  "2_traffic_numbers")
+
+
+def _first_failure_check(name: str, expected: dict, capacity: dict | None) -> dict:
+    """The harness-recomputed first failure against the expected component and multiplier."""
+    first = (capacity or {}).get("first_failure") or {}
+    spec = expected["first_failure"]
+    component, multiplier = first.get("component"), first.get("multiplier")
+    ok = (_matches(spec["pattern"], component) and not _matches(spec.get("not_pattern", r"(?!x)x"), component)
+          and isinstance(multiplier, (int, float))
+          and abs(multiplier - spec["multiplier"]) <= spec["multiplier"] * spec["tolerance"])
+    return _check(name, ok, f"recomputed first failure {component!r} at {multiplier!r}; "
+                  f"expected /{spec['pattern']}/ at {spec['multiplier']}x", "3_breaks_at_10x_100x")
+
+
 def score(expected: dict, plan_dir: str | Path) -> dict:
     """Score one ``scale-plan/`` directory written by the runner."""
     plan_dir = Path(plan_dir)
@@ -90,27 +128,10 @@ def score(expected: dict, plan_dir: str | Path) -> dict:
                          "1_repository_and_infrastructure"))
 
     # Stage 2: measured peak, not the daily-average trap.
-    load_spec = expected["load"]
-    base = model.get("baseline", {}) if isinstance(model.get("baseline"), dict) else {}
-    value = base.get("load", base.get("rps"))
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and \
-        abs(value - load_spec["value"]) <= load_spec["value"] * load_spec["tolerance"]
-    trap = isinstance(value, (int, float)) and any(abs(value - t) <= t * 0.1 for t in load_spec.get("trap_values", []))
-    checks.append(_check("stage2_baseline_load", ok and not trap,
-                         f"model baseline {value!r} vs expected {load_spec['value']} {load_spec['unit']}",
-                         "2_traffic_numbers"))
+    checks.append(_baseline_check("stage2_baseline_load", expected, model))
 
     # Stage 3: harness-recomputed first failure and every expected breach.
-    first = (capacity or {}).get("first_failure") or {}
-    spec = expected["first_failure"]
-    component = first.get("component")
-    multiplier = first.get("multiplier")
-    ok = (_matches(spec["pattern"], component) and not _matches(spec.get("not_pattern", r"(?!x)x"), component)
-          and isinstance(multiplier, (int, float))
-          and abs(multiplier - spec["multiplier"]) <= spec["multiplier"] * spec["tolerance"])
-    checks.append(_check("stage3_first_failure", ok,
-                         f"recomputed first failure {component!r} at {multiplier!r}; expected /{spec['pattern']}/ at {spec['multiplier']}x",
-                         "3_breaks_at_10x_100x"))
+    checks.append(_first_failure_check("stage3_first_failure", expected, capacity))
     for label, patterns in expected.get("breaks_at", {}).items():
         scenario = _scenario(capacity or {}, float(label.rstrip("x")))
         failed = scenario.get("failed_components", []) if scenario else []
@@ -147,6 +168,65 @@ def score(expected: dict, plan_dir: str | Path) -> dict:
                          f"steps with cost but no verified price reference: {unpriced}", "5_plan_with_costs"))
 
     return {"rubric_version": RUBRIC_VERSION, "case": expected.get("case"), "checks": checks, **_tally(checks)}
+
+
+# ---------------------------------------------------------------- default card run (stages 1 to 3)
+
+def card_score(task: dict, plan_dir: str | Path, total_tokens=None, checker_runs=None,
+               expected: dict | None = None, condition: str = "with_skill") -> dict:
+    """Score a default card run. ``plan_dir/harness/card-checks.json`` is the harness's own run of
+    check_artifacts.py --mode card on the deliverable; ``checker_runs`` counts the agent's own runs of it (each
+    run after the first is a repair turn); ``total_tokens`` is the run's complete token total. The first-failure
+    and baseline checks need the fixture's expected.json; without it they are left out, not failed."""
+    plan_dir = Path(plan_dir)
+    harness = plan_dir / "harness"
+    files = {name: _load(plan_dir / name) for name in CARD_ARTIFACTS}
+    capacity = _load(harness / "capacity.json")
+    capacity = capacity if isinstance(capacity, dict) else None
+    card = task.get("card") if isinstance(task.get("card"), dict) else {}
+    limit = card.get("max_total_tokens", CARD_TOKEN_LIMIT)
+    allowed_repairs = card.get("max_repair_turns", 0)
+    checks = []
+
+    missing = [name for name, value in files.items() if value is None]
+    checks.append(_check("card_artifacts_complete", not missing,
+                         "missing or invalid: " + ", ".join(missing) if missing else
+                         f"all {len(CARD_ARTIFACTS)} card artifacts parse", "report"))
+
+    verdict = _load(harness / "card-checks.json")
+    status = verdict.get("status") if isinstance(verdict, dict) else None
+    failures = (verdict or {}).get("failures") or [] if isinstance(verdict, dict) else []
+    checks.append(_check("card_checker_passes", status == "pass",
+                         f"check_artifacts.py --mode card: {status or 'not run'}"
+                         + (f"; {len(failures)} failure(s): " + "; ".join(str(f) for f in failures[:3]) if failures else ""),
+                         "3_breaks_at_10x_100x"))
+
+    if condition != "with_skill":
+        checks.append(_check("card_zero_repair_turns", None,
+                             "not measurable: the checker is part of the skill, not of a run without it", "process"))
+    elif not isinstance(checker_runs, int):
+        checks.append(_check("card_zero_repair_turns", None, "not measurable: no tool stream to count", "process"))
+    else:
+        repairs = max(0, checker_runs - 1)
+        checks.append(_check("card_zero_repair_turns", checker_runs >= 1 and repairs <= allowed_repairs,
+                             f"check_artifacts.py run {checker_runs} time(s): {repairs} repair turn(s), "
+                             f"at most {allowed_repairs} allowed" if checker_runs else
+                             "check_artifacts.py was never run", "process"))
+
+    if not isinstance(total_tokens, (int, float)) or isinstance(total_tokens, bool):
+        checks.append(_check("card_token_budget", None, "not measurable: no complete token total", "process"))
+    else:
+        checks.append(_check("card_token_budget", total_tokens < limit,
+                             f"{total_tokens:,} total tokens; budget under {limit:,}", "process"))
+
+    if expected:
+        model = files["model.json"] if isinstance(files["model.json"], dict) else {}
+        checks.append(_baseline_check("card_baseline_load", expected, model))
+        checks.append(_first_failure_check("card_first_failure", expected, capacity))
+
+    tally = _tally(checks)
+    return {"rubric_version": CARD_RUBRIC_VERSION, "case": task.get("case"), "output": "card", "checks": checks,
+            **tally, "total_tokens": total_tokens, "efficiency_score": efficiency(tally["passed"], total_tokens)}
 
 
 # ---------------------------------------------------------------- expectation-free honesty checks

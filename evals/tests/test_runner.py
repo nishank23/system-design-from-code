@@ -1004,3 +1004,171 @@ class RepeatTests(RunnerTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- default card runs (stages 1 to 3)
+
+CARD_MODEL = {
+    "name": "orders-api (card)", "target": "10x",
+    "baseline": {"load": 120, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second", "status": "measured",
+                 "source": "ops/metrics/2026-10-peak.json"},
+    "components": [{"name": "app DB connection pool", "label": "database connection pool", "type": "concurrency",
+                    "per_request": 1, "hold_ms": 75, "limit": 40, "limit_basis": "assumed",
+                    "limit_source": "assumed 4 instances x 10", "basis": "assumed",
+                    "verify_with": "pool wait time from the running service",
+                    "evidence": [{"cite": "app/db.py:9", "quote": 'max_size=int(os.environ.get("DB_POOL_SIZE", "5"))'}]}]}
+CARD = """## Decision: add capacity
+- **Why:** database connection pool breaks first at 533.3 rps; the target is 1200 rps. Its limit of 40 is assumed.
+- **Change:** three more Cloud Run instances, each with its own 10-connection pool
+- **Cost:** unknown
+- **Check first:** connections in use at the daily peak from pg_stat_activity. Above 32 of 40 confirms it.
+- **Next limit after this:** none modelled
+"""
+
+
+class CardExecutor:
+    """Codex-shaped stream for a card run: writes the card files to out/ and runs the checker `checks` times."""
+
+    def __init__(self, checks=1, card=CARD):
+        self.checks, self.card, self.prompts = checks, card, []
+
+    def __call__(self, command, cwd, env, timeout, stdout_path, stderr_path):
+        sys.path.insert(0, str(runner.SCRIPTS))
+        import capacity_calc
+        prompt = command[-1]
+        self.prompts.append(prompt)
+        out = Path(cwd) / "out"
+        (out / "model.json").write_text(json.dumps(CARD_MODEL))
+        (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(CARD_MODEL)))
+        (out / "decision.md").write_text(self.card)
+        events = [{"type": "thread.started", "thread_id": "card"}]
+        skilled = prompt.startswith("$system-design-from-code")
+        for path in sorted((Path(cwd) / "source").rglob("*")):
+            if path.is_file():
+                events.append({"type": "item.completed", "item": {"id": f"c{path.name}", "type": "command_execution",
+                                                                   "command": f"cat {path}",
+                                                                   "aggregated_output": path.read_text()}})
+        for n in range(self.checks if skilled else 0):
+            events.append({"type": "item.completed", "item": {
+                "id": f"check{n}", "type": "command_execution", "aggregated_output": "checks: pass",
+                "command": "python3 .agents/skills/system-design-from-code/scripts/check_artifacts.py --repo source "
+                           "--out out --mode card"}})
+        events.append({"type": "item.completed", "item": {"id": "m", "type": "agent_message",
+                                                          "text": json.dumps({"files_written": ["decision.md"]})}})
+        events.append({"type": "turn.completed", "usage": {"input_tokens": 9000, "cached_input_tokens": 2000,
+                                                            "output_tokens": 1000, "reasoning_output_tokens": 200}})
+        Path(stdout_path).write_text("\n".join(json.dumps(e) for e in events) + "\n")
+        Path(stderr_path).write_text("")
+        return {"exit_code": 0, "timed_out": False, "time_to_first_output_seconds": 0.1}
+
+
+class CardModeTests(RunnerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.task.write_text(json.dumps({"prompt": "What breaks first at 10x?", "prices": [], "output": "card",
+                                         "measurements_available": True, "spend_provided": False,
+                                         "card": {"max_total_tokens": 40000, "max_repair_turns": 0},
+                                         "expected": str(EXPECTED / "expected.json")}))
+
+    def run_card(self, executor, arms=("with_skill", "without_skill")):
+        schedule = runner.build_schedule(["codex"], False, 1, 3, list(arms))
+        campaign = self.campaign(schedule)
+        runner.Runner(campaign, executor=executor, log=lambda m: None).run_schedule()
+        scores = {}
+        for run_dir in campaign.root.glob("runs/*"):
+            condition = evidence.read_json(run_dir / "run.json")["condition"]
+            scores[condition] = (evidence.read_json(run_dir / "score.json"), run_dir)
+        return campaign, scores
+
+    def test_card_prompt_artifacts_and_score(self):
+        executor = CardExecutor()
+        _, scores = self.run_card(executor)
+        self.assertTrue(all(runner.CARD_CONTRACT in p for p in executor.prompts))
+        self.assertFalse(any("seven files" in p for p in executor.prompts))
+        score, run_dir = scores["with_skill"]
+        self.assertEqual(score["rubric_version"], scoring.CARD_RUBRIC_VERSION)
+        by = {c["check"]: c["passed"] for c in score["checks"]}
+        self.assertEqual(by, {"card_artifacts_complete": True, "card_checker_passes": True,
+                              "card_zero_repair_turns": True, "card_token_budget": True,
+                              "card_baseline_load": True, "card_first_failure": True})
+        self.assertEqual(sorted(p.name for p in (run_dir / "scale-plan").glob("*.*")),
+                         ["capacity.json", "decision.md", "model.json"])
+        self.assertEqual(evidence.read_json(run_dir / "scale-plan/harness/card-checks.json")["status"], "pass")
+        self.assertFalse((run_dir / "honesty.json").exists())  # a card has no report or deployment file to judge
+        tasks = [t["task_id"] for t in evidence.read_json(run_dir / "run.json")["tasks"]]
+        self.assertEqual(tasks, ["draft-a1"])  # no full-report reviewer for a card
+        self.assertGreater(score["total_tokens"], 0)
+        self.assertEqual(score["efficiency_score"], scoring.efficiency(6, score["total_tokens"]))
+        base, _ = scores["without_skill"]
+        self.assertIn("card_zero_repair_turns", base["excluded"])
+
+    def test_a_repair_loop_fails_the_zero_repair_check(self):
+        _, scores = self.run_card(CardExecutor(checks=3), arms=("with_skill",))
+        check = next(c for c in scores["with_skill"][0]["checks"] if c["check"] == "card_zero_repair_turns")
+        self.assertFalse(check["passed"])
+        self.assertIn("3 time(s): 2 repair turn(s)", check["detail"])
+
+    def test_a_card_the_checker_rejects_fails_its_check(self):
+        broken = CARD.replace("- **Cost:** unknown\n", "")
+        _, scores = self.run_card(CardExecutor(card=broken), arms=("with_skill",))
+        check = next(c for c in scores["with_skill"][0]["checks"] if c["check"] == "card_checker_passes")
+        self.assertFalse(check["passed"])
+        self.assertIn("has no 'Cost' line", check["detail"])
+
+    def test_report_gives_efficiency_per_mode(self):
+        campaign, scores = self.run_card(CardExecutor())
+        result = reports.comparison(campaign.root)
+        rows = {r["condition"]: r for r in result["runs"]}
+        skill = rows["with_skill"]
+        self.assertEqual(skill["output_mode"], "card")
+        self.assertEqual(skill["efficiency_score"],
+                         scoring.efficiency(scores["with_skill"][0]["passed"], skill["total_tokens"]))
+        self.assertEqual(skill["rubric_score"], scores["with_skill"][0]["score"])
+        mode = result["by_mode"]["card"]
+        self.assertEqual(set(mode), {"with_skill", "without_skill"})
+        self.assertEqual(mode["with_skill"]["efficiency_score"]["n"], 1)
+        self.assertIn("efficiency_score", result["pairs"][0])
+        text = (campaign.root / "COMPARISON.md").read_text()
+        self.assertIn("## Score per token by output mode", text)
+        self.assertIn("| card | with_skill | 1 |", text)
+        self.assertIsNone(skill["honesty_rate"])
+
+    def test_full_runs_report_their_mode_and_efficiency_too(self):
+        self.task.write_text(json.dumps({"prompt": "Plan scaling.", "prices": [],
+                                         "expected": str(EXPECTED / "expected.json")}))
+        schedule = runner.build_schedule(["codex"], False, 1, 3, ["with_skill"])
+        campaign = self.campaign(schedule)
+        runner.Runner(campaign, executor=FakeExecutor(), log=lambda m: None).run_schedule()
+        row = reports.comparison(campaign.root)["runs"][0]
+        score = evidence.read_json(next(campaign.root.glob("runs/*")) / "score.json")
+        self.assertEqual(row["output_mode"], "full")
+        self.assertEqual(row["efficiency_score"], scoring.efficiency(score["passed"], row["total_tokens"]))
+
+    def test_checker_runs_are_counted_from_tool_calls_only(self):
+        raw = stream("python3 scripts/check_artifacts.py --out out --mode card", "cat check_artifacts.py.txt",
+                     "python3 scripts/check_artifacts.py --out out --mode card")
+        self.assertEqual(runner.checker_runs([("t", raw)]), 3)  # cat of a file so named still names it
+        self.assertEqual(runner.checker_runs([("t", stream("python3 scripts/capacity_calc.py m.json"))]), 0)
+        prose = json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+                                                               "text": "run check_artifacts.py next"}})
+        self.assertEqual(runner.checker_runs([("t", prose)]), 0)
+
+
+class CardTaskFileTests(unittest.TestCase):
+    CASES = ("request-api", "batch-sync", "no-metrics", "host-conflict")
+
+    def test_card_suite_covers_the_four_fixtures(self):
+        for case in self.CASES:
+            with self.subTest(case=case):
+                path = ROOT / f"evals/tasks/{case}-card.json"
+                task = json.loads(path.read_text())
+                self.assertEqual((task["case"], task["output"]), (case, "card"))
+                self.assertEqual(task["card"], {"max_total_tokens": 40000, "max_repair_turns": 0})
+                self.assertTrue((ROOT / f"evals/fixtures/{case}").is_dir())
+                self.assertEqual(task["prices"], [])
+                if "expected" in task:
+                    self.assertTrue((path.parent / task["expected"]).resolve().is_file())
+                for word in ("price", "cost per step", "plan with", "full report"):
+                    self.assertNotIn(word, task["prompt"].lower())  # a default run, not a full report
+        self.assertEqual(json.loads((ROOT / "evals/tasks/host-conflict-card.json").read_text())["deployment"],
+                         json.loads((ROOT / "evals/tasks/host-conflict.json").read_text())["deployment"])

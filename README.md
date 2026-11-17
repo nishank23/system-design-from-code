@@ -122,11 +122,11 @@ An agent can write a confident answer that is wrong. Nine small scripts, all sta
 
 | Script | What it does |
 |---|---|
-| `scan_repo.py` | Lists the lines that look like capacity settings, so the agent knows where to start reading. It proposes; the agent still reads the code and decides. |
+| `scan_repo.py` | Lists the lines that look like capacity settings, so the agent knows where to start reading. It proposes; the agent still reads the code and decides. With `--bootstrap` it also writes the starter `run.json`, `deployment.json` and `infra-coverage.json`. |
 | `stage.py` | Writes the UTC start and end of each stage into `run.json`, so durations come from the clock and not from memory |
-| `capacity_calc.py` | Does all the arithmetic, so no number is worked out in the agent's head |
+| `capacity_calc.py` | Does all the arithmetic, so no number is worked out in the agent's head. With `--emit-card` it drafts the decision card: everything the numbers decide is filled in, and the agent writes only the change, the check and the next limit. |
 | `ingest_metrics.py` | Turns a metrics export into a measured peak and average. It refuses an export shorter than 24 hours as a peak. |
-| `fetch_prices.py` | Downloads the official AWS bulk price feed and saves only the records asked for. If the download fails it says so and writes nothing. |
+| `fetch_prices.py` | Gets official prices and saves exactly what was quoted, with its hash and fetch time: the AWS bulk feed (read as a stream, so a 500 MB feed does not fill memory), the Azure Retail Prices API, or any official page by URL with the excerpt checked on it. If the download fails or the price is not on the page it says so and writes nothing. |
 | `check_prices.py` | Confirms each price appears on the saved copy of the page it is said to come from |
 | `check_artifacts.py` | Confirms each quoted line is in the file at the cited place, that the saved results match a fresh calculation, and that the card and the report say what those results say: the decision, the break point, the old value of a setting to change |
 | `compare_runs.py` | Says what changed between two runs (first failure, break point, cost) and which cited source lines explain it |

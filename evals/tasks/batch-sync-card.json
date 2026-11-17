@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "batch-sync-card-v1",
+  "case": "batch-sync",
+  "output": "card",
+  "expected": "../expectations/batch-sync/expected.json",
+  "measurements_available": true,
+  "measurements_basis": "ops/run-log.json records the record counts of the last 30 nightly runs",
+  "spend_provided": false,
+  "card": {
+    "max_total_tokens": 40000,
+    "max_repair_turns": 0
+  },
+  "prompt": "The nightly CRM sync in this repository handles more customer records every month. Will it still finish in its window at 10x today's records, and what should we change first?",
+  "prices": []
+}

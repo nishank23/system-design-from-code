@@ -31,6 +31,10 @@ Follow [EVALUATION.md](EVALUATION.md). Give absolute quality scores and failure 
 
 Prefer a quality/time/token tradeoff table to an invented composite score. Cost per passing report requires comparable complete cost and a stated passing-report denominator. End with evidence status and remaining limits, not an unsupported superiority claim.
 
+## Score per token
+
+Every run row gives `output_mode` (`card` or `full`), `rubric_score` (the fixture or card rubric's pass rate) and `efficiency_score`: passed checks / (total tokens / 10,000), from a complete token total only, otherwise unknown. `COMPARISON.json` `by_mode` and the "Score per token by output mode" table give, per mode and arm, the rubric score, efficiency, tokens and wall time; pairs carry the efficiency delta. A skill edit should raise efficiency in both modes without lowering the rubric score.
+
 ## Harness additions (2026-11-13)
 
 - **Not measurable is not zero.** A check whose input the harness cannot observe is recorded with `passed: null` and `measurable: false`, removed from both numerator and denominator, and listed under "Excluded as not measurable" in `COMPARISON.md`. Antigravity's `read_file` returns only a size summary to its stream (`adapters.READ_VERIFIABLE`), so `stage1_infra_files_read` is excluded for its runs unless every expected file was proven read some other way.

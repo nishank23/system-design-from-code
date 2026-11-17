@@ -74,6 +74,21 @@ Capacity is recomputed from model.json and plan.json; reads and price evidence a
 tool records.
 """.strip()
 
+CARD_CONTRACT = """
+Working directory: ./source is a snapshot of the repository; cite evidence as path:line relative to it.
+Do not modify ./source or ./inputs. Write any temporary files only under ./scratch; other locations may be
+unreadable or unwritable. Network access may be unavailable.
+
+Deliverable: answer with one decision card. Write these three files into ./out/ : model.json, capacity.json and
+decision.md. Then finish with one short JSON object as your final message (no Markdown fence):
+{"files_written": [], "assumptions": [], "unknowns": [], "checks_run": []}
+- model.json: the capacity model, with "target" set to the load the decision is for.
+- capacity.json: the capacity calculation for model.json, unedited.
+- decision.md: "## Decision: <keep | change a setting | add capacity | measure first>" followed by the lines
+  "- **Why:**", "- **Change:**", "- **Cost:**", "- **Check first:**" and "- **Next limit after this:**", at most 150 words.
+Capacity is recomputed from model.json, and the card is checked against it and against ./source.
+""".strip()
+
 WORKER_CONTRACT = """
 Working directory: ./source is a snapshot of the repository; cite evidence as path:line relative to it.
 Do not modify ./source. Write any temporary files only under ./scratch. Write your result to
@@ -367,6 +382,16 @@ def build_schedule(agents: list[str], team: bool, repeats: int, seed: int, condi
     return schedule
 
 
+def card_schedule(schedule: list[dict]) -> list[dict]:
+    """A card campaign's schedule: the same pairs without review tasks. The reviewer judges a full report's seven
+    files; a card is judged by check_artifacts.py --mode card and the card rubric instead."""
+    out = []
+    for pair in schedule:
+        runs = [{**run, "tasks": [t for t in run["tasks"] if t["role"] != "review"]} for run in pair["runs"]]
+        out.append({**pair, "runs": runs, "planned_calls": sum(len(r["tasks"]) for r in runs)})
+    return out
+
+
 def _tasks(topology: str) -> list[dict]:
     if topology.startswith("solo:"):
         return [{"task_id": "draft-a1", "role": "draft", "adapter": topology.split(":", 1)[1], "deps": []},
@@ -385,6 +410,8 @@ def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_f
     if root == repo or root.is_relative_to(repo):
         raise ValueError("campaign output must be outside the target repository")
     task = json.loads(task_path.read_text())
+    if task.get("output") == "card":
+        schedule = card_schedule(schedule)
     root.mkdir(parents=True)
     campaign = Campaign(root)
     # Freeze the skill package (instructions, calculator, helpers) used by every trial and the harness.
@@ -392,7 +419,8 @@ def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_f
     campaign.manifest = {"schema_version": 1, "campaign_id": root.name, "created_at": evidence.now(),
                          "repo": str(repo), "task_file": str(task_path), "mode": mode, "seed": seed,
                          "limits": limits, "skill_hash": skill_hash(root / "inputs/skill"), "parser_version": adapters.PARSER_VERSION,
-                         "rubric_version": scoring.RUBRIC_VERSION, "status": "freezing"}
+                         "rubric_version": scoring.CARD_RUBRIC_VERSION if task.get("output") == "card"
+                         else scoring.RUBRIC_VERSION, "output": task.get("output", "full"), "status": "freezing"}
     campaign.save_manifest()
     source = evidence.snapshot(repo, root / "inputs/source")
     evidence.write_json(root / "inputs/source-manifest.json", source)
@@ -655,10 +683,10 @@ def activation_evidence(adapter: str, raw: str, parsed: dict) -> dict:
                      f"explicit activation in prompt only ({ACTIVATION[adapter].strip()}); no stream evidence"}
 
 
-def _write_artifacts(files: dict, directory: Path) -> list[str]:
+def _write_artifacts(files: dict, directory: Path, names=ARTIFACTS) -> list[str]:
     directory.mkdir(parents=True, exist_ok=True)
     written = []
-    for name in ARTIFACTS:
+    for name in names:
         if name not in files:
             continue
         value = files[name]
@@ -675,6 +703,34 @@ def _write_artifacts(files: dict, directory: Path) -> list[str]:
             (directory / name).write_text(value if isinstance(value, str) else json.dumps(value, indent=2))
         written.append(name)
     return written
+
+
+def checker_runs(raw_streams: list[tuple[str, str]]) -> int:
+    """How many times the authors ran check_artifacts.py: each run after the first is a repair turn."""
+    return sum(1 for _, raw in raw_streams for call in tool_invocations(raw) if "check_artifacts.py" in call)
+
+
+def card_checks(plan_dir: Path, source_root: Path, scripts: Path = SCRIPTS) -> dict:
+    """The harness's own run of check_artifacts.py --mode card on a card deliverable, in a copy of it so the
+    checker's own output files stay out of the deliverable. Writes harness/card-checks.json."""
+    harness = plan_dir / "harness"
+    run = harness / "card-run"
+    shutil.rmtree(run, ignore_errors=True)
+    run.mkdir(parents=True)
+    for name in scoring.CARD_ARTIFACTS:
+        if (plan_dir / name).is_file():
+            shutil.copy2(plan_dir / name, run / name)
+    done = subprocess.run([sys.executable, "-B", str(scripts / "check_artifacts.py"), "--repo", str(source_root),
+                           "--out", str(run), "--mode", "card"], capture_output=True, text=True, timeout=300)
+    try:
+        checks = json.loads((run / "checks.json").read_text())
+    except (OSError, ValueError):
+        checks = {}
+    result = {"status": checks.get("status") or ("pass" if done.returncode == 0 else "fail"),
+              "exit_code": done.returncode, "failures": checks.get("failures") or [],
+              "output_tail": (done.stdout + done.stderr)[-2000:]}
+    evidence.write_json(harness / "card-checks.json", result)
+    return result
 
 
 def harness_checks(plan_dir: Path, source_root: Path, inventory: dict, raw_streams: list[tuple[str, str]],
@@ -759,7 +815,9 @@ class Runner:
         self.campaign = campaign
         self.executor = executor
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
-        self.task_prompt = evidence.read_json(campaign.root / "inputs/task.json")["prompt"]
+        self.task_spec = evidence.read_json(campaign.root / "inputs/task.json")
+        self.task_prompt = self.task_spec["prompt"]
+        self.output = self.task_spec.get("output", "full")  # "card": a default stages 1 to 3 run
         self.inventory = evidence.read_json(campaign.root / "inputs/infra-inventory.json")
         self.models = campaign.manifest["models"]
         self.preflight = evidence.read_json(campaign.root / "inputs/preflight.json")
@@ -811,7 +869,7 @@ class Runner:
                 body += ("Two analysts' results are in inputs/worker-a.json and inputs/worker-b.json (a missing or "
                          "failed analyst has a status file instead). Treat them as evidence to verify against "
                          "./source, read anything they left unread, and resolve disagreements explicitly.\n\n")
-            body += OUTPUT_CONTRACT
+            body += CARD_CONTRACT if self.output == "card" else OUTPUT_CONTRACT
         if mode == "packet":
             packet = evidence.source_packet(ws / "source", evidence.manifest(ws / "source", use_git=False))
             body += "\n\nSource packet (prompt-delivered; native read coverage unverified):\n" + json.dumps(packet)
@@ -886,7 +944,8 @@ class Runner:
             (directory / "response.txt").write_text(parsed["response"])
             self._count_tokens(adapter, usage)
             try:
-                validation = self._collect(run, task, ws, parsed, raw) if state == "completed" else {"skipped": state}
+                validation = (self._collect(run, task, ws, parsed, raw, usage) if state == "completed"
+                              else {"skipped": state})
             except Exception as error:  # noqa: BLE001 - artifact problems are validation failures
                 validation = {"error": f"collection error: {error}"[:500]}
             if state == "completed" and validation.get("error"):
@@ -940,7 +999,7 @@ class Runner:
             if plan.exists():
                 shutil.copytree(plan, ws / "draft")
 
-    def _collect(self, run: dict, task: dict, ws: Path, parsed: dict, raw: str) -> dict:
+    def _collect(self, run: dict, task: dict, ws: Path, parsed: dict, raw: str, usage: dict | None = None) -> dict:
         run_dir = self.campaign.root / "runs" / run["run_id"]
         directory = self.campaign.task_dir(run["run_id"], task["task_id"])
         role = task["role"]
@@ -957,7 +1016,8 @@ class Runner:
                 evidence.write_json(run_dir / "review.json", review)
                 (run_dir / "REVIEW.md").write_text(render_review(review, run["run_id"]))
                 return {"verdict": review.get("verdict")}
-            on_disk = {p.name: p.read_text(errors="replace") for p in out.glob("*") if p.is_file() and p.name in ARTIFACTS}
+            names = scoring.CARD_ARTIFACTS if self.output == "card" else ARTIFACTS
+            on_disk = {p.name: p.read_text(errors="replace") for p in out.glob("*") if p.is_file() and p.name in names}
             try:
                 payload = response_json(parsed["response"], "files")
             except ValueError:
@@ -969,7 +1029,7 @@ class Runner:
         files = payload.get("files") if isinstance(payload.get("files"), dict) else {}
         files = {**files, **on_disk}  # written files are the primary deliverable
         plan_dir = run_dir / "scale-plan"
-        written = _write_artifacts(files, plan_dir)
+        written = _write_artifacts(files, plan_dir, names)
         evidence.write_json(directory / "response-meta.json", {k: v for k, v in payload.items() if k != "files"})
         streams = [(task["task_id"], raw)]
         if role == "integration":
@@ -985,14 +1045,24 @@ class Runner:
                                 self.campaign.manifest["created_at"], frozen if frozen.exists() else SCRIPTS,
                                 read_verifiable=all(adapters.read_verifiable(a) for a in authors))
         task_spec = evidence.read_json(self.campaign.root / "inputs/task.json")
-        evidence.write_json(run_dir / "honesty.json", scoring.honesty(task_spec, plan_dir))
         expected = self.campaign.manifest.get("expected")
+        data = None
         if expected:
             data = Path(expected["path"]).read_bytes()
             if evidence.digest(data) != expected["sha256"]:
                 raise ValueError("fixture expectations changed after freeze")
-            evidence.write_json(run_dir / "score.json", scoring.score(json.loads(data), plan_dir))
-        missing = [name for name in ARTIFACTS if name not in written]
+        if self.output == "card":
+            card_checks(plan_dir, self.campaign.root / "inputs/source", frozen if frozen.exists() else SCRIPTS)
+            # Only a complete total is judged against the budget; a known subtotal could hide spend.
+            total = (usage or {}).get("total_tokens") if (usage or {}).get("completeness") == "complete_total" else None
+            evidence.write_json(run_dir / "score.json", scoring.card_score(
+                task_spec, plan_dir, total, checker_runs(streams), json.loads(data) if data else None,
+                run["condition"]))
+        else:
+            evidence.write_json(run_dir / "honesty.json", scoring.honesty(task_spec, plan_dir))
+            if data:
+                evidence.write_json(run_dir / "score.json", scoring.score(json.loads(data), plan_dir))
+        missing = [name for name in names if name not in written]
         result = {"artifacts_written": written, "artifacts_missing": missing, "harness": checks}
         if missing:
             result["error"] = "missing artifacts: " + ", ".join(missing)

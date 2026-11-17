@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "request-api-card-v1",
+  "case": "request-api",
+  "output": "card",
+  "expected": "../expectations/request-api/expected.json",
+  "measurements_available": true,
+  "measurements_basis": "ops/metrics/2026-10-peak.json holds measured peak-minute request rates",
+  "spend_provided": false,
+  "card": {
+    "max_total_tokens": 40000,
+    "max_repair_turns": 0
+  },
+  "prompt": "What breaks first in the orders API in this repository if traffic grows 10x from today's peak, and what should we change first? Use the repository and its metrics.",
+  "prices": []
+}

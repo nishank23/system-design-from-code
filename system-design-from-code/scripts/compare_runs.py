@@ -141,9 +141,10 @@ def changed_inputs(old_model, new_model):
     return rows
 
 
-def compare(old_run, new_run):
-    """What changed from old_run to new_run. Raises ValueError when either run cannot be read."""
-    old, new = read_run(old_run), read_run(new_run)
+def compare(old_run, new_run, new=None):
+    """What changed from old_run to new_run. `new`, when given, is new_run's artifacts as read_run returns them,
+    for a run whose files are not all written yet. Raises ValueError when a run cannot be read."""
+    old, new = read_run(old_run), new if new is not None else read_run(new_run)
     result = {"old_run": str(old_run), "new_run": str(new_run)}
     for key, get in (("first_failure", lambda art: (art["capacity.json"].get("first_failure") or {}).get("component")
                       or "none modeled"),

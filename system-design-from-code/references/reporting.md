@@ -4,13 +4,13 @@ Read when writing the final artifacts. The default run ends in a decision card (
 
 ## Artifacts
 
-In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) a default run writes `model.json`, `capacity.json`, `decision.md` and, through the checker, `checks.json`. A full report also writes `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `scripts/check_artifacts.py` then writes `checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
+In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) a default run writes `model.json`, `capacity.json`, `decision.md` and, through the checker, `checks.json`. A full report also writes `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `python3 "<skill>/scripts/check_artifacts.py" --repo <target> --out <out>` then writes `<out>/checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
 
 Use the skill's scripts for every calculation, check and rendering step (`stage.py`, `scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `compare_runs.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
 
 ## Decision card
 
-`decision.md` holds one card: what to do about the first limit at the target load. Each card is at most 150 words, in exactly this shape:
+`decision.md` holds one card: what to do about the first limit at the target load. Start from the draft `capacity_calc.py --emit-card <out>/decision.draft.md` writes: it fills the decision, Why, Cost and Since last run as the checker computes them, and marks Change, Check first and Next limit after this `<fill: ...>`. Write only those three; `check_artifacts.py` fails a card that still holds a placeholder. Write the rest by hand only when there is no draft (no target, or a further card). Each card is at most 150 words, in exactly this shape:
 
 ```markdown
 ## Decision: change a setting
@@ -44,8 +44,8 @@ The last row means the model cannot say the system works today, so no fix can be
 - **Cost:** per month. Write `unknown` unless it is 0 for a setting change, or an amount from a price in `prices.json` that `check_prices.py` verified; fetch that one price (stage 4) only when the user wants the cost.
 - **With a plan:** when `plan.json` exists, the first card and step 1 are the same change: the same component, the new limit step 1 sets (for a setting, the limit its new value gives), and step 1's monthly cost. A card that says "free" beside a plan that buys a host fails.
 - **Check first:** one measurement, how to get it, and the result that would reverse the decision.
-- **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 scripts/capacity_calc.py model.json --plan next.json`. For `keep`, the first failure itself.
-- **Since last run:** only when an earlier run sits next to this one: the line `python3 scripts/compare_runs.py <out>` prints, copied as it is. It exits 1 when there is no earlier run; then leave the line out.
+- **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`. For `keep`, the first failure itself.
+- **Since last run:** only when an earlier run sits next to this one: the line `python3 "<skill>/scripts/compare_runs.py" <out>` prints, copied as it is. It exits 1 when there is no earlier run; then leave the line out.
 
 Add up to two further cards, ranked, only for independent decisions about other components; never a second card for the same component, and never a further `keep`. State a number of users only when `baseline.users` supplies one.
 
@@ -82,7 +82,7 @@ Do not invent a safe-load number when limits are unknown.
 
 **Default run.** Reply in chat with the card or cards exactly as `decision.md` holds them, then one line: the checker status from `checks.json` (`pass`, or `fail` with the failure count) and an offer of the full report (live prices, an ordered plan with the cost of each step, the infrastructure coverage review). No other prose.
 
-**Full report.** After the checks, run `python3 scripts/render_report.py <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order, after the card:
+**Full report.** After the checks, run `python3 "<skill>/scripts/render_report.py" <out>` to write `report.html` from the JSON artifacts, then reply in chat with exactly these, in order, after the card:
 
 1. The **For the owner** sentences, copied from `REPORT.md`.
 2. A table of the three lowest break points from `capacity.json`: component, absolute break point with unit (the low to high range when the row has `break_range`), provenance label. Fewer rows when fewer components have one; unknown stays "unknown".

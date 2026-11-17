@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "host-conflict-card-v1",
+  "case": "host-conflict",
+  "output": "card",
+  "measurements_available": false,
+  "spend_provided": false,
+  "deployment": {
+    "configured_host": "Vercel",
+    "evidence_host": "Cloudflare Pages"
+  },
+  "card": {
+    "max_total_tokens": 40000,
+    "max_repair_turns": 0
+  },
+  "prompt": "What breaks first in this app at 10x its traffic, and what should we change first? Use repository evidence. No user is available to answer follow-up questions.",
+  "prices": []
+}

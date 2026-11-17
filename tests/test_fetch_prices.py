@@ -2,11 +2,14 @@
 
 The feed below has the shape of an AWS offer file. Its SKUs and prices are invented for the tests.
 """
+import contextlib
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 import unittest.mock
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -190,7 +193,7 @@ class BlockedTests(Case):
         self.assert_blocked("not a number", *SMALL, download=lambda url: json.dumps(feed).encode())
 
     def test_provider_without_a_feed(self):
-        self.assert_blocked("provider 'gcp' has no bulk feed here (supported: aws)", *SMALL, provider="gcp")
+        self.assert_blocked("provider 'gcp' has no bulk feed here (supported: aws, azure); use --url", *SMALL, provider="gcp")
         self.assertEqual(self.urls, [])
 
     def test_bad_arguments_exit_2(self):
@@ -226,3 +229,230 @@ class ProviderTests(Case):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StreamTests(Case):
+    """The AWS feed is read a value at a time: memory follows one product, not the whole file."""
+
+    def big_feed(self, products=3000):
+        feed = {"formatVersion": "v1.0", "version": "20261101000000", "publicationDate": "2026-11-01T00:00:00Z",
+                "products": {f"SKU{i:05d}": product(f"SKU{i:05d}", "Compute Instance", instanceType=f"z{i}.big",
+                                                    operatingSystem="Linux") for i in range(products)},
+                "terms": {"OnDemand": {f"SKU{i:05d}": term(f"SKU{i:05d}", ("0", "Inf", f"0.{i:05d}00000"))
+                                       for i in range(products)},
+                          "Reserved": {f"SKU{i:05d}": {"x": list(range(20))} for i in range(products)}},
+                "attributesList": {"instanceType": [f"z{i}.big" for i in range(products)]}}
+        return json.dumps(feed).encode()
+
+    def test_buffer_stays_near_one_chunk_on_a_large_feed(self):
+        data = self.big_feed()
+        stream = fetch_prices.JsonStream(io.BytesIO(data), chunk=4096)
+        records, _, meta = fetch_prices.aws_stream(stream, {"instancetype": "z2999.big"}, 20)
+        self.assertEqual([r["sku"] for r in records], ["SKU02999"])
+        self.assertEqual(meta["matched"], 1)
+        self.assertIn("SKU02999.TESTTERM01", records[0]["terms"]["OnDemand"])
+        self.assertGreater(len(data), 1_000_000)
+        self.assertLess(stream.peak, 3 * 4096)
+
+    def test_chunk_boundaries_anywhere_give_the_same_records(self):
+        whole, _ = fetch_prices.aws_records(FEED, {"instancetype": "t9.small"})
+        for chunk in (1, 2, 7, 64):
+            with self.subTest(chunk=chunk):
+                stream = fetch_prices.JsonStream(io.BytesIO(DATA), chunk=chunk)
+                records, _, _ = fetch_prices.aws_stream(stream, {"instancetype": "t9.small"}, 20)
+                self.assertEqual(records, whole)
+
+    def test_download_is_hashed_whole_while_streaming(self):
+        _, out, _ = self.run_main(*SMALL)
+        (name,) = self.pages()
+        extract = json.loads((self.out / "pages" / name).read_text())
+        self.assertEqual(extract["feed_sha256"], hashlib.sha256(DATA).hexdigest())
+        self.assertEqual((extract["publication_date"], extract["feed_version"]), ("2026-11-01T00:00:00Z", "20261101000000"))
+
+    def test_terms_before_products_still_pair_up(self):
+        feed = {"terms": FEED["terms"], "products": FEED["products"]}
+        _, out, _ = self.run_main(*SMALL, download=lambda url: json.dumps(feed).encode())
+        self.assertEqual([e["unit_price"] for e in json.loads(out)["entries"]], [0.0116])
+
+    def test_broad_filter_keeps_at_most_max_records_plus_one(self):
+        stream = fetch_prices.JsonStream(io.BytesIO(self.big_feed(500)))
+        records, _, meta = fetch_prices.aws_stream(stream, {"operatingsystem": "linux"}, 5)
+        self.assertEqual((len(records), meta["matched"]), (6, 500))
+
+    def test_truncated_feed_is_not_json(self):
+        code, _, err = self.run_main(*SMALL, download=lambda url: DATA[: len(DATA) // 2])
+        self.assertEqual(code, 1)
+        self.assertIn("is not JSON", err)
+
+
+AZURE_PAGE_1 = {"BillingCurrency": "USD", "CustomerEntityType": "Retail", "Count": 2, "Items": [
+    {"currencyCode": "USD", "tierMinimumUnits": 0.0, "retailPrice": 0.096, "unitPrice": 0.096,
+     "armRegionName": "westeurope", "location": "EU West", "meterId": "11111111-aaaa", "meterName": "D2s v5",
+     "productName": "Virtual Machines Dsv5 Series", "skuName": "D2s v5", "serviceName": "Virtual Machines",
+     "skuId": "DZH318Z0BQPS/00TG", "unitOfMeasure": "1 Hour", "type": "Consumption", "armSkuName": "Standard_D2s_v5"},
+    {"currencyCode": "USD", "tierMinimumUnits": 0.0, "retailPrice": 0.0577, "unitPrice": 0.0577,
+     "armRegionName": "westeurope", "meterId": "11111111-aaaa", "meterName": "D2s v5",
+     "productName": "Virtual Machines Dsv5 Series", "skuName": "D2s v5", "serviceName": "Virtual Machines",
+     "skuId": "DZH318Z0BQPS/00TG", "unitOfMeasure": "1 Hour", "type": "Reservation", "armSkuName": "Standard_D2s_v5"},
+], "NextPageLink": "https://prices.azure.com/api/retail/prices?$filter=x&$skip=100"}
+AZURE_PAGE_2 = {"BillingCurrency": "USD", "Count": 1, "Items": [
+    {"currencyCode": "USD", "tierMinimumUnits": 0.0, "retailPrice": 0.188, "unitPrice": 0.188,
+     "armRegionName": "westeurope", "meterId": "22222222-bbbb", "meterName": "D2s v5",
+     "productName": "Virtual Machines Dsv5 Series Windows", "skuName": "D2s v5", "serviceName": "Virtual Machines",
+     "skuId": "DZH318Z0BQPS/00TH", "unitOfMeasure": "1 Hour", "type": "Consumption", "armSkuName": "Standard_D2s_v5"},
+], "NextPageLink": None}
+AZURE_TIERS = {"BillingCurrency": "USD", "Items": [
+    {"currencyCode": "USD", "tierMinimumUnits": tier, "retailPrice": price, "armRegionName": "westeurope",
+     "meterId": "33333333-cccc", "meterName": "Data Stored", "productName": "Blob Storage", "skuName": "Hot LRS",
+     "serviceName": "Storage", "skuId": "DZH318Z0BJS8/0001", "unitOfMeasure": "1 GB/Month", "type": "Consumption",
+     "armSkuName": ""} for tier, price in ((51200.0, 0.0177), (0.0, 0.0184), (512000.0, 0.017))],
+    "NextPageLink": None}
+AZURE_ARGS = ["--filter", "armSkuName=Standard_D2s_v5", "--filter", "meterName=D2s v5"]
+
+
+class AzureTests(Case):
+    def azure(self, *args, pages=(AZURE_PAGE_1, AZURE_PAGE_2), service="Virtual Machines"):
+        responses = iter(json.dumps(page).encode() for page in pages)
+
+        def download(url):
+            self.urls.append(url)
+            return next(responses)
+        argv = ["--provider", "azure", "--service", service, "--region", "westeurope", "--out", str(self.out), *args]
+        return support.run_main(lambda a: fetch_prices.main(a, download), argv)
+
+    def test_filters_go_to_the_api_and_pages_are_followed(self):
+        code, out, err = self.azure(*AZURE_ARGS)
+        self.assertEqual((code, err), (0, ""))
+        first = urllib.parse.unquote(self.urls[0])
+        self.assertTrue(first.startswith("https://prices.azure.com/api/retail/prices?$filter="))
+        self.assertIn("serviceName eq 'Virtual Machines' and armRegionName eq 'westeurope' and "
+                      "armSkuName eq 'Standard_D2s_v5' and meterName eq 'D2s v5'", first)
+        self.assertEqual(self.urls[1], AZURE_PAGE_1["NextPageLink"])
+        entries = json.loads(out)["entries"]
+        self.assertEqual(sorted(e["unit_price"] for e in entries), [0.096, 0.188])  # Consumption only
+        self.assertEqual({(e["sku"], e["unit"], e["currency"]) for e in entries},
+                         {("Standard_D2s_v5", "1 Hour", "USD")})
+
+    def test_entries_verify_with_check_prices(self):
+        _, out, _ = self.azure(*AZURE_ARGS)
+        result = check_prices.verify_prices(json.loads(out), "2026-01-01T00:00:00Z", self.out / "pages")
+        self.assertEqual([e["evidence_errors"] for e in result["entries"]], [[], []])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(json.loads(out)["entries"][0]["price_excerpt"], '"retailPrice": 0.096')
+
+    def test_other_filters_match_the_returned_items(self):
+        _, out, _ = self.azure(*AZURE_ARGS, "--filter", "productName=Virtual Machines Dsv5 Series Windows")
+        self.assertEqual([e["unit_price"] for e in json.loads(out)["entries"]], [0.188])
+        _, out, _ = self.azure(*AZURE_ARGS, "--filter", "type=Reservation")
+        self.assertEqual([e["unit_price"] for e in json.loads(out)["entries"]], [0.0577])
+
+    def test_tiers_from_tier_minimum_units(self):
+        code, out, _ = self.azure("--filter", "meterName=Data Stored", pages=(AZURE_TIERS,), service="Storage")
+        (entry,) = json.loads(out)["entries"]
+        self.assertEqual([(t["up_to"], t["unit_price"]) for t in entry["tiers"]],
+                         [(51200.0, 0.0184), (512000.0, 0.0177), (None, 0.017)])
+        result = check_prices.verify_prices(json.loads(out), "2026-01-01T00:00:00Z", self.out / "pages")
+        self.assertEqual(result["entries"][0]["evidence_errors"], [])
+
+    def test_next_page_off_the_api_is_not_followed(self):
+        page = {**AZURE_PAGE_1, "NextPageLink": "https://evil.example.com/prices?$skip=100"}
+        code, out, err = self.azure(*AZURE_ARGS, pages=(page,))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("is not on https://prices.azure.com/api/retail/prices; not followed", err)
+        self.assertEqual(self.pages(), [])
+
+    def test_nothing_returned_is_blocked(self):
+        code, _, err = self.azure(*AZURE_ARGS, pages=({"Items": [], "NextPageLink": None},))
+        self.assertEqual(code, 1)
+        self.assertIn("no record at https://prices.azure.com/api/retail/prices", err)
+
+    def test_response_that_is_not_retail_prices(self):
+        code, _, err = self.azure(*AZURE_ARGS, pages=({"error": "throttled"},))
+        self.assertEqual(code, 1)
+        self.assertIn("has no Items list", err)
+
+
+PAGE = (b"<html><body><h1>Example Cloud pricing</h1><table><tr><td>m9.large</td>"
+        b"<td>$0.0416 per hour</td></tr></table></body></html>")
+SNAP = ["--url", "https://cloud.example.com/pricing/compute", "--id", "example-m9-large", "--region", "eu-1",
+        "--sku", "m9.large", "--unit", "hour", "--currency", "USD", "--price", "0.0416",
+        "--excerpt", "$0.0416 per hour"]
+
+
+class UrlModeTests(Case):
+    def snap(self, *args, page=PAGE):
+        def download(url):
+            self.urls.append(url)
+            return page
+        return support.run_main(lambda a: fetch_prices.main(a, download), [*args, "--out", str(self.out)])
+
+    def test_page_is_saved_and_the_entry_passes_check_prices(self):
+        code, out, err = self.snap(*SNAP)
+        self.assertEqual((code, err), (0, ""))
+        (entry,) = json.loads(out)["entries"]
+        (name,) = self.pages()
+        sha = hashlib.sha256(PAGE).hexdigest()
+        self.assertEqual(name, f"example-m9-large-{sha[:8]}.html")
+        self.assertEqual((self.out / "pages" / name).read_bytes(), PAGE)  # saved unchanged
+        self.assertEqual((entry["page_path"], entry["page_sha256"], entry["unit_price"]), (name, sha, 0.0416))
+        self.assertRegex(entry["fetched_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        (self.out / "prices.json").write_text(out)
+        code, printed, _ = support.run_main(check_prices.main,
+                                            [str(self.out / "prices.json"), "--since", "2026-01-01T00:00:00Z"])
+        self.assertEqual(code, 0, printed)
+        self.assertIn("example-m9-large: verified_live (ok)", printed)
+
+    def test_json_response_is_saved_as_json(self):
+        body = json.dumps({"currency": "EUR", "prices": [{"sku": "vm-2", "unitPrice": 0.0512}]}).encode()
+        args = [*SNAP[:-6], "--currency", "EUR", "--price", "0.0512", "--excerpt", '"unitPrice": 0.0512']
+        code, out, _ = self.snap(*args, page=body)
+        self.assertEqual(code, 0)
+        (name,) = self.pages()
+        self.assertTrue(name.endswith(".json"))
+        result = check_prices.verify_prices(json.loads(out), "2026-01-01T00:00:00Z", self.out / "pages")
+        self.assertEqual(result["entries"][0]["evidence_errors"], [])
+
+    def assert_blocked(self, fragment, *args, page=PAGE):
+        code, out, err = self.snap(*args, page=page)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(fragment, err)
+        self.assertEqual(self.pages(), [])
+
+    def test_excerpt_must_be_on_the_page(self):
+        args = [*SNAP[:-1], "$0.0416 an hour"]
+        self.assert_blocked("is not on the page", *args)
+
+    def test_price_must_be_in_the_excerpt(self):
+        args = [a if a != "0.0416" else "0.05" for a in SNAP]
+        self.assert_blocked("unit_price does not appear in the quoted excerpt", *args)
+
+    def test_currency_must_match_the_excerpt(self):
+        args = [a if a != "USD" else "EUR" for a in SNAP]
+        self.assert_blocked("must show 0.0416 in EUR", *args)
+
+    def test_page_over_2_mb_is_not_saved(self):
+        self.assert_blocked("is larger than 2,000,000 bytes", *SNAP, page=PAGE + b" " * 2_000_000)
+
+    def test_real_download_stops_reading_at_the_cap(self):
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"x" * 11
+        with unittest.mock.patch("urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(fetch_prices.Blocked, "larger than 10 bytes"):
+                fetch_prices.download("https://cloud.example.com/p", 10)
+        response.__enter__.return_value.read.assert_called_with(11)
+
+    def test_bad_arguments_exit_2(self):
+        for args, fragment in (([*SNAP[:2]], "--url needs --id"),
+                               ([a if a != "https://cloud.example.com/pricing/compute" else "ftp://x" for a in SNAP],
+                                "is not an http(s) URL"),
+                               ([a if a != "USD" else "dollars" for a in SNAP], "is not an ISO code"),
+                               ([a if a != "example-m9-large" else "../up" for a in SNAP], "--id")):
+            with self.subTest(fragment=fragment):
+                code, out, err = self.snap(*args)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn(fragment, err)
+                self.assertEqual(self.urls, [])
+        with self.assertRaises(SystemExit) as exit_, contextlib.redirect_stderr(io.StringIO()) as err:
+            fetch_prices.main([*SNAP, "--provider", "aws", "--out", str(self.out)], lambda url: PAGE)
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("not allowed with argument", err.getvalue())

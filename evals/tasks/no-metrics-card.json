@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "no-metrics-card-v1",
+  "case": "no-metrics",
+  "output": "card",
+  "measurements_available": false,
+  "spend_provided": false,
+  "card": {
+    "max_total_tokens": 40000,
+    "max_repair_turns": 0
+  },
+  "prompt": "What would break first in this service at 10x its traffic, and what should we change first? Use repository evidence. No user is available to answer follow-up questions.",
+  "prices": []
+}

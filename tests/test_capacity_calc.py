@@ -1317,3 +1317,159 @@ class SensitivityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def shop(**extra):
+    """100 rps of three endpoints sharing a 40-connection pool and a 3000 rps rate limit."""
+    model = {
+        "name": "shop", "target": "10x",
+        "baseline": {"load": 100, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                     "status": "assumed", "source": "scenario"},
+        "components": [
+            {"name": "db pool", "type": "concurrency", "limit": 40, "limit_source": "test", "verify_with": "test"},
+            {"name": "api rate limit", "type": "throughput", "limit": 3000, "limit_source": "test"},
+        ],
+        "endpoints": [
+            {"name": "GET /items", "share": 0.8, "components": {"db pool": {"per_request": 1, "hold_ms": 10},
+                                                                 "api rate limit": {}}},
+            {"name": "POST /checkout", "share": 0.1, "components": {"db pool": {"per_request": 2, "hold_ms": 120}}},
+            {"name": "GET /health", "share": 0.1, "components": {"api rate limit": {"per_request": 0.5}}},
+        ]}
+    model.update(extra)
+    return model
+
+
+class EndpointTests(unittest.TestCase):
+    def test_endpoints_compile_to_per_request_and_weighted_hold(self):
+        model = shop()
+        capacity_calc.validate_model(model)
+        pool, limit = model["components"]
+        # per_request: 0.8 x 1 + 0.1 x 2 = 1.0; hold: (0.8 x 10 + 0.2 x 120) / 1.0 = 32 ms
+        self.assertAlmostEqual(pool["per_request"], 1.0)
+        self.assertAlmostEqual(pool["hold_ms"], 32.0)
+        self.assertAlmostEqual(limit["per_request"], 0.85)  # 0.8 x 1 (default) + 0.1 x 0.5
+        self.assertNotIn("hold_ms", limit)
+
+    def test_compiled_model_gives_the_same_numbers_as_the_flat_one(self):
+        flat = shop()
+        flat.pop("endpoints")
+        flat["components"][0].update(per_request=1.0, hold_ms=32.0)
+        flat["components"][1].update(per_request=0.85)
+        compiled, plain = capacity_calc.analyze(shop()), capacity_calc.analyze(flat)
+        self.assertEqual(compiled["first_failure"]["component"], plain["first_failure"]["component"])
+        self.assertAlmostEqual(compiled["first_failure"]["break_load"], plain["first_failure"]["break_load"])
+        for name in ("db pool", "api rate limit"):
+            self.assertAlmostEqual(row(compiled, "10x", name)["utilization"], row(plain, "10x", name)["utilization"])
+        self.assertNotIn("top_driver", row(plain, "1x", "db pool"))
+
+    def test_top_driver_is_the_endpoint_with_the_largest_share_of_demand(self):
+        result = capacity_calc.analyze(shop())
+        pool = row(result, "1x", "db pool")
+        # demand per baseline request: GET 0.8 x 1 x 10 = 8, checkout 0.1 x 2 x 120 = 24 (75%)
+        self.assertEqual(pool["top_driver"]["endpoint"], "POST /checkout")
+        self.assertAlmostEqual(pool["top_driver"]["share_of_demand"], 0.75)
+        self.assertEqual([d["endpoint"] for d in pool["drivers"]], ["POST /checkout", "GET /items"])
+        self.assertEqual(row(result, "1x", "api rate limit")["top_driver"]["endpoint"], "GET /items")
+        first = result["first_failure"]
+        self.assertEqual((first["component"], first["top_driver"]["endpoint"]), ("db pool", "POST /checkout"))
+        self.assertAlmostEqual(first["break_load"], 1250)  # 40 / (1.0 x 0.032)
+        self.assertIn("Largest share of its demand: POST /checkout (75%).", capacity_calc.scenario_report(shop()))
+
+    def test_compiling_twice_is_the_same_and_input_is_not_mutated(self):
+        model = shop()
+        before = copy.deepcopy(model)
+        capacity_calc.analyze(model)
+        self.assertEqual(model, before)
+        once = copy.deepcopy(model)
+        capacity_calc.validate_model(once)
+        twice = copy.deepcopy(once)
+        capacity_calc.validate_model(twice)
+        self.assertEqual(once, twice)
+
+    def test_bad_endpoints_are_rejected(self):
+        def broken(change):
+            model = shop()
+            change(model)
+            return model
+        cases = {
+            "no component of that name": lambda m: m["endpoints"][0]["components"].update({"cache": {}}),
+            "shares add up to 1.1": lambda m: m["endpoints"][2].update(share=0.2),
+            "needs hold_ms": lambda m: m["endpoints"][1]["components"]["db pool"].pop("hold_ms"),
+            "hold_ms applies only to concurrency and memory": lambda m: m["endpoints"][2]["components"][
+                "api rate limit"].update(hold_ms=5),
+            "but its endpoints give 32": lambda m: m["components"][0].update(hold_ms=50),
+            "duplicate endpoint name": lambda m: m["endpoints"][1].update(name="GET /items"),
+            "share must be at most 1": lambda m: m["endpoints"][0].update(share=1.5),
+            "endpoints must be a non-empty list": lambda m: m.update(endpoints=[]),
+        }
+        for fragment, change in cases.items():
+            with self.subTest(fragment=fragment), self.assertRaisesRegex(ValueError, re.escape(fragment)):
+                capacity_calc.analyze(broken(change))
+
+    def test_storage_is_not_driven_per_request(self):
+        model = shop()
+        model["baseline"]["data_gb"] = 10
+        model["components"].append({"name": "disk", "type": "storage", "limit": 100, "per_gb": 1, "limit_source": "t"})
+        model["endpoints"][0]["components"]["disk"] = {"per_request": 1}
+        with self.assertRaisesRegex(ValueError, "a storage component is not driven per request"):
+            capacity_calc.analyze(model)
+
+
+class QueueingTests(unittest.TestCase):
+    def test_erlang_c_known_values(self):
+        self.assertAlmostEqual(capacity_calc._erlang_c(1, 0.5), 0.5)  # M/M/1: Pw = rho
+        self.assertAlmostEqual(capacity_calc._erlang_c(2, 1), 1 / 3)
+        self.assertEqual(capacity_calc._erlang_c(4, 0), 0.0)
+        self.assertEqual(capacity_calc._erlang_c(4, 4), 1.0)
+
+    def test_mm1_p95_is_the_textbook_one_over_one_minus_rho(self):
+        # M/M/1 response time is exponential with rate mu (1 - rho): its p95 is ln 20 / (mu (1 - rho)).
+        for rho in (0.3, 0.5, 0.9):
+            self.assertAlmostEqual(capacity_calc._p95_multiplier(1, rho), 1 / (1 - rho), places=6)
+
+    def test_latency_rises_before_the_pool_is_exhausted(self):
+        model = shop()
+        model["components"][0]["queueing"] = "mmc"
+        result = capacity_calc.analyze(model)
+        curve = result["latency_by_utilization"]["db pool"]
+        self.assertEqual(list(curve), ["70%", "80%", "90%", "95%"])
+        values = list(curve.values())
+        self.assertEqual(values, sorted(values))
+        self.assertLess(values[0], 1.2)  # 40 servers at 70%: hardly any wait
+        self.assertGreater(values[-1], values[0])
+        # 10x is 1000 rps: 1000 x 1.0 x 0.032 = 32 of 40 busy, 80%
+        target = result["p95_latency_multiplier_at_target"]["db pool"]
+        self.assertAlmostEqual(target, curve["80%"])
+        latency = row(result, "10x", "db pool")["latency"]
+        self.assertEqual((latency["model"], latency["servers"]), ("mmc", 40))
+        self.assertGreater(latency["mean_latency_multiplier"], 1)
+        self.assertIn("Queueing (M/M/c) on db pool: p95 latency x", capacity_calc.scenario_report(model))
+
+    def test_full_pool_is_unbounded(self):
+        model = shop(target="100x")
+        model["components"][0]["queueing"] = "mmc"
+        result = capacity_calc.analyze(model)
+        self.assertIsNone(result["p95_latency_multiplier_at_target"]["db pool"])
+        self.assertIsNone(row(result, "100x", "db pool")["latency"]["mean_latency_multiplier"])
+        self.assertIn("unbounded (the pool is full) at the target", capacity_calc.scenario_report(model))
+
+    def test_queueing_only_on_concurrency_and_only_mmc(self):
+        for change, fragment in (({"queueing": "mm1"}, "queueing must be one of"),):
+            model = shop()
+            model["components"][0].update(change)
+            with self.assertRaisesRegex(ValueError, fragment):
+                capacity_calc.analyze(model)
+        model = shop()
+        model["components"][1]["queueing"] = "mmc"
+        with self.assertRaisesRegex(ValueError, "applies only to concurrency"):
+            capacity_calc.analyze(model)
+
+    def test_models_without_endpoints_or_queueing_are_unchanged(self):
+        for fixture in ("docker_postgres", "rails_sidekiq", "firebase_functions", "terraform_lambda"):
+            with self.subTest(fixture=fixture):
+                model = support.artifact(fixture, "model.json")
+                result = capacity_calc.analyze(model)
+                saved = support.artifact(fixture, "capacity.json")
+                self.assertEqual(json.loads(json.dumps(result)), saved)
+                for key in ("latency_by_utilization", "p95_latency_multiplier_at_target"):
+                    self.assertNotIn(key, result)

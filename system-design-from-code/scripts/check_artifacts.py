@@ -95,6 +95,8 @@ LABEL = re.compile(r"[A-Za-z]+(?:[ '-][A-Za-z]+){0,4}")
 # With baseline.users a card counts people; a rate is the model's unit, not the owner's.
 RATE = re.compile(r"\d[\d,.]*\s*(?:rps|qps|req(?:uest)?s?\s*(?:/|per)\s*s(?:ec(?:ond)?)?|arrivals\s*/\s*s)\b", re.I)
 LOAD_TEST = re.compile(r"load[- ]?test|stress[- ]?test|benchmark|\b(?:k6|locust|jmeter|wrk|vegeta|artillery)\b", re.I)
+# decision.draft.md marks what the agent still has to write; a card that keeps one is unfinished.
+PLACEHOLDER = re.compile(r"<fill\b[^>]*>", re.I)
 THRESHOLD = re.compile(r"(?:above|below|over|under|at least|at most|more than|less than|exceeds?|[<>]=?|[\u2264\u2265])"
                        r"\D{0,20}\d", re.I)
 # Where a limit comes from: numbers in the component's evidence quotes, a documented source, or an assumption.
@@ -845,6 +847,102 @@ def plan_match(at, subject, component, decision, fields, plan):
     return failures
 
 
+def _code(text):
+    """text as one inline code span, with a longer fence when it holds a backtick."""
+    fence = "``" if "`" in text else "`"
+    pad = " " if fence == "``" else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def card_draft(model, result, out=None, plan=None, prices=None):
+    """decision.md for the first failure at model.json's target, as far as the calculator decides it: the
+    decision type, the Why line (label, break point as the checker wants it, where the limit comes from), the
+    Cost and, when an earlier run sits next to `out`, the Since last run line. Change (for a change or an
+    addition), Check first and Next limit after this are left as <fill: ...> placeholders, which check_card
+    fails until they are written. `result` is capacity_calc.analyze(model). Raises ValueError when there is no
+    target, no modelled first failure, or no single decision the checker would accept."""
+    normal = json.loads(json.dumps(model))
+    capacity_calc.validate_model(normal)
+    rows = {end: target_rows(normal, end) for end in (None, "low", "high")}
+    if rows[None] is None:
+        raise ValueError("model.json has no target; set the load the decision is for")
+    block, base = result["first_failure"], normal["baseline"]
+    first = block.get("component")
+    if not first:
+        raise ValueError("no first failure is modelled; write the card by hand")
+    component = next(c for c in normal["components"] if c["name"] == first)
+    label = component.get("label")
+    if not (isinstance(label, str) and label.strip()):
+        raise ValueError(f"model.json component '{first}' has no label; a card names it by its label")
+    row = next(r for r in result["scenarios"][0]["components"] if r["name"] == first)
+    counted = "users" in base
+    low = (block.get("break_load_range") or {}).get("low", block.get("break_load"))
+    today = number(low) and number(base.get("load")) and base["load"] > 0 and low <= base["load"]
+    if today:
+        decision = "measure first"
+    else:
+        allowed, reason = decision_for(first, rows, base.get("status"))
+        over = [n for n, r in rows[None].items() if r["status"] != "ok"]
+        risky = [n for n, r in rows["low"].items() if r["status"] == "fail"]
+        steps = plan.get("steps") if isinstance(plan, dict) else None
+        step = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
+        if "keep" in allowed and not over and not risky:
+            decision = "keep"
+        elif {"change a setting", "add capacity"} <= allowed:
+            adds = bool(step and (step.get("add_components") or step.get("provided_by")))
+            by_setting = component.get("limit_basis", "evidence") == "evidence"
+            decision = "add capacity" if (adds if step else not by_setting) else "change a setting"
+        elif allowed == {"measure first"} or (allowed - {"keep"} == {"measure first"}):
+            decision = "measure first"
+        else:
+            raise ValueError(f"'{first}' {reason}, but another component is over the warn level at the target; "
+                             "write the card by hand")
+    target = rows[None] and result["target"]
+    # The break point exactly as check_card compares it.
+    options = break_points(component, base)
+    if counted and row.get("break_users") is not None:
+        phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
+    elif component["type"] == "storage":
+        phrase = " to ".join(options[1])
+    else:
+        phrase = " to ".join(options[0] or options[1])
+    goal = target["name"] if counted else capacity_calc.fmt_point(target["load"], target["load_unit"])
+    opening = f"{label} is the first limit, at {phrase}" if decision == "keep" else f"{label} breaks first at {phrase}"
+    basis = component.get("limit_basis", "evidence")
+    evidence = [e for e in component.get("evidence") or [] if isinstance(e, dict) and e.get("quote")]
+    if basis == "assumed":
+        source = f"Its limit of {component['limit']:g} is assumed."
+    elif basis == "documented":
+        source = f"Its limit comes from {component.get('source_url', '')}."
+    elif evidence:
+        source = f"{_code(evidence[0]['cite'])} sets {_code(' '.join(evidence[0]['quote'].split()))}."
+    else:
+        raise ValueError(f"'{first}' has no evidence quote to cite; add one or mark its limit_basis")
+    why = f"{opening}; the target is {goal}. {source}"
+    if decision in ("change a setting", "add capacity") and step:
+        delta = money(step, "monthly_cost_delta")
+        currency = str(plan.get("currency") or "USD").upper()
+        cost = f"{currency} {delta:,.2f} per month" if number(delta) else "unknown"
+    else:
+        cost = "unknown" if decision == "add capacity" else "USD 0.00 per month"
+    change = {"change a setting": "<fill: `path:line` `setting` from `old value` to `new value`>",
+              "add capacity": "<fill: the exact resource to add: type, size, count>"}.get(decision, "none")
+    check = ("<fill: one measurement the running system already gives (not a load test), how to read it, and the "
+             "number above or below which the decision reverses>" if decision == "measure first" else
+             "<fill: one measurement, how to get it, and the result that would reverse this decision>")
+    after = f"{label} at {phrase}" if decision == "keep" else (
+        "<fill: the label and break point capacity_calc.py prints for the change written as a one-step plan in next.json>")
+    lines = [f"## Decision: {decision}", f"- **Why:** {why}", f"- **Change:** {change}", f"- **Cost:** {cost}",
+             f"- **Check first:** {check}", f"- **Next limit after this:** {after}"]
+    text = "\n".join(lines) + "\n"
+    previous = compare_runs.previous_run(out) if out else None
+    if previous:
+        new = {"model.json": model, "capacity.json": result, "plan.json": plan, "prices.json": prices,
+               "decision.md": text}
+        text += f"- **Since last run:** {compare_runs.compare(previous, out, new)['since_last_run'].removeprefix('Since last run: ')}\n"
+    return text
+
+
 def check_card(repo, out, model, text, fresh, priced, plan=None):
     """decision.md against the calculator, the source and the plan: each card's decision type, the break point
     it states (in active users when the model has them), its quoted citation, the old value of the setting it
@@ -852,6 +950,8 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
     where = "decision.md"
     cards, stray = parse_cards(text)
     failures = [f"{where} has text outside a card: '{stray[0][:60]}'"] if stray else []
+    failures += [f"{where} still has the placeholder '{m.group(0)[:60]}' from decision.draft.md; write that field"
+                 for m in PLACEHOLDER.finditer(text)]
     if not cards:
         return failures + [f"{where} has no card; start one with '## Decision: ' and one of: {', '.join(DECISIONS)}"], {}
     if len(cards) > MAX_CARDS:

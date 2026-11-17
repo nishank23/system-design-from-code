@@ -214,3 +214,77 @@ class MainTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+BOOT_FILES = {
+    "Dockerfile": 'CMD ["gunicorn", "--workers", "4", "app:app"]\n',
+    "infra/main.tf": 'module "net" {\n  source = "git::https://example.com/net.git?ref=v1"\n}\n',
+    ".github/workflows/lint.yml": "on: push\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n"
+                                  "      - run: ruff check .\n",
+    ".github/workflows/deploy.yml": "on: push\njobs:\n  ship:\n    runs-on: ubuntu-latest\n    steps:\n"
+                                    "      - run: docker build -t app . && docker push app\n",
+}
+
+
+class BootstrapTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        for rel, text in BOOT_FILES.items():
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text(text)
+        self.out = self.repo / ".scale-plan" / "20261117T090000Z"
+
+    def boot(self):
+        code, stdout, err = support.run_main(scan_repo.main, [str(self.repo), "--out", str(self.out), "--bootstrap"])
+        self.assertEqual(code, 0, err)
+        return json.loads(stdout)
+
+    def read(self, name):
+        return json.loads((self.out / name).read_text())
+
+    def test_writes_the_three_starters(self):
+        result = self.boot()
+        self.assertEqual(result["bootstrap"], {"written": ["run.json", "deployment.json", "infra-coverage.json"],
+                                               "kept": []})
+        self.assertTrue(result["candidates"])  # the scan itself still runs
+        self.assertEqual(self.read("run.json"), {"stages": []})
+        deployment = self.read("deployment.json")
+        self.assertEqual(deployment["verified"]["status"], "unverified")
+        self.assertIsNone(deployment["current_monthly_spend_usd"])
+        self.assertEqual(deployment["spend_status"], "unknown")
+
+    def test_coverage_lists_every_discovered_file_unread(self):
+        self.boot()
+        coverage = self.read("infra-coverage.json")
+        discovered, refs = check_artifacts.discover_infra(self.repo.resolve(), self.out.resolve())
+        files = {f["path"]: f for f in coverage["files"]}
+        self.assertEqual(sorted(files), sorted(discovered))
+        self.assertTrue(all(f["read_status"] == "unread" for f in files.values()))
+        self.assertEqual(files[".github/workflows/lint.yml"]["classification"], "ci-non-deploy")
+        self.assertEqual(files[".github/workflows/deploy.yml"]["classification"], "unresolved")
+        self.assertEqual([u["reference"] for u in coverage["unresolved"]], refs)
+        self.assertTrue(refs)  # the remote Terraform module
+        self.assertEqual(coverage["status"], "partial")
+
+    def test_checker_reads_the_starter_as_partial_with_nothing_missing(self):
+        self.boot()
+        failures, computed = check_artifacts.check_coverage(self.repo.resolve(), self.out.resolve(),
+                                                           self.read("infra-coverage.json"), "")
+        self.assertEqual(failures, [])
+        self.assertEqual((computed["status"], computed["missing_files"]), ("partial", []))
+        self.assertIn("Dockerfile", computed["unread_files"])
+        self.assertNotIn(".github/workflows/lint.yml", computed["unread_files"])
+
+    def test_existing_files_are_kept(self):
+        self.out.mkdir(parents=True)
+        (self.out / "run.json").write_text('{"stages": [{"stage": "1 read", "start": "2026-11-17T09:00:00Z"}]}')
+        result = self.boot()
+        self.assertEqual(result["bootstrap"]["kept"], ["run.json"])
+        self.assertEqual(len(self.read("run.json")["stages"]), 1)
+
+    def test_bootstrap_needs_out(self):
+        code, _, err = support.run_main(scan_repo.main, [str(self.repo), "--bootstrap"])
+        self.assertEqual(code, 2)
+        self.assertIn("--bootstrap needs --out", err)

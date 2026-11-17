@@ -3,12 +3,16 @@
 The fixture: 20 rps today. The app DB connection pool (40 connections, held 40 ms) breaks at 1000 rps and
 Postgres max_connections (50) at 1250 rps. The target decides which decision the calculator supports.
 """
+import contextlib
+import io
 import json
 import os
 import shutil
 import unittest
+from pathlib import Path
 
 import support
+import capacity_calc
 import check_artifacts
 from test_check_artifacts import ArtifactCase
 
@@ -412,3 +416,110 @@ class SinceLastRunTests(CardCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def fill(text, **fields):
+    """The draft with each <fill: ...> field replaced: change=, check=, after= give the new field text."""
+    names = {"change": "Change", "check": "Check first", "after": "Next limit after this"}
+    lines = []
+    for line in text.splitlines():
+        for key, label in names.items():
+            if line.startswith(f"- **{label}:**") and "<fill" in line and key in fields:
+                line = f"- **{label}:** {fields[key]}"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+LIVE_CHECK = "connections in use at the daily peak, from pg_stat_activity. Above 35 of 40 confirms it."
+
+
+class DraftCardTests(CardCase):
+    """capacity_calc.py --emit-card: the parts the calculator decides are already right, so filling the three
+    <fill: ...> fields gives a card that passes --mode card."""
+
+    def draft_run(self, target, ranges=None, model=None, previous=False, **fields):
+        def apply(repo, out):
+            card_run(target, "", ranges, model=model)(repo, out)
+            if previous:
+                earlier = out.parent / "earlier"
+                earlier.mkdir()
+                for name in ("model.json", "capacity.json"):
+                    shutil.copy(out / name, earlier / name)
+                os.utime(earlier / "capacity.json", (1_700_000_000, 1_700_000_000))
+            with open(out / "capacity.json", "w") as stdout, contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                code = capacity_calc.main([str(out / "model.json"), "--format", "json",
+                                           "--emit-card", str(out / "decision.draft.md")])
+            self.assertEqual(code, 0)
+            self.draft = (out / "decision.draft.md").read_text()
+            (out / "decision.md").write_text(fill(self.draft, **fields))
+        return self.check("docker_postgres", apply, mode="card")
+
+    def test_change_draft_filled_passes(self):
+        code, checks, _ = self.draft_run("100x", change="`app/db.py:6` `pool_size` from `10` to `25`",
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertTrue(self.draft.startswith("## Decision: change a setting\n"))
+        self.assertIn(f"- **Why:** {POOL} breaks first at 1000 rps; the target is 2000 rps. `Dockerfile:6` sets", self.draft)
+        self.assertIn("- **Cost:** USD 0.00 per month", self.draft)
+        self.assertEqual(len(self.draft.splitlines()), 6)
+
+    def test_keep_draft_needs_only_check_first(self):
+        code, checks, _ = self.draft_run("10x", check=LIVE_CHECK)
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertIn("## Decision: keep", self.draft)
+        self.assertIn("- **Change:** none", self.draft)
+        self.assertIn(f"- **Next limit after this:** {POOL} at 1000 rps", self.draft)
+        self.assertEqual(self.draft.count("<fill"), 1)
+
+    def test_measure_first_draft_gives_the_range(self):
+        code, checks, _ = self.draft_run(50, HOLD, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertIn("## Decision: measure first", self.draft)
+        self.assertIn(f"{POOL} breaks first at 500 rps to 2000 rps", self.draft)
+
+    def test_failing_today_is_measure_first(self):
+        def busy(m):
+            m["baseline"]["load"] = 600  # above the 500 rps low end of the pool's range
+        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertIn("## Decision: measure first", self.draft)
+        self.assertIn("not a load test", self.draft)
+
+    def test_assumed_limit_says_so_and_cites_no_file(self):
+        def assumed(m):
+            m["components"][0]["limit_basis"] = "assumed"
+        code, checks, _ = self.draft_run("100x", model=assumed, change="`app/db.py:6` `pool_size` from `10` to `25`",
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertIn("Its limit of 40 is assumed.", self.draft)
+        self.assertNotIn("Dockerfile:6", self.draft)
+
+    def test_users_wording_is_the_calculators(self):
+        def users(m):
+            m["baseline"]["users"] = {"active_users": 21600, "requests_per_user_per_day": 40, "peak_to_average": 2,
+                                      "status": "user-provided", "source": "user: 21,600 people a day"}
+        code, checks, _ = self.draft_run("100x", model=users, change="`app/db.py:6` `pool_size` from `10` to `25`",
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at about 1,400,000 active users")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertIn("breaks first at about 1,100,000 active users; the target is 100x.", self.draft)
+
+    def test_since_last_run_line_comes_from_compare_runs(self):
+        code, checks, _ = self.draft_run("100x", previous=True, change="`app/db.py:6` `pool_size` from `10` to `25`",
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertIn("- **Since last run:** first failure unchanged; break point unchanged;", self.draft)
+
+    def test_an_unfilled_draft_fails_on_its_placeholders_only(self):
+        code, checks, _ = self.draft_run("100x")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(checks["failures"]), sum(1 for f in checks["failures"] if "placeholder" in f)
+                         + sum(1 for f in checks["failures"] if "Change needs" in f or "Next limit after this" in f))
+        self.assertEqual(sum("placeholder" in f for f in checks["failures"]), 3)
+
+    def test_no_target_no_draft(self):
+        import tempfile
+        model = json.loads((support.FIXTURES / "docker_postgres" / "artifacts" / "model.json").read_text())
+        model.pop("target", None)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "no target"):
+            check_artifacts.card_draft(model, capacity_calc.analyze(model), Path(tmp))

@@ -375,3 +375,111 @@ class PriceChecks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- card-mode scoring and score per token
+
+sys.path.insert(0, str(ROOT / "evals/harness"))
+from scale_agents import scoring  # noqa: E402
+
+EXPECTED_REQUEST_API = json.loads((ROOT / "evals/expectations/request-api/expected.json").read_text())
+
+
+class CardScoreTests(unittest.TestCase):
+    """scoring.card_score: a default run is judged on its card, the checker, its repair turns and its tokens."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.plan = Path(tmp.name) / "scale-plan"
+        (self.plan / "harness").mkdir(parents=True)
+        model = {"baseline": {"load": 120, "load_unit": "rps"}, "components": []}
+        for name, value in (("model.json", model), ("capacity.json", {"first_failure": {}})):
+            (self.plan / name).write_text(json.dumps(value))
+        (self.plan / "decision.md").write_text("## Decision: keep\n")
+        self.verdict("pass")
+        (self.plan / "harness/capacity.json").write_text(json.dumps(
+            {"first_failure": {"component": "app DB connection pool", "multiplier": 4.44}}))
+
+    def verdict(self, status, failures=()):
+        (self.plan / "harness/card-checks.json").write_text(json.dumps({"status": status, "failures": list(failures)}))
+
+    def score(self, tokens=30_000, runs=1, **kwargs):
+        result = scoring.card_score({"case": "request-api"}, self.plan, tokens, runs, **kwargs)
+        return result, {c["check"]: c for c in result["checks"]}
+
+    def test_a_clean_card_run_passes_every_check(self):
+        result, by = self.score(expected=EXPECTED_REQUEST_API)
+        self.assertEqual(result["rubric_version"], scoring.CARD_RUBRIC_VERSION)
+        self.assertEqual({k: c["passed"] for k, c in by.items()},
+                         {"card_artifacts_complete": True, "card_checker_passes": True, "card_zero_repair_turns": True,
+                          "card_token_budget": True, "card_baseline_load": True, "card_first_failure": True})
+        self.assertEqual((result["passed"], result["total"]), (6, 6))
+        self.assertEqual(result["efficiency_score"], 2.0)  # 6 / (30,000 / 10,000)
+
+    def test_checker_failure_is_reported_with_its_reasons(self):
+        self.verdict("fail", ["decision.md card 1 has no 'Cost' line"])
+        _, by = self.score()
+        self.assertFalse(by["card_checker_passes"]["passed"])
+        self.assertIn("no 'Cost' line", by["card_checker_passes"]["detail"])
+        (self.plan / "harness/card-checks.json").unlink()
+        _, by = self.score()
+        self.assertIn("not run", by["card_checker_passes"]["detail"])
+
+    def test_every_checker_run_after_the_first_is_a_repair_turn(self):
+        _, by = self.score(runs=3)
+        self.assertFalse(by["card_zero_repair_turns"]["passed"])
+        self.assertIn("2 repair turn(s)", by["card_zero_repair_turns"]["detail"])
+        _, by = self.score(runs=0)
+        self.assertFalse(by["card_zero_repair_turns"]["passed"])
+        self.assertIn("never run", by["card_zero_repair_turns"]["detail"])
+
+    def test_repair_turns_are_not_judged_without_the_skill(self):
+        result, by = self.score(runs=0, condition="without_skill")
+        self.assertIsNone(by["card_zero_repair_turns"]["passed"])
+        self.assertIn("card_zero_repair_turns", result["excluded"])
+
+    def test_token_budget_is_strictly_under_40000(self):
+        _, by = self.score(tokens=40_000)
+        self.assertFalse(by["card_token_budget"]["passed"])
+        _, by = self.score(tokens=39_999)
+        self.assertTrue(by["card_token_budget"]["passed"])
+        result, by = self.score(tokens=None)
+        self.assertIsNone(by["card_token_budget"]["passed"])
+        self.assertIsNone(result["efficiency_score"])
+
+    def test_missing_artifact_and_wrong_first_failure(self):
+        (self.plan / "decision.md").unlink()
+        (self.plan / "harness/capacity.json").write_text(json.dumps(
+            {"first_failure": {"component": "Cloud SQL max_connections", "multiplier": 8.0}}))
+        _, by = self.score(expected=EXPECTED_REQUEST_API)
+        self.assertFalse(by["card_artifacts_complete"]["passed"])
+        self.assertIn("decision.md", by["card_artifacts_complete"]["detail"])
+        self.assertFalse(by["card_first_failure"]["passed"])
+
+    def test_without_expectations_only_expectation_free_checks_run(self):
+        _, by = self.score()
+        self.assertNotIn("card_first_failure", by)
+        self.assertNotIn("card_baseline_load", by)
+
+    def test_task_budget_overrides_the_default(self):
+        result = scoring.card_score({"card": {"max_total_tokens": 10_000, "max_repair_turns": 1}}, self.plan, 20_000, 2)
+        by = {c["check"]: c["passed"] for c in result["checks"]}
+        self.assertEqual((by["card_token_budget"], by["card_zero_repair_turns"]), (False, True))
+
+
+class EfficiencyTests(unittest.TestCase):
+    def test_passed_checks_per_ten_thousand_tokens(self):
+        self.assertEqual(scoring.efficiency(8, 40_000), 2.0)
+        self.assertEqual(scoring.efficiency(0, 40_000), 0.0)
+        self.assertEqual(scoring.efficiency(3, 7_000), 4.2857)
+
+    def test_unknown_or_zero_tokens_give_no_score(self):
+        for passed, tokens in ((5, None), (5, 0), (None, 1000), (True, 1000), (5, True)):
+            with self.subTest(passed=passed, tokens=tokens):
+                self.assertIsNone(scoring.efficiency(passed, tokens))
+
+    def test_full_run_scores_keep_their_rubric(self):
+        self.assertEqual(scoring.RUBRIC_VERSION, "fixture-rubric/4+honesty/2")
+        self.assertEqual(set(scoring.CARD_ARTIFACTS), {"model.json", "capacity.json", "decision.md"})
+        self.assertEqual(scoring.CARD_TOKEN_LIMIT, 40_000)
