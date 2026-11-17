@@ -59,6 +59,9 @@ class SpeedTests(unittest.TestCase):
     def test_skill_records_stage_times(self):
         skill = text(SKILL / "SKILL.md")
         self.assertIn("Record when each stage starts and ends, in UTC, in `<out>/run.json`", skill)
+        self.assertIn('python3 scripts/stage.py start "<stage>" --out <out>', skill)
+        self.assertIn('python3 scripts/stage.py end "<stage>" --out <out>', skill)
+        self.assertIn("no time is written by hand", skill)
         self.assertIn('{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z"', skill)
 
     def test_stage_1_runs_the_scan_first_and_treats_it_as_candidates(self):
@@ -101,6 +104,7 @@ class SpeedTests(unittest.TestCase):
         raw = (SKILL / "references" / "reporting.md").read_text()
         example = raw[raw.index("```markdown\n") + len("```markdown\n"):]
         example = example[:example.index("```")]
+        self.assertNotRegex(example, check_artifacts.LOAD_TEST)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             shutil.copytree(support.FIXTURES / "docker_postgres" / "artifacts", out)

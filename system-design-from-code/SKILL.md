@@ -11,7 +11,7 @@ Write every artifact to one new run directory, `.scale-plan/<UTC timestamp>/` (f
 
 Each stage names the reference to read first; it holds that stage's rules and file formats.
 
-Record when each stage starts and ends, in UTC, in `<out>/run.json`: `{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z", "end": "2026-11-15T07:51:30Z"}]}`. Write the times as you go, not from memory at the end; the checker reports each duration.
+Record when each stage starts and ends, in UTC, in `<out>/run.json`. Run `python3 scripts/stage.py start "<stage>" --out <out>` as a stage begins and `python3 scripts/stage.py end "<stage>" --out <out>` as it finishes (for example stage `1 read`); it appends the current UTC time, so no time is written by hand or from memory. The file is `{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z", "end": "2026-11-15T07:51:30Z"}]}`; the checker reports each duration.
 
 ## Default run: one decision card
 
