@@ -59,7 +59,7 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
    If `--emit-card` prints `error: no card draft`, write the card by hand in the same shape. The draft is these 6 lines (plus `- **Since last run:** ...` as a 7th when `compare_runs.py` has one):
 
 ```markdown
-## Decision: <keep | change a setting | add capacity | measure first>
+## Decision: <keep | change a setting | add capacity | change the code | measure first>
 - **Why:** <label> breaks first at <break point as capacity_calc.py prints it>; the target is <target load>. `<path:line>` sets `<quoted text>`.
 - **Change:** `<path:line>` `<setting>` from `<old value>` to `<new value>` (for keep: none)
 - **Cost:** <USD 0.00 per month for a setting change | unknown>
@@ -67,9 +67,11 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
 - **Next limit after this:** <label> at <break point>
 ```
 
-   - How the draft decides: `keep` when every component stays under the warn level at the target, at the low end of every range too; `measure first` when an assumed range spans the target, or when the first failure's low end is at or below today's load (then Check first names no load test); otherwise `change a setting` or `add capacity`.
+   - How the draft decides: `keep` when every component stays under the warn level at the target, at the low end of every range too; `measure first` when an assumed range spans the target, or when the first failure's low end is at or below today's load (then Check first names no load test); otherwise `change a setting`, `add capacity` or `change the code`. The draft picks a setting or capacity; switch to `change the code` when cutting demand is the smaller change (Change then gives the `path:line` of the code and what changes there).
    - For `measure first`, Change is `none` and Cost is `USD 0.00 per month`.
    - At most 150 words. An `assumed` limit cites no file and says "assumed"; a `documented` one gives its `source_url`.
+   - When the next limit still fails at the target, say so ("not enough for the target") or add a card for it; the checker applies `<out>/next.json` to tell.
+   - Model `endpoints` (see model-schema.md) when requests hold a resource for very different times, such as a slow external call inside a database transaction. When one endpoint has at least half of a component's demand, the draft names it; weigh cutting its hold time or calls against raising the limit.
 
 Stages 4 and 5 and the Report section are for the full report: run them only when the user asks for the full report, a costed plan or a scaling roadmap.
 

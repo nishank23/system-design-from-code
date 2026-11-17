@@ -36,7 +36,7 @@ class CardLanguageTests(CardCase):
     """1. The card said "sidekiq default queue (5x25) breaks at 12.5 rps" to an owner who counts people."""
     PEOPLE = card("change a setting", f"{POOL_LABEL} runs out at about 1,100,000 active users; the target is "
                   f"2,200,000 active users. {CITE}.", SET_POOL, "USD 0.00 per month",
-                  after=f"{POSTGRES_LABEL}, at about 1,400,000 active users")
+                  after=f"{POSTGRES_LABEL}, at about 1,400,000 active users, not enough for the target")
 
     def test_calculator_words_a_break_point_in_people(self):
         self.assertEqual(capacity_calc.fmt_users(1_080_000), "about 1,100,000 active users")
@@ -90,7 +90,7 @@ class CardLanguageTests(CardCase):
         text = card("measure first", f"{POOL_LABEL} runs out {phrase}, and the target is 1,100,000 active users, so "
                     f"the assumed hold time decides it. {CITE}.", "none until measured",
                     check="mean pool checkout time under a load test of GET /items. Under 40 ms: keep.",
-                    after=f"{POSTGRES_LABEL}, at about 1,400,000 active users")
+                    after=f"{POSTGRES_LABEL}, at about 1,400,000 active users, not enough for the target")
         code, checks, _ = self.run_card(50, text, HOLD, model=with_users)
         self.assertEqual((code, checks["failures"]), (0, []))
         for wrong in ("at about 1,100,000 active users", "between 540,000 and 2,200,000 active users",
@@ -161,7 +161,7 @@ class CardAndPlanTests(CardCase):
                "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
                "a larger Postgres host with max_connections 300", "USD 40.00 per month",
                check="connections in use in pg_stat_activity at peak. Under 30: leave it.",
-               after=f"{POOL_LABEL} at 1000 rps")
+               after=f"{POOL_LABEL} at 1000 rps, not enough for the target")
     FULL = ("plan.json", "prices.json")
 
     def run_with_plan(self, text, plan=None):
@@ -183,7 +183,7 @@ class CardAndPlanTests(CardCase):
 
     def test_card_about_another_component_than_step_1(self):
         other = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                     SET_POOL, "USD 0.00 per month", after=f"{POSTGRES_LABEL} at 1250 rps")
+                     SET_POOL, "USD 0.00 per month", after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
         self.assert_disagrees(f"is about '{POOL}' but plan.json step 1 changes '{POSTGRES}'; the card and the plan "
                               "must make the same first change", other)
 
@@ -209,7 +209,7 @@ class CardAndPlanTests(CardCase):
             plan["steps"].reverse()  # step 1: the pool to 200 connections, which is pool_size 50 on 4 workers
         raise_pool = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
                           "`app/db.py:6` `pool_size` from `10` to `50`", "USD 0.00 per month",
-                          after=f"{POSTGRES_LABEL} at 1250 rps")
+                          after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
         code, checks, _ = self.run_with_plan(raise_pool, pool_first)
         self.assertEqual([f for f in checks["failures"] if f.startswith("decision.md")], [])
         self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POOL}': 200",
@@ -233,7 +233,7 @@ class FailingTodayTests(CardCase):
     LIVE = "connections in use from pg_stat_activity at the daily peak. Above 35 of 40 confirms it; under 20 clears it."
 
     def measure(self, check=LIVE, decision="measure first", change="none until measured"):
-        return card(decision, self.WHY, change, check=check, after=f"{POSTGRES_LABEL} at 1250 rps")
+        return card(decision, self.WHY, change, check=check, after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
 
     def test_measure_first_with_a_live_measurement_passes(self):
         code, checks, _ = self.run_card("10x", self.measure(), self.WIDE)
@@ -264,7 +264,7 @@ class FailingTodayTests(CardCase):
 
     def test_range_that_starts_above_today_is_judged_at_the_target_as_before(self):
         text = card("measure first", f"{POOL_LABEL} breaks at 500 rps to 2000 rps, and the target is 1000 rps. {CITE}.",
-                    "none until measured", after=f"{POSTGRES_LABEL} at 1250 rps")  # CHECK is a load test: allowed here
+                    "none until measured", after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")  # CHECK is a load test: allowed here
         code, checks, _ = self.run_card(50, text, HOLD)
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -340,7 +340,7 @@ class LimitEvidenceTests(CardCase):
         guessed = lambda m: m["components"][0].update(limit_basis="assumed")  # noqa: E731
         cited = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
                      "`app/db.py:6` `pool_size` from `10` to `25`", "USD 0.00 per month",
-                     after=f"{POSTGRES_LABEL} at 1250 rps")
+                     after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
         self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is assumed; say it is assumed "
                                "and cite no file", "100x", cited, model=guessed)
         self.assert_card_fails(f"card 1 Why must say the limit of '{POOL}' is assumed", "100x",
@@ -353,7 +353,7 @@ class LimitEvidenceTests(CardCase):
         documented = lambda m: m["components"][0].update(  # noqa: E731
             limit_basis="documented", source_url=url, checked="2026-11-16")
         base = card("add capacity", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. SOURCE.",
-                    "one more app container with 4 workers", after=f"{POSTGRES_LABEL} at 1250 rps")
+                    "one more app container with 4 workers", after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
         code, checks, _ = self.run_card("100x", base.replace("SOURCE", f"Documented at {url}"), model=documented)
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is documented; give its "

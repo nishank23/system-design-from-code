@@ -15,7 +15,7 @@ One of the test projects in this repo is a small API. Its `Dockerfile` starts 4 
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
 - **Cost:** USD 0.00 per month
 - **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
-- **Next limit after this:** database connection limit at 1250 rps
+- **Next limit after this:** database connection limit at 1250 rps, not enough for the 2000 rps target
 ```
 
 A card is at most 150 words and uses plain names. When the model knows how many people use the system, it gives limits in people and not in requests per second: "between 540,000 and 2,200,000, most likely 1,100,000 active users". The decision is `keep` when every part stays under the warn level at the target, and `measure first` when a number the skill had to assume decides the outcome. On a second run the card adds one line saying what changed since the last one and which source lines explain it.

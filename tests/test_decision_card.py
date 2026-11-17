@@ -23,7 +23,7 @@ CHECK = ("mean time a request holds a connection, from a load test of GET /items
          "Above 80 ms this is not enough.")
 
 
-def card(decision, why, change="none", cost="unknown", check=CHECK, after=f"{POSTGRES} at 1250 rps", since=None):
+def card(decision, why, change="none", cost="unknown", check=CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target", since=None):
     lines = [f"## Decision: {decision}", "", f"- **Why:** {why}", f"- **Change:** {change}", f"- **Cost:** {cost}",
              f"- **Check first:** {check}", f"- **Next limit after this:** {after}"]
     return "\n".join(lines + ([f"- **Since last run:** {since}"] if since else [])) + "\n"
@@ -144,7 +144,7 @@ class DecisionTests(CardCase):
         self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x", text)
 
     def test_decision_must_be_one_of_the_four(self):
-        self.assert_card_fails("decision 'scale up' is not one of: keep, change a setting, add capacity, measure first",
+        self.assert_card_fails("decision 'scale up' is not one of: keep, change a setting, add capacity, change the code, measure first",
                                "100x", CHANGE.replace("change a setting", "scale up"))
         code, checks, _ = self.run_card("100x", CHANGE.replace("## Decision: change a setting",
                                                                "### **Decision:** Change a setting."))
@@ -362,7 +362,7 @@ class ModeTests(CardCase):
                     "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
                     "a larger Postgres host with max_connections 300", "USD 40.00 per month",  # plan.json step 1
                     check="connections in use in pg_stat_activity at peak. Under 30: leave it.",
-                    after=f"{POOL} at 1000 rps")
+                    after=f"{POOL} at 1000 rps, not enough for the target")
         code, checks, _ = self.check("docker_postgres", add(paid))  # full mode: the fixture price verifies
         self.assertEqual((code, checks["failures"], checks["mode"]), (0, [], "full"))
         self.assertEqual(checks["computed"]["decision"]["cards"][0]["decision"], "add capacity")
@@ -457,7 +457,7 @@ class DraftCardTests(CardCase):
 
     def test_change_draft_filled_passes(self):
         code, checks, _ = self.draft_run("100x", change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertTrue(self.draft.startswith("## Decision: change a setting\n"))
         self.assertIn(f"- **Why:** {POOL} breaks first at 1000 rps; the target is 2000 rps. `Dockerfile:6` sets", self.draft)
@@ -473,7 +473,7 @@ class DraftCardTests(CardCase):
         self.assertEqual(self.draft.count("<fill"), 1)
 
     def test_measure_first_draft_gives_the_range(self):
-        code, checks, _ = self.draft_run(50, HOLD, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        code, checks, _ = self.draft_run(50, HOLD, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("## Decision: measure first", self.draft)
         self.assertIn(f"{POOL} breaks first at 500 rps to 2000 rps", self.draft)
@@ -481,7 +481,7 @@ class DraftCardTests(CardCase):
     def test_failing_today_is_measure_first(self):
         def busy(m):
             m["baseline"]["load"] = 600  # above the 500 rps low end of the pool's range
-        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("## Decision: measure first", self.draft)
         self.assertIn("not a load test", self.draft)
@@ -490,7 +490,7 @@ class DraftCardTests(CardCase):
         def assumed(m):
             m["components"][0]["limit_basis"] = "assumed"
         code, checks, _ = self.draft_run("100x", model=assumed, change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("Its limit of 40 is assumed.", self.draft)
         self.assertNotIn("Dockerfile:6", self.draft)
@@ -500,13 +500,13 @@ class DraftCardTests(CardCase):
             m["baseline"]["users"] = {"active_users": 21600, "requests_per_user_per_day": 40, "peak_to_average": 2,
                                       "status": "user-provided", "source": "user: 21,600 people a day"}
         code, checks, _ = self.draft_run("100x", model=users, change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at about 1,400,000 active users")
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at about 1,400,000 active users, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("breaks first at about 1,100,000 active users; the target is 100x.", self.draft)
 
     def test_since_last_run_line_comes_from_compare_runs(self):
         code, checks, _ = self.draft_run("100x", previous=True, change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("- **Since last run:** first failure unchanged; break point unchanged;", self.draft)
 
@@ -523,3 +523,112 @@ class DraftCardTests(CardCase):
         model.pop("target", None)
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "no target"):
             check_artifacts.card_draft(model, capacity_calc.analyze(model), Path(tmp))
+
+
+# ---------------------------------------------------------------- a change that does not reach the target
+
+SETTING = "`app/db.py:6` `pool_size` from `10` to `25`"
+SHORT_CHANGE = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
+                    SETTING, "USD 0.00 per month", check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+
+
+def with_next(target, text, steps, model=None):
+    """card_run plus <out>/next.json: card 1's change as a one-step plan."""
+    def apply(repo, out):
+        card_run(target, text, model=model)(repo, out)
+        (out / "next.json").write_text(json.dumps({"steps": steps}))
+    return apply
+
+
+RAISE_POOL = [{"title": "pool_size 25", "changes": {POOL_NAME: {"limit": 100}}, "monthly_cost_delta": 0}]
+
+
+class ShortfallTests(CardCase):
+    """Card 1's change must reach the target, or the card must say it does not."""
+
+    def test_next_limit_below_the_target_must_be_said(self):
+        self.assert_card_fails(f"card 1 the change does not reach the target: '{POSTGRES}' still fails there "
+                               "(breaks at 1250 rps)", "100x", SHORT_CHANGE)
+
+    def test_saying_so_or_a_second_card_passes(self):
+        for text in (SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target"),
+                     SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, so this still fails at 2000 rps"),
+                     SHORT_CHANGE + "\n" + FurtherCardTests.SECOND):
+            with self.subTest(text=text[-80:]):
+                code, checks, _ = self.run_card("100x", text)
+                self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_next_json_shows_what_still_fails_even_when_the_card_hides_it(self):
+        hidden = SHORT_CHANGE.replace(f"{POSTGRES} at 1250 rps", "none")
+        code, checks, _ = self.check("docker_postgres", with_next("100x", hidden, RAISE_POOL), mode="card")
+        self.assertEqual(code, 1)
+        self.assertIn(f"'{POSTGRES}' still fails there (breaks at 1250 rps)", " ".join(checks["failures"]))
+
+    def test_a_change_that_reaches_the_target_needs_no_note(self):
+        # 60x is 1200 rps: the pool fails at 1000; once raised, Postgres is at 96% (warn) but holds.
+        text = SHORT_CHANGE.replace("the target is 2000 rps", "the target is 1200 rps")
+        code, checks, _ = self.check("docker_postgres", with_next(60, text, RAISE_POOL), mode="card")
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_keep_and_measure_first_are_not_judged(self):
+        code, checks, _ = self.run_card("10x", KEEP)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+
+# ---------------------------------------------------------------- one endpoint driving the demand
+
+def driven(m):
+    """The pool's 40 ms is two endpoints: reads at 20 ms (90%) and POST /orders at 220 ms (10%), which then
+    holds 55% of the pool's demand."""
+    m["endpoints"] = [
+        {"name": "GET /items", "share": 0.9, "components": {POOL_NAME: {"per_request": 1, "hold_ms": 20}}},
+        {"name": "POST /orders", "share": 0.1, "components": {POOL_NAME: {"per_request": 1, "hold_ms": 220}}}]
+
+
+class DriverTests(CardCase):
+    def test_card_must_name_the_endpoint_that_drives_most_demand(self):
+        text = SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target")
+        self.assert_card_fails("card 1 'POST /orders' holds 55% of the demand on 'database connection pool'; name "
+                               "it, and say whether cutting its demand", "100x", text, model=driven)
+        named = text.replace("the target is 2000 rps.", "the target is 2000 rps. POST /orders holds 55% of it.")
+        code, checks, _ = self.run_card("100x", named, model=driven)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_draft_names_the_driving_endpoint(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        driven(model)
+        draft = check_artifacts.card_draft(model, capacity_calc.analyze(model))
+        self.assertIn("the target is 2000 rps. POST /orders holds 55% of its demand.", draft)
+
+    def test_without_endpoints_nothing_is_required(self):
+        plain = SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target")
+        code, checks, _ = self.run_card("100x", plain)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+
+# ---------------------------------------------------------------- change the code
+
+CODE_CHANGE = card("change the code", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
+                   "`app/main.py:11` release the connection before building the response, not after",
+                   "USD 0.00 per month", check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+
+
+class ChangeTheCodeTests(CardCase):
+    def test_a_code_change_with_its_place_and_what_changes_passes(self):
+        code, checks, _ = self.run_card("100x", CODE_CHANGE)
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertEqual(checks["computed"]["decision"]["cards"][0]["decision"], "change the code")
+
+    def test_change_needs_a_real_place_and_a_description(self):
+        for change, fragment in (("release the connection sooner", "Change needs the `path:line` of the code"),
+                                 ("`app/main.py:11`", "Change must say what the code change does"),
+                                 ("`app/nothing.py:3` move the call out", "does not resolve to a file")):
+            with self.subTest(change=change):
+                text = CODE_CHANGE.replace(
+                    "`app/main.py:11` release the connection before building the response, not after", change)
+                self.assert_card_fails(fragment, "100x", text)
+
+    def test_not_a_decision_when_everything_holds(self):
+        self.assert_card_fails("decision 'change the code' does not match capacity.json", "10x",
+                               CODE_CHANGE.replace("the target is 2000 rps", "the target is 200 rps"))

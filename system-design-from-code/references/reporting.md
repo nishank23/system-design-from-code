@@ -19,15 +19,15 @@ Use the skill's scripts for every calculation, check and rendering step (`stage.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
 - **Cost:** USD 0.00 per month
 - **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
-- **Next limit after this:** database connection limit at 1250 rps
+- **Next limit after this:** database connection limit at 1250 rps, not enough for the 2000 rps target
 ```
 
-**Decision** is one of `keep`, `change a setting`, `add capacity`, `measure first`, read from `capacity.json` at the model's `target`:
+**Decision** is one of `keep`, `change a setting`, `add capacity`, `change the code`, `measure first`, read from `capacity.json` at the model's `target`:
 
 | The card's component at the target | Decision |
 |---|---|
 | Every modelled component stays under the warn level, at the low end of every assumed range too | `keep` |
-| It is at or above the warn level, or fails | `change a setting` or `add capacity` |
+| It is at or above the warn level, or fails | `change a setting`, `add capacity` or `change the code` |
 | It has an assumed input whose range spans the target: it fails at the low end and holds at the high end | `measure first`, and nothing else |
 | The baseline load is `assumed` or `unknown` | `measure first` is also allowed |
 | The low end of the first failure's range is at or below today's load | `measure first` on the first card, and nothing else |
@@ -40,16 +40,17 @@ The last row means the model cannot say the system works today, so no fix can be
   - Without it, the break point as printed (`1000 rps`, or both ends of its range: `500 rps to 2000 rps`).
   - A storage limit is given in GB (`100 GB`) and, with `baseline.users`, the people that fill it.
   - Where the limit comes from: for a limit read from the code, one citation, the `path:line` and the quoted text there, each in backticks. For a `documented` limit, its `source_url` and no file. For an `assumed` limit, the word "assumed" and no file.
-- **Change:** for `change a setting`, the `path:line`, the `setting`, its `old value` and the `new value`, each in backticks; the old value must be on that line. For `add capacity`, the exact resource to add (type, size, count). For `keep`, `none`.
+- **Change:** for `change a setting`, the `path:line`, the `setting`, its `old value` and the `new value`, each in backticks; the old value must be on that line. For `add capacity`, the exact resource to add (type, size, count). For `change the code`, the `path:line` of the code to change, in backticks, and what changes there ("move the payment call out of the transaction"). For `keep`, `none`.
 - **Cost:** per month. Write `unknown` unless it is 0 for a setting change, or an amount from a price in `prices.json` that `check_prices.py` verified; fetch that one price (stage 4) only when the user wants the cost.
 - **With a plan:** when `plan.json` exists, the first card and step 1 are the same change: the same component, the new limit step 1 sets (for a setting, the limit its new value gives), and step 1's monthly cost. A card that says "free" beside a plan that buys a host fails.
 - **Check first:** one measurement, how to get it, and the result that would reverse the decision.
-- **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`. For `keep`, the first failure itself.
+- **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`. For `keep`, the first failure itself. When a component still fails at the target after the change, the card says so ("not enough for the target") or a further card takes it on; the checker applies `next.json`, or reads the component named here, to tell.
+- **Driving endpoint:** with `endpoints` in the model, when one endpoint has at least half of the card's component's demand (`top_driver`), the card names it and weighs cutting its demand (hold time, calls per request) against raising the limit. A slow call held inside a transaction is usually cheaper to move than the pool is to grow: `change the code`.
 - **Since last run:** only when an earlier run sits next to this one: the line `python3 "<skill>/scripts/compare_runs.py" <out>` prints, copied as it is. It exits 1 when there is no earlier run; then leave the line out.
 
 Add up to two further cards, ranked, only for independent decisions about other components; never a second card for the same component, and never a further `keep`. State a number of users only when `baseline.users` supplies one.
 
-`check_artifacts.py` checks every card: the decision against `capacity.json`, the break point and its wording against the calculator, the label, the quote against the cited lines, the old value against the cited line, the cost against the verified prices, the first card against plan step 1, the "Since last run" line against `compare_runs.py`, and the 150 words.
+`check_artifacts.py` checks every card: the decision against `capacity.json`, the break point and its wording against the calculator, the label, the quote against the cited lines, the old value against the cited line, the cost against the verified prices, the first card against plan step 1, a change that leaves the target unmet, the driving endpoint, the "Since last run" line against `compare_runs.py`, and the 150 words.
 
 ## REPORT.md
 

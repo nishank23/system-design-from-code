@@ -81,7 +81,14 @@ CI_DEPLOY = re.compile(
     r"|--(?:memory|cpus?|concurrency|(?:max|min)-instances)\b"
     r"|^\s*environment:|\bsam\s+(?:deploy|build|package)|\baz\s+\w", re.I | re.M)
 # decision.md: one to three cards, each "## Decision: <type>" followed by labelled lines.
-DECISIONS = ("keep", "change a setting", "add capacity", "measure first")
+DECISIONS = ("keep", "change a setting", "add capacity", "change the code", "measure first")
+# The decisions that change something; any of them answers a component that fails at the target.
+CHANGES = ("change a setting", "add capacity", "change the code")
+# An endpoint with at least this share of a component's demand drives it: the card names it.
+DRIVER_SHARE = 0.5
+# How a card says its change alone does not reach the target.
+SHORTFALL = re.compile(r"not enough|insufficient|short of the target|(?:below|under) the target|"
+                       r"does(?: not|n't) reach|still (?:fails|breaks)|misses the target", re.I)
 CARD_FIELDS = ("Why", "Change", "Cost", "Check first", "Next limit after this", "Since last run")
 MAX_CARD_WORDS = 150
 MAX_CARDS = 3
@@ -754,7 +761,7 @@ def decision_for(name, rows, baseline_status):
     """(decision types the calculator supports for one component at the target, why)."""
     at, low, high = rows[None][name], rows["low"][name], rows["high"][name]
     if high["status"] == "fail":
-        allowed, why = {"change a setting", "add capacity"}, f"is at {high['utilization']:.0%} of its limit at the " \
+        allowed, why = set(CHANGES), f"is at {high['utilization']:.0%} of its limit at the " \
             "target" + (" even at the high end of its range" if high is not at and "break_range" in at else "")
     elif low["status"] == "fail":
         allowed, why = {"measure first"}, "has an assumed input whose range spans the target: it fails at the low " \
@@ -762,7 +769,7 @@ def decision_for(name, rows, baseline_status):
     elif at["status"] == "ok":
         allowed, why = {"keep"}, f"stays under the warn level at the target ({at['utilization']:.0%} of its limit)"
     else:
-        allowed, why = {"change a setting", "add capacity"}, \
+        allowed, why = set(CHANGES), \
             f"is at {at['utilization']:.0%} of its limit at the target, at or above the warn level"
     if baseline_status in ("assumed", "unknown"):
         allowed = allowed | {"measure first"}  # the load itself is a guess: measuring it first is always sound
@@ -817,7 +824,7 @@ def plan_match(at, subject, component, decision, fields, plan):
     """Card 1 against plan.json step 1: the same component, the same new limit and the same monthly cost."""
     steps = plan.get("steps") if isinstance(plan, dict) else None
     step = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
-    if step is None or decision not in ("change a setting", "add capacity"):
+    if step is None or decision not in CHANGES:
         return []
     changes = step.get("changes") if isinstance(step.get("changes"), dict) else {}
     touched = list(changes) + [c.get("name") for c in step.get("add_components") or [] if isinstance(c, dict)]
@@ -845,6 +852,32 @@ def plan_match(at, subject, component, decision, fields, plan):
         failures.append(f"{at} Cost '{cost}' is not plan.json step 1's monthly cost: "
                         + (f"{cur} {delta:,.2f}" if number(delta) else "unknown"))
     return failures
+
+
+def top_driver(component):
+    """(endpoint, share of demand) when one endpoint drives at least DRIVER_SHARE of the component, else None."""
+    drivers = component.get("drivers") or []
+    top = drivers[0] if drivers and isinstance(drivers[0], dict) else None
+    return (top["endpoint"], top["share_of_demand"]) if top and top.get("share_of_demand", 0) >= DRIVER_SHARE else None
+
+
+def still_failing(model, out, subject, following):
+    """[(name, component)] that fail at the target once card 1's change is made: from out/next.json (the change
+    as a one-step plan) when it applies, otherwise the Next limit component when it already fails there."""
+    try:
+        steps = json.loads((Path(out) / "next.json").read_text()).get("steps")
+        after = capacity_calc.apply_step(model["components"], steps[0], 1)
+        changed = {**model, "components": after}
+        rows = target_rows(changed)
+        comps = {c["name"]: c for c in changed["components"]}
+        return [(name, comps[name]) for name, row in rows.items() if row["status"] == "fail"]
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        pass
+    if not following or following == subject:
+        return []
+    rows = target_rows(model) or {}
+    comps = {c["name"]: c for c in model["components"]}
+    return [(following, comps[following])] if (rows.get(following) or {}).get("status") == "fail" else []
 
 
 def _code(text):
@@ -918,8 +951,10 @@ def card_draft(model, result, out=None, plan=None, prices=None):
         source = f"{_code(evidence[0]['cite'])} sets {_code(' '.join(evidence[0]['quote'].split()))}."
     else:
         raise ValueError(f"'{first}' has no evidence quote to cite; add one or mark its limit_basis")
-    why = f"{opening}; the target is {goal}. {source}"
-    if decision in ("change a setting", "add capacity") and step:
+    driver = top_driver(component)
+    drives = f" {driver[0]} holds {driver[1]:.0%} of its demand." if driver else ""
+    why = f"{opening}; the target is {goal}.{drives} {source}"
+    if decision in CHANGES and step:
         delta = money(step, "monthly_cost_delta")
         currency = str(plan.get("currency") or "USD").upper()
         cost = f"{currency} {delta:,.2f} per month" if number(delta) else "unknown"
@@ -1086,6 +1121,18 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                     failures.append(f"{at} Change: the new value is the old value")
         elif decision == "add capacity" and NOTHING.match(change):
             failures.append(f"{at} Change must name the exact resource to add")
+        elif decision == "change the code" and change:
+            parts = [span.strip() for _, span in CODE_SPAN.findall(change)]
+            words = [w for w in CODE_SPAN.sub(" ", change).split() if re.search(r"[A-Za-z]", w)]
+            if not parts or not CITATION.match(parts[0]):
+                failures.append(f"{at} Change needs the `path:line` of the code to change, in backticks, and what "
+                                "changes there")
+            else:
+                error, _ = cited_text(repo, parts[0])
+                if error:
+                    failures.append(f"{at} Change: {error}")
+                elif len(words) < 3:
+                    failures.append(f"{at} Change must say what the code change does, not only where")
         elif decision == "keep" and change and not NOTHING.match(change):
             failures.append(f"{at} decision 'keep' changes nothing; Change must be 'none'")
         cost = fields.get("Cost", "")
@@ -1106,6 +1153,24 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                             "or unknown")
         if n == 1 and subject:
             failures += plan_match(at, subject, components[subject], decision, fields, plan)
+        # One endpoint driving most of the demand: the card weighs cutting that demand against raising the limit.
+        driver = top_driver(components[subject]) if subject and decision in CHANGES else None
+        if driver and squash(driver[0]).lower() not in squash(card["text"]).lower():
+            label = components[subject].get("label") or subject
+            failures.append(f"{at} '{driver[0]}' holds {driver[1]:.0%} of the demand on '{label}'; name it, and say "
+                            "whether cutting its demand (hold time, calls per request) beats raising the limit")
+        if n == 1 and subject and judged and decision in CHANGES:
+            first_card = (at, card["text"], still_failing(normal, out, subject, following))
+    # Card 1's change alone may leave the target unmet: the card says so, or a further card takes it on.
+    if "first_card" in locals():
+        at, text, failing = first_card
+        open_ = [(name, c) for name, c in failing if name not in subjects[1:]]
+        if open_ and not SHORTFALL.search(squash(re.sub(r"[*`]", "", text))):
+            name, c = open_[0]
+            point = " to ".join(break_points(c, base)[0] or break_points(c, base)[1]) or "an unknown point"
+            failures.append(f"{at} the change does not reach the target: '{c.get('label') or name}' still fails there "
+                            f"(breaks at {point}); say so on the card (for example 'not enough for the target') or add "
+                            "a card for it")
     # One line about the previous run, as compare_runs.py prints it, when there is one.
     since = re.sub(r"[*`]", "", cards[0]["fields"].get("Since last run", ""))
     previous = compare_runs.previous_run(out)

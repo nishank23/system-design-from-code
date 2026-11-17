@@ -8,7 +8,7 @@ For each critical request or job, trace entry point, authentication, data access
 
 - Find pool/overflow settings (`pool_size`, `max_overflow`, `connectionLimit`, `maximumPoolSize`, `SetMaxOpenConns`, Prisma parameters), processes and replicas. Follow environment overrides.
 - Potential connections = pools per process × processes per instance × instance cap + jobs. Compare with the database limit minus reserved headroom. A proxy does not fix long transactions.
-- Arrival rate × hold seconds predicts average occupancy, not latency. HTTP calls inside transactions extend hold time.
+- Arrival rate × hold seconds predicts average occupancy, not latency. HTTP calls inside transactions extend hold time: a 300 ms payment call inside a checkout transaction holds a connection 300 ms longer than the query needs. When endpoints hold a resource for very different times, model them as `endpoints` so `top_driver` shows which one to fix, and consider moving the call out of the transaction (`change the code`) before growing the pool.
 - N+1 loops, missing pagination and unindexed predicates are source evidence of extra work; claiming observed slowness needs a query plan or measurement.
 
 ## Request concurrency
