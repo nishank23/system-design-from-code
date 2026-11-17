@@ -1,0 +1,67 @@
+# The rails_sidekiq fixture as a running stack, with its nginx in front of Puma. Every service has a CPU and memory limit; the web port is
+# published on 127.0.0.1 only. Process settings come from the fixture's own config (puma.rb, sidekiq.yml,
+# database.yml) with the values in its .env.production.sample.
+x-app: &app
+  build:
+    context: ${CAL_DIR}
+    additional_contexts:
+      fixture: ${CAL_ROOT}/tests/fixtures/rails_sidekiq/repo
+  environment: &env
+    DATABASE_URL: postgres://timeline:timeline@db:5432/timeline_production
+    REDIS_URL: redis://redis:6379/0
+    SECRET_KEY_BASE: calibration-only-not-a-secret
+    WEB_CONCURRENCY: "2"
+    MAX_THREADS: "5"
+    DB_POOL: "5"
+services:
+  web:
+    <<: *app
+    command: sh -c "bundle exec rake db:migrate db:seed && bundle exec puma -C config/puma.rb"
+    ports:
+      - "127.0.0.1:${CAL_PORT}:3000"
+    deploy: {resources: {limits: {cpus: "1", memory: 1G}}}
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "ruby", "-rnet/http", "-e", "exit Net::HTTP.get_response(URI('http://127.0.0.1:3000/calibration/ready')).code == '200' ? 0 : 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 20s
+  worker:
+    <<: *app
+    command: bundle exec sidekiq -C config/sidekiq.yml
+    deploy: {resources: {limits: {cpus: "1", memory: 1G}}}
+    depends_on:
+      web: {condition: service_healthy}
+  nginx:
+    # The fixture's own nginx.conf, unchanged: it proxies to 127.0.0.1:3000, so it shares the web container's
+    # network. Its default proxy settings speak HTTP/1.0 to Puma and close each connection, as in deployment.
+    image: nginx:1.27
+    network_mode: "service:web"
+    volumes:
+      - ${CAL_ROOT}/tests/fixtures/rails_sidekiq/repo/dist/nginx.conf:/etc/nginx/nginx.conf:ro
+    deploy: {resources: {limits: {cpus: "0.5", memory: 128M}}}
+    depends_on:
+      web: {condition: service_healthy}
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: timeline
+      POSTGRES_PASSWORD: timeline
+      POSTGRES_DB: timeline_production
+    deploy: {resources: {limits: {cpus: "1", memory: 1G}}}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U timeline -d timeline_production"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7
+    deploy: {resources: {limits: {cpus: "0.5", memory: 256M}}}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

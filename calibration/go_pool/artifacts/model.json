@@ -1,0 +1,23 @@
+{
+  "name": "items (Go, calibration stack)",
+  "written_before_measurement": "Written from calibration/go_pool/repo alone, before the stack was first started.",
+  "baseline": {"load": 50, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+               "status": "assumed", "source": "scenario: 50 item reads per second"},
+  "scenarios": [1, 10, 100],
+  "warn_at": 0.7,
+  "components": [
+    {"name": "go database pool", "label": "database connection pool", "type": "concurrency", "per_request": 1,
+     "hold_ms": 5, "ranges": {"hold_ms": {"low": 2, "high": 20}}, "limit": 10,
+     "limit_source": "db.SetMaxOpenConns(10) (main.go:21); each request holds one connection for its query",
+     "evidence": [{"cite": "main.go:21", "quote": "db.SetMaxOpenConns(10)"},
+                  {"cite": "main.go:33", "quote": "db.QueryRowContext(r.Context(), \"SELECT name FROM items WHERE id = $1\", id)"}],
+     "basis": "theoretical", "verify_with": "db.Stats() WaitCount and WaitDuration under load"},
+    {"name": "Postgres max_connections", "label": "database connection limit", "type": "concurrency",
+     "per_request": 1, "hold_ms": 5, "ranges": {"hold_ms": {"low": 2, "high": 20}}, "limit": 100,
+     "limit_basis": "documented", "source_url": "https://www.postgresql.org/docs/16/runtime-config-connection.html",
+     "checked": "2026-11-17",
+     "limit_source": "PostgreSQL default max_connections 100; docker-compose.yml sets no override",
+     "evidence": [{"cite": "docker-compose.yml:10", "quote": "image: postgres:16"}],
+     "basis": "theoretical", "verify_with": "pg_stat_activity count under load"}
+  ]
+}

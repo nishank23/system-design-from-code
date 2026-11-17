@@ -1,0 +1,10 @@
+{
+ "compose": ["tests/fixtures/docker_postgres/repo/docker-compose.yml", "calibration/docker_postgres/compose.override.yml"],
+ "project_dir": "tests/fixtures/docker_postgres/repo",
+ "prediction": "tests/fixtures/docker_postgres/artifacts/capacity.json",
+ "service": "api",
+ "port": 8000,
+ "request": {"method": "GET", "path": "/items/{id}", "ids": 1000},
+ "ready_path": "/items/1",
+ "ramp": {"start": 100, "step": 100, "max": 2000, "step_seconds": 10}
+}

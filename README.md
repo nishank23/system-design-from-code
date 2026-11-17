@@ -14,7 +14,7 @@ One of the test projects in this repo is a small API. Its `Dockerfile` starts 4 
 - **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
 - **Cost:** USD 0.00 per month
-- **Check first:** mean time a request holds a connection, from a load test of GET /items. Above 80 ms this change is not enough.
+- **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
 - **Next limit after this:** database connection limit at 1250 rps
 ```
 
@@ -118,11 +118,12 @@ The full report adds:
 
 ## How the answer is checked
 
-An agent can write a confident answer that is wrong. Eight small scripts, all standard-library Python, do the mechanical work and limit how wrong it can be.
+An agent can write a confident answer that is wrong. Nine small scripts, all standard-library Python, do the mechanical work and limit how wrong it can be.
 
 | Script | What it does |
 |---|---|
 | `scan_repo.py` | Lists the lines that look like capacity settings, so the agent knows where to start reading. It proposes; the agent still reads the code and decides. |
+| `stage.py` | Writes the UTC start and end of each stage into `run.json`, so durations come from the clock and not from memory |
 | `capacity_calc.py` | Does all the arithmetic, so no number is worked out in the agent's head |
 | `ingest_metrics.py` | Turns a metrics export into a measured peak and average. It refuses an export shorter than 24 hours as a peak. |
 | `fetch_prices.py` | Downloads the official AWS bulk price feed and saves only the records asked for. If the download fails it says so and writes nothing. |
@@ -164,8 +165,101 @@ All four runs passed the checks as they were on that date, and none modified the
 Three things to know before you rely on that table:
 
 - The runs are older than the current checks. At the time a citation only had to point at a line that exists; it now has to quote that line. The runs have not been repeated since.
-- Nobody has load-tested these projects to confirm the limits.
+- Nobody has load-tested these projects to confirm the limits. Four small test services have been; see Calibration below.
 - In the one side-by-side test so far (one fixture, one run each), Codex with the skill and Codex without it both found the right first limit. The skill run put the fix first in its plan and passed one more automated check, but used about 25% more tokens and a reviewer scored it 10 out of 12 against 11 for the run without the skill. One run each proves nothing in either direction.
+
+## Calibration: checking predictions against load tests
+
+`calibration/` runs four small services under Docker on your own machine, load-tests each one, and compares the break point it measures with the one the skill predicted. It only ever sends traffic to `127.0.0.1`.
+
+| Fixture | Stack | Limits per container |
+|---|---|---|
+| `docker_postgres` | Python, gunicorn (4 sync workers), SQLAlchemy, Postgres | app 1 vCPU / 512 MB, Postgres 1 vCPU / 1 GB |
+| `rails_sidekiq` | Rails (Puma 2 x 5), Sidekiq (10 threads), Postgres, Redis, the fixture's nginx | web, worker, Postgres 1 vCPU / 1 GB each; Redis 0.5 vCPU / 256 MB; nginx 0.5 vCPU / 128 MB |
+| `node_redis` | Node.js, Express, one Redis connection | app 1 vCPU / 512 MB, Redis 1 vCPU / 512 MB |
+| `go_pool` | Go `net/http`, `database/sql` pool of 10, Postgres | app 1 vCPU / 512 MB, Postgres 1 vCPU / 1 GB |
+
+You need Docker with Compose v2. k6 does not need to be installed.
+
+```bash
+python3 calibration/run.py docker_postgres   # or rails_sidekiq, node_redis, go_pool
+python3 calibration/summary.py
+```
+
+### How a prediction is made
+
+Each prediction is written before its service is first started, as the skill would write it, from the source alone:
+
+- **The model.** Every capacity setting in the code goes into `model.json`: pools, threads, workers. Any time the code cannot give, such as how long a request holds a connection, is an assumption with a range.
+- **The prediction.** `capacity_calc.py` turns the model into `capacity.json`. Its first failure is the prediction.
+- **Two exceptions:**
+  - `docker_postgres` uses the test fixture's existing analysis.
+  - `rails_sidekiq` reuses the test fixture's code. Its new model covers the code the stack actually runs, which includes the overlay described below.
+
+`calibration/predictions.sha256` holds each `capacity.json` hash from before any measurement. `summary.py` marks any prediction edited after that as CHANGED and exits 1. A miss is never fixed by editing the prediction; it is explained in `calibration/<fixture>/diagnosis.md`.
+
+### How a break point is measured
+
+`calibration/<fixture>/calibration.json` names:
+
+- the compose files;
+- the prediction's `capacity.json`;
+- the request to send;
+- the rate ramp;
+- optionally a probe. For `rails_sidekiq` the probe is Sidekiq's queue latency.
+
+`run.py` then works through these steps:
+
+1. **Start the stack.** It reads each container's CPU and memory limit back and stops if one has none. Test-fixture files are never edited, because the saved analyses cite their line numbers. Instead:
+   - an override file adds the limits, the localhost-only port and seed data;
+   - for `rails_sidekiq`, `calibration/rails_sidekiq/overlay/` adds what the fixture lacks to boot.
+2. **Ramp the load three times.** Each run executes `calibration/k6/ramp.js` from the `grafana/k6` image, inside the app container's network namespace, sending to `127.0.0.1`. The rate rises in equal 10-second steps until a step breaks. A step breaks when any of these happens:
+   - p95 latency passes 500 ms;
+   - more than 1% of requests fail;
+   - k6 has to drop requests;
+   - the probe passes its limit (2 s of queue latency).
+3. **Record container usage.** `docker stats` runs throughout, to show which container ran out.
+4. **Score the result.** It takes the median of the three runs, removes the containers and volumes, and writes `calibration/results/<fixture>.json`.
+
+### How a result is scored
+
+- **PASS** when prediction and measurement are within 2x of each other.
+- **FAIL** otherwise. A run that never broke still counts: when even the lower bound of the measurement is more than 2x from the prediction, the result is FAIL.
+- **INCONCLUSIVE** when the ramp ended before the break and the lower bound cannot decide it.
+- **Unreliable** when the three runs are more than 1.5x apart. `summary.py` lists unreliable results but leaves them out of the pass rate.
+
+Results depend on the machine, and k6 shares the Docker VM with the services. Close heavy applications first. In this repository's first session, background work on the Mac produced runs from 100 to 1,900 rps for the same service; those were discarded.
+
+### Results so far
+
+Measured on 17 November 2026: Docker Desktop with 8 vCPUs and 6.8 GB, on an Apple Silicon Mac.
+
+| Fixture | Predicted first failure | Predicted rps | Measured rps (3 runs) | Ratio | Verdict |
+|---|---|---|---|---|---|
+| `docker_postgres` | app DB connection pool | 1,000 | 1,800 (1,700 / 1,800 / 1,800) | 1.8x | PASS |
+| `rails_sidekiq` | Sidekiq database pool | 167 | 375 (375 / 375 / 325) | 2.25x | FAIL |
+| `node_redis` | Node event loop | 1,000 | 6,750 (6,750 / 6,750 / 6,500) | 6.75x | FAIL |
+| `go_pool` | Go database pool | 2,000 | at least 15,500 (15,500 / 13,500 / none by 16,000) | at least 7.75x | FAIL |
+
+Pass rate: 1 of 4. Every prediction was too low. Each miss traces to an assumed time per request that was too high:
+
+| Fixture | Assumed | Measured |
+|---|---|---|
+| `rails_sidekiq` | Sidekiq job holds a connection for 30 ms | at most 13 ms |
+| `node_redis` | 1 ms of CPU per request | about 0.15 ms |
+| `go_pool` | each query holds a connection for 5 ms | at most 0.65 ms |
+
+Two of the four first failures were also the wrong part:
+
+- In `docker_postgres` (a pass) and `rails_sidekiq`, the app container's CPU ran out first.
+- The skill has no CPU component, so it cannot predict that limit.
+
+Each fixture's `diagnosis.md` gives the evidence.
+
+What this says about the skill: it reads the right settings from the code, but its break points are only as good as the assumed hold times. Here those assumptions were 2 to 8 times too pessimistic, which is why "measure first" matters. Two improvements follow from these results:
+
+- a CPU component for any process with a CPU limit;
+- hold times measured from the running system instead of assumed.
 
 ## Repository layout
 
@@ -174,6 +268,7 @@ Three things to know before you rely on that table:
 | `system-design-from-code/` | The skill you install: `SKILL.md`, `references/`, `scripts/` and an example report |
 | `tests/` | Tests for the scripts, with four small test projects |
 | `evals/` | Test prompts, expected answers, and the harness that runs agents with and without the skill |
+| `calibration/` | Runs a test project under Docker, load-tests it on localhost and scores the skill's prediction; results in `calibration/results/` |
 
 ## Tests
 

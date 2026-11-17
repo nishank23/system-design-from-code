@@ -1,0 +1,22 @@
+{
+ "compose": [
+  "calibration/go_pool/repo/docker-compose.yml",
+  "calibration/go_pool/compose.override.yml"
+ ],
+ "project_dir": "calibration/go_pool/repo",
+ "prediction": "calibration/go_pool/artifacts/capacity.json",
+ "service": "api",
+ "port": 8080,
+ "request": {
+  "method": "GET",
+  "path": "/items/{id}",
+  "ids": 1000
+ },
+ "ready_path": "/items/1",
+ "ramp": {
+  "start": 1000,
+  "step": 500,
+  "max": 16000,
+  "step_seconds": 10
+ }
+}

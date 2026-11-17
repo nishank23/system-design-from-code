@@ -1,0 +1,19 @@
+# Laid over go_pool/repo/docker-compose.yml by calibration/run.py: pins CPU and memory, binds the port to
+# localhost, seeds the data and waits for readiness. The api image has no shell, so readiness is the
+# runner's own check of the published port.
+services:
+  api:
+    ports:
+      - "127.0.0.1:${CAL_PORT}:8080"
+    deploy: {resources: {limits: {cpus: "1", memory: 512M}}}
+    depends_on: !override
+      db: {condition: service_healthy}
+  db:
+    deploy: {resources: {limits: {cpus: "1", memory: 1G}}}
+    volumes:
+      - ${CAL_DIR}/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

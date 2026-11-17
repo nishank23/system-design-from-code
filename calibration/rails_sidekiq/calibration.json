@@ -1,0 +1,27 @@
+{
+ "compose": [
+  "calibration/rails_sidekiq/docker-compose.yml"
+ ],
+ "project_dir": "calibration/rails_sidekiq",
+ "prediction": "calibration/rails_sidekiq/artifacts/capacity.json",
+ "service": "web",
+ "port": 80,
+ "request": {
+  "method": "POST",
+  "path": "/statuses?account_id={id}",
+  "ids": 1000,
+  "body": "text=hello+from+{id}"
+ },
+ "ready_path": "/calibration/ready",
+ "probe": {
+  "path": "/calibration/queue",
+  "field": "latency_s",
+  "limit": 2
+ },
+ "ramp": {
+  "start": 25,
+  "step": 25,
+  "max": 800,
+  "step_seconds": 10
+ }
+}

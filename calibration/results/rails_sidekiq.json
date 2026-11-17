@@ -1,0 +1,565 @@
+{
+ "fixture": "rails_sidekiq",
+ "started_at": "2026-11-17T08:01:29Z",
+ "reliable": true,
+ "unreliable_because": [],
+ "host": {
+  "cpus": 8,
+  "load_average_at_run_start": [
+   16.69,
+   6.63,
+   2.7
+  ]
+ },
+ "measured": {
+  "break_rate_rps": 375,
+  "runs_rps": [
+   375,
+   375,
+   325
+  ],
+  "last_ok_rps": [
+   350,
+   350,
+   300
+  ],
+  "criteria": "p95 latency above 500 ms or more than 1% errors or dropped arrivals, or latency_s from /calibration/queue above 2",
+  "ramp": {
+   "start_rps": 25,
+   "step_rps": 25,
+   "max_rps": 800,
+   "step_seconds": 10
+  },
+  "endpoint": "POST /statuses?account_id={id}",
+  "load_generator": "grafana/k6:latest in the web container's network namespace, sending to 127.0.0.1:80"
+ },
+ "hardware": {
+  "services": {
+   "db": {
+    "vcpu": 1.0,
+    "memory_mb": 1024
+   },
+   "redis": {
+    "vcpu": 0.5,
+    "memory_mb": 256
+   },
+   "web": {
+    "vcpu": 1.0,
+    "memory_mb": 1024
+   },
+   "worker": {
+    "vcpu": 1.0,
+    "memory_mb": 1024
+   },
+   "nginx": {
+    "vcpu": 0.5,
+    "memory_mb": 128
+   }
+  },
+  "docker_host": {
+   "vcpu": 8,
+   "memory_mb": 6928
+  }
+ },
+ "predicted": {
+  "component": "sidekiq database pool",
+  "break_load": 166.66666666666669,
+  "unit": "rps",
+  "range": {
+   "low": 50.0,
+   "value": 166.66666666666669,
+   "high": 500.0
+  },
+  "source": "calibration/rails_sidekiq/artifacts/capacity.json"
+ },
+ "ratio": 2.25,
+ "verdict": "FAIL",
+ "run_details": [
+  {
+   "break_rate": 375,
+   "last_ok_rate": 350,
+   "max_rate": 800,
+   "p95_limit_ms": 500,
+   "error_limit": 0.01,
+   "probe_limit": 2,
+   "step_seconds": 10,
+   "steps": [
+    {
+     "step": 1,
+     "rate": 25,
+     "p95_ms": 14.5,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 2,
+     "rate": 50,
+     "p95_ms": 5.7,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 3,
+     "rate": 75,
+     "p95_ms": 4.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 4,
+     "rate": 100,
+     "p95_ms": 4.3,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 5,
+     "rate": 125,
+     "p95_ms": 3.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 6,
+     "rate": 150,
+     "p95_ms": 4.7,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 7,
+     "rate": 175,
+     "p95_ms": 5.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 8,
+     "rate": 200,
+     "p95_ms": 3.7,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 9,
+     "rate": 225,
+     "p95_ms": 3.8,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 10,
+     "rate": 250,
+     "p95_ms": 6.1,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 11,
+     "rate": 275,
+     "p95_ms": 5.7,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 12,
+     "rate": 300,
+     "p95_ms": 6.3,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 13,
+     "rate": 325,
+     "p95_ms": 208.2,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0.0034513473510742188,
+     "broke": false
+    },
+    {
+     "step": 14,
+     "rate": 350,
+     "p95_ms": 388.3,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0.0033953189849853516,
+     "broke": false
+    },
+    {
+     "step": 15,
+     "rate": 375,
+     "p95_ms": 694,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": true
+    }
+   ],
+   "peak_usage": {
+    "db": {
+     "cpu_percent": 39.76,
+     "memory_mb": 126
+    },
+    "redis": {
+     "cpu_percent": 10.85,
+     "memory_mb": 11
+    },
+    "web": {
+     "cpu_percent": 100.76,
+     "memory_mb": 187
+    },
+    "worker": {
+     "cpu_percent": 58.23,
+     "memory_mb": 71
+    },
+    "nginx": {
+     "cpu_percent": 28.05,
+     "memory_mb": 13
+    }
+   }
+  },
+  {
+   "break_rate": 375,
+   "last_ok_rate": 350,
+   "max_rate": 800,
+   "p95_limit_ms": 500,
+   "error_limit": 0.01,
+   "probe_limit": 2,
+   "step_seconds": 10,
+   "steps": [
+    {
+     "step": 1,
+     "rate": 25,
+     "p95_ms": 8.8,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 2,
+     "rate": 50,
+     "p95_ms": 4.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 3,
+     "rate": 75,
+     "p95_ms": 4.4,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 4,
+     "rate": 100,
+     "p95_ms": 4,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 5,
+     "rate": 125,
+     "p95_ms": 3.8,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 6,
+     "rate": 150,
+     "p95_ms": 3.8,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 7,
+     "rate": 175,
+     "p95_ms": 4.2,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 8,
+     "rate": 200,
+     "p95_ms": 3.6,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 9,
+     "rate": 225,
+     "p95_ms": 4.1,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 10,
+     "rate": 250,
+     "p95_ms": 4.7,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 11,
+     "rate": 275,
+     "p95_ms": 4.5,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 12,
+     "rate": 300,
+     "p95_ms": 37,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 13,
+     "rate": 325,
+     "p95_ms": 116,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 14,
+     "rate": 350,
+     "p95_ms": 411.5,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 15,
+     "rate": 375,
+     "p95_ms": 509.1,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": true
+    }
+   ],
+   "peak_usage": {
+    "db": {
+     "cpu_percent": 35.73,
+     "memory_mb": 189
+    },
+    "redis": {
+     "cpu_percent": 4.62,
+     "memory_mb": 11
+    },
+    "web": {
+     "cpu_percent": 100.7,
+     "memory_mb": 179
+    },
+    "worker": {
+     "cpu_percent": 58.37,
+     "memory_mb": 71
+    },
+    "nginx": {
+     "cpu_percent": 6.19,
+     "memory_mb": 13
+    }
+   }
+  },
+  {
+   "break_rate": 325,
+   "last_ok_rate": 300,
+   "max_rate": 800,
+   "p95_limit_ms": 500,
+   "error_limit": 0.01,
+   "probe_limit": 2,
+   "step_seconds": 10,
+   "steps": [
+    {
+     "step": 1,
+     "rate": 25,
+     "p95_ms": 9.3,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 2,
+     "rate": 50,
+     "p95_ms": 5.7,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 3,
+     "rate": 75,
+     "p95_ms": 4.8,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 4,
+     "rate": 100,
+     "p95_ms": 4.6,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 5,
+     "rate": 125,
+     "p95_ms": 4.3,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 6,
+     "rate": 150,
+     "p95_ms": 4,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 7,
+     "rate": 175,
+     "p95_ms": 3.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 8,
+     "rate": 200,
+     "p95_ms": 4.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 9,
+     "rate": 225,
+     "p95_ms": 6.8,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 10,
+     "rate": 250,
+     "p95_ms": 99.5,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 11,
+     "rate": 275,
+     "p95_ms": 28.3,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 12,
+     "rate": 300,
+     "p95_ms": 276.1,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": false
+    },
+    {
+     "step": 13,
+     "rate": 325,
+     "p95_ms": 557.4,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": 0,
+     "broke": true
+    }
+   ],
+   "peak_usage": {
+    "db": {
+     "cpu_percent": 38.9,
+     "memory_mb": 213
+    },
+    "redis": {
+     "cpu_percent": 5.71,
+     "memory_mb": 11
+    },
+    "web": {
+     "cpu_percent": 99.87,
+     "memory_mb": 180
+    },
+    "worker": {
+     "cpu_percent": 57.12,
+     "memory_mb": 72
+    },
+    "nginx": {
+     "cpu_percent": 6.27,
+     "memory_mb": 13
+    }
+   }
+  }
+ ]
+}

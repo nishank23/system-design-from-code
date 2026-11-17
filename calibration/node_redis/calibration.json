@@ -1,0 +1,22 @@
+{
+ "compose": [
+  "calibration/node_redis/repo/docker-compose.yml",
+  "calibration/node_redis/compose.override.yml"
+ ],
+ "project_dir": "calibration/node_redis/repo",
+ "prediction": "calibration/node_redis/artifacts/capacity.json",
+ "service": "api",
+ "port": 3000,
+ "request": {
+  "method": "GET",
+  "path": "/items/{id}",
+  "ids": 1000
+ },
+ "ready_path": "/items/1",
+ "ramp": {
+  "start": 1000,
+  "step": 250,
+  "max": 12000,
+  "step_seconds": 10
+ }
+}

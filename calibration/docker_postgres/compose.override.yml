@@ -1,0 +1,33 @@
+# Laid over tests/fixtures/docker_postgres/repo/docker-compose.yml by calibration/run.py. The fixture itself is not
+# edited: its line numbers are cited by the saved analysis. This file only pins hardware, binds the port to
+# localhost, seeds the data and waits for readiness.
+services:
+  api:
+    ports: !override
+      - "127.0.0.1:${CAL_PORT}:8000"
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
+    depends_on: !override
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/items/1')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  db:
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1G
+    volumes:
+      - ${CAL_DIR}/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

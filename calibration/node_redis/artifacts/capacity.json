@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "name": "items-cache (calibration stack)",
+  "baseline": {
+    "load": 50,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "assumed",
+    "source": "scenario: 50 item reads per second"
+  },
+  "warn_at": 0.7,
+  "headroom_threshold": 0.7,
+  "scaling_assumption": "Numeric scenarios scale load and data together; object scenarios use independent factors.",
+  "scenarios": [
+    {
+      "name": "1x",
+      "load_factor": 1,
+      "data_factor": 1,
+      "shared_multiplier": true,
+      "load": 50,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "node event loop",
+          "label": "app server CPU",
+          "type": "concurrency",
+          "limit": 1,
+          "limit_source": "one node process (Dockerfile:6), one event loop: one request on the CPU at a time; hold_ms is CPU time per request",
+          "demand": 0.05,
+          "utilization": 0.05,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 20.0,
+          "safe_multiplier": 14.0,
+          "break_arrival_rate": 1000.0,
+          "break_range": {
+            "low": 333.3333333333333,
+            "value": 1000.0,
+            "high": 2000.0
+          },
+          "evidence": [
+            {
+              "cite": "Dockerfile:6",
+              "quote": "CMD [\"sh\", \"-c\", \"node seed.js && node server.js\"]"
+            },
+            {
+              "cite": "server.js:4",
+              "quote": "One process, one event loop, one Redis connection shared by every request."
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "event loop utilisation and CPU per request under load"
+        },
+        {
+          "name": "redis commands",
+          "label": "cache server",
+          "type": "throughput",
+          "limit": 50000,
+          "limit_source": "assumed single-threaded Redis capacity for HGETALL and INCR on small keys; limits.md says measure it",
+          "demand": 100,
+          "utilization": 0.002,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 500.0,
+          "safe_multiplier": 350.0,
+          "break_load": 25000.0,
+          "evidence": [
+            {
+              "cite": "server.js:12",
+              "quote": "await Promise.all([redis.hGetAll(key), redis.incr(`views:${req.params.id}`)]);"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "redis INFO commandstats and CPU under load"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "10x",
+      "load_factor": 10,
+      "data_factor": 10,
+      "shared_multiplier": true,
+      "load": 500,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "node event loop",
+          "label": "app server CPU",
+          "type": "concurrency",
+          "limit": 1,
+          "limit_source": "one node process (Dockerfile:6), one event loop: one request on the CPU at a time; hold_ms is CPU time per request",
+          "demand": 0.5,
+          "utilization": 0.5,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 20.0,
+          "safe_multiplier": 14.0,
+          "break_arrival_rate": 1000.0,
+          "break_range": {
+            "low": 333.3333333333333,
+            "value": 1000.0,
+            "high": 2000.0
+          },
+          "evidence": [
+            {
+              "cite": "Dockerfile:6",
+              "quote": "CMD [\"sh\", \"-c\", \"node seed.js && node server.js\"]"
+            },
+            {
+              "cite": "server.js:4",
+              "quote": "One process, one event loop, one Redis connection shared by every request."
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "event loop utilisation and CPU per request under load"
+        },
+        {
+          "name": "redis commands",
+          "label": "cache server",
+          "type": "throughput",
+          "limit": 50000,
+          "limit_source": "assumed single-threaded Redis capacity for HGETALL and INCR on small keys; limits.md says measure it",
+          "demand": 1000,
+          "utilization": 0.02,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 500.0,
+          "safe_multiplier": 350.0,
+          "break_load": 25000.0,
+          "evidence": [
+            {
+              "cite": "server.js:12",
+              "quote": "await Promise.all([redis.hGetAll(key), redis.incr(`views:${req.params.id}`)]);"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "redis INFO commandstats and CPU under load"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "100x",
+      "load_factor": 100,
+      "data_factor": 100,
+      "shared_multiplier": true,
+      "load": 5000,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "node event loop",
+          "label": "app server CPU",
+          "type": "concurrency",
+          "limit": 1,
+          "limit_source": "one node process (Dockerfile:6), one event loop: one request on the CPU at a time; hold_ms is CPU time per request",
+          "demand": 5.0,
+          "utilization": 5.0,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 20.0,
+          "safe_multiplier": 14.0,
+          "break_arrival_rate": 1000.0,
+          "break_range": {
+            "low": 333.3333333333333,
+            "value": 1000.0,
+            "high": 2000.0
+          },
+          "evidence": [
+            {
+              "cite": "Dockerfile:6",
+              "quote": "CMD [\"sh\", \"-c\", \"node seed.js && node server.js\"]"
+            },
+            {
+              "cite": "server.js:4",
+              "quote": "One process, one event loop, one Redis connection shared by every request."
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "event loop utilisation and CPU per request under load"
+        },
+        {
+          "name": "redis commands",
+          "label": "cache server",
+          "type": "throughput",
+          "limit": 50000,
+          "limit_source": "assumed single-threaded Redis capacity for HGETALL and INCR on small keys; limits.md says measure it",
+          "demand": 10000,
+          "utilization": 0.2,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 500.0,
+          "safe_multiplier": 350.0,
+          "break_load": 25000.0,
+          "evidence": [
+            {
+              "cite": "server.js:12",
+              "quote": "await Promise.all([redis.hGetAll(key), redis.incr(`views:${req.params.id}`)]);"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "redis INFO commandstats and CPU under load"
+        }
+      ],
+      "failed_components": [
+        "node event loop"
+      ],
+      "covered": false,
+      "ready": false
+    }
+  ],
+  "first_failure": {
+    "component": "node event loop",
+    "multiplier": 20.0,
+    "safe_multiplier": 14.0,
+    "break_load": 1000.0,
+    "break_load_unit": "rps",
+    "multiplier_basis": "assumed baseline",
+    "break_load_range": {
+      "low": 333.33333333333337,
+      "value": 1000.0,
+      "high": 2000.0
+    },
+    "assumed_inputs": [
+      "hold_ms"
+    ],
+    "possible_first_failures": [
+      {
+        "component": "node event loop",
+        "break_load": {
+          "low": 333.33333333333337,
+          "value": 1000.0,
+          "high": 2000.0
+        }
+      }
+    ],
+    "status": "modeled linear break point"
+  },
+  "warnings": [
+    "Baseline load is assumed; read absolute break points first."
+  ],
+  "target": null,
+  "target_ready": null
+}

@@ -1,0 +1,21 @@
+{
+  "name": "items-cache (calibration stack)",
+  "written_before_measurement": "Written from calibration/node_redis/repo alone, before the stack was first started.",
+  "baseline": {"load": 50, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+               "status": "assumed", "source": "scenario: 50 item reads per second"},
+  "scenarios": [1, 10, 100],
+  "warn_at": 0.7,
+  "components": [
+    {"name": "node event loop", "label": "app server CPU", "type": "concurrency", "per_request": 1,
+     "hold_ms": 1, "ranges": {"hold_ms": {"low": 0.5, "high": 3}}, "limit": 1,
+     "limit_source": "one node process (Dockerfile:6), one event loop: one request on the CPU at a time; hold_ms is CPU time per request",
+     "evidence": [{"cite": "Dockerfile:6", "quote": "CMD [\"sh\", \"-c\", \"node seed.js && node server.js\"]"},
+                  {"cite": "server.js:4", "quote": "One process, one event loop, one Redis connection shared by every request."}],
+     "basis": "assumed", "verify_with": "event loop utilisation and CPU per request under load"},
+    {"name": "redis commands", "label": "cache server", "type": "throughput", "per_request": 2, "limit": 50000,
+     "limit_source": "assumed single-threaded Redis capacity for HGETALL and INCR on small keys; limits.md says measure it",
+     "limit_basis": "assumed",
+     "evidence": [{"cite": "server.js:12", "quote": "await Promise.all([redis.hGetAll(key), redis.incr(`views:${req.params.id}`)]);"}],
+     "basis": "assumed", "verify_with": "redis INFO commandstats and CPU under load"}
+  ]
+}
