@@ -1,0 +1,8 @@
+services:
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgres://shop:shop@db:5432/shop
+  db:
+    image: postgres:16
+    command: postgres -c max_connections=100

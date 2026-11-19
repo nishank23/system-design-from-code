@@ -1,0 +1,58 @@
+{
+ "name": "shopfront (reference)",
+ "target": "1x",
+ "scenarios": [
+  1,
+  2
+ ],
+ "baseline": {
+  "load": 300,
+  "load_unit": "rps",
+  "load_kind": "rate",
+  "rate_basis": "second",
+  "status": "measured",
+  "source": "ops/endpoint-metrics.json peak; mix from the prompt"
+ },
+ "components": [
+  {
+   "name": "pg pool",
+   "label": "database connection pool",
+   "type": "concurrency",
+   "limit": 16,
+   "basis": "measured",
+   "verify_with": "pool_checkout_ms_mean per route",
+   "limit_source": "src/db.js max 16, one process"
+  },
+  {
+   "name": "postgres max_connections",
+   "label": "database connection limit",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 59.6,
+   "limit": 100,
+   "basis": "measured",
+   "verify_with": "pool_checkout_ms_mean",
+   "limit_source": "docker-compose.yml max_connections=100"
+  }
+ ],
+ "endpoints": [
+  {
+   "name": "GET /orders/:id",
+   "share": 0.7,
+   "components": {
+    "pg pool": {
+     "hold_ms": 8
+    }
+   }
+  },
+  {
+   "name": "GET /reports/sales",
+   "share": 0.3,
+   "components": {
+    "pg pool": {
+     "hold_ms": 180
+    }
+   }
+  }
+ ]
+}

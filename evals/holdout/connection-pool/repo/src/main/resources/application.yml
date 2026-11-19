@@ -1,0 +1,11 @@
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max: 200
+spring:
+  datasource:
+    url: ${DATABASE_URL}
+    hikari:
+      maximum-pool-size: 8
+      connection-timeout: 2000

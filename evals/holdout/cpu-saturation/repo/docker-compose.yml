@@ -1,0 +1,18 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://thumbs:thumbs@db:5432/thumbs
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: thumbs
+      POSTGRES_PASSWORD: thumbs
+      POSTGRES_DB: thumbs

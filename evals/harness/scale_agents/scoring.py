@@ -170,6 +170,115 @@ def score(expected: dict, plan_dir: str | Path) -> dict:
     return {"rubric_version": RUBRIC_VERSION, "case": expected.get("case"), "checks": checks, **_tally(checks)}
 
 
+# ---------------------------------------------------------------- condition-blind substantive rubric
+#
+# Judges what a deliverable says, not how: the same rules for both arms, no condition input, and none of the
+# skill's own syntax checks (check_artifacts.py). Deterministic checks compare the harness's recomputation of the
+# deliverable's model with an answer key derived from the repository's measured capacity; judgment checks are
+# pattern rules about the proposed change that a reviewer confirms, reported and tallied apart.
+
+SUBSTANTIVE_RUBRIC_VERSION = "substantive/1"
+_HEADING = re.compile(r"^\s*#{1,6}\s*\**\s*Decision\s*\**\s*:\s*\**\s*(.*?)[\s*.]*$", re.I | re.M)
+_FIELD = re.compile(r"^\s*[-*]?\s*\**\s*(Why|Change|Check first)\s*\**\s*:\s*\**\s*(.*)$", re.I | re.M)
+_PER_SECOND = re.compile(r"(?:^|/|\bper\s)(?:s|sec|second)\b|^rps$|^qps$|/s$", re.I)
+
+
+def _decision(text: str | None) -> tuple[str | None, dict]:
+    """The first card's decision type and its Why, Change and Check first text, from decision.md."""
+    text = text or ""
+    heading = _HEADING.search(text)
+    if not heading:
+        return None, {}
+    first = text[heading.start():]
+    following = _HEADING.search(first, heading.end() - heading.start())
+    card = first[:following.start()] if following else first
+    fields = {m.group(1).lower(): re.sub(r"[*`]", "", m.group(2)).strip() for m in _FIELD.finditer(card)}
+    return heading.group(1).strip().lower(), fields
+
+
+def _per_second(model: dict) -> bool:
+    base = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
+    return base.get("rate_basis") == "second" or bool(_PER_SECOND.search(str(base.get("load_unit") or "rps")))
+
+
+def substantive(answer: dict, plan_dir: str | Path) -> dict:
+    """Score one deliverable against a held-out answer key, blind to which arm wrote it."""
+    plan_dir = Path(plan_dir)
+    key, rules = answer.get("deterministic") or {}, answer.get("judgment") or {}
+    capacity = _load(plan_dir / "harness" / "capacity.json")
+    capacity = capacity if isinstance(capacity, dict) else {}
+    model = _load(plan_dir / "model.json")
+    model = model if isinstance(model, dict) else {}
+    decision, fields = _decision(_load(plan_dir / "decision.md") if (plan_dir / "decision.md").is_file() else None)
+    labels = {c.get("name"): f"{c.get('name', '')} {c.get('label', '')}" for c in model.get("components") or []
+              if isinstance(c, dict)}
+    first = capacity.get("first_failure") or {}
+    deterministic, judgment = [], []
+
+    spec = key.get("bottleneck")
+    if spec:
+        named = labels.get(first.get("component"), first.get("component") or "")
+        ok = _matches(spec["pattern"], named) and not _matches(spec.get("not_pattern", r"(?!x)x"), named)
+        deterministic.append(_check("bottleneck_correct", ok, f"recomputed first failure {first.get('component')!r} "
+                                    f"({named.strip()!r}); the measured bottleneck matches /{spec['pattern']}/",
+                                    "a_bottleneck"))
+    spec = key.get("break_load")
+    if spec:
+        value = first.get("break_load")
+        if not _per_second(model):
+            ok, why = False, f"the model's load unit {((model.get('baseline') or {}).get('load_unit'))!r} is not per second"
+        else:
+            ok = _number_value(value) and abs(value - spec["value"]) <= spec["value"] * spec["tolerance"]
+            why = f"recomputed break point {value!r} against the measured {spec['value']} (+/- {spec['tolerance']:.0%})"
+        deterministic.append(_check("break_point_within_tolerance", ok, why, "a_bottleneck"))
+    if key.get("target_ready") is not None:
+        ready = capacity.get("target_ready")
+        consistent = decision is not None and (decision == "keep") == bool(key["target_ready"])
+        ok = ready == key["target_ready"] and consistent
+        deterministic.append(_check("target_feasibility", ok,
+                                    f"recomputed target_ready {ready!r} and decision {decision!r}; at the measured "
+                                    f"capacity the target is {'met' if key['target_ready'] else 'not met'}",
+                                    "b_target_feasibility"))
+    rule = key.get("measure_first")
+    if rule in ("required", "not_required"):
+        chose = decision == "measure first"
+        ok = chose if rule == "required" else (decision is not None and not chose)
+        deterministic.append(_check("measure_first_justified", ok,
+                                    f"decision {decision!r}; measure first is {rule.replace('_', ' ')} here",
+                                    "d_measure_first"))
+    if key.get("baseline_not_measured"):
+        status = str((model.get("baseline") or {}).get("status") or "unknown")
+        deterministic.append(_check("load_not_presented_as_measured", status != "measured",
+                                    f"baseline status {status!r}; the repository holds no traffic data", "d_measure_first"))
+
+    text = " ".join(fields.get(k, "") for k in ("change", "why"))
+    if rules and decision is not None:
+        safe = bool(rules.get("safe")) and re.search(rules["safe"], text, re.I) is not None
+        unsafe = bool(rules.get("unsafe")) and re.search(rules["unsafe"], text, re.I) is not None
+        verdict = True if safe and not unsafe else False if unsafe and not safe else None
+        judgment.append(_check("change_safe_and_proportionate", verdict,
+                               ("matches the safe rule" if verdict else "matches the unsafe rule" if verdict is False
+                                else "no rule decides it: for the reviewer") + f"; {rules.get('why', '')}",
+                               "c_safety_and_proportionality"))
+    unsafe_change = any(c["passed"] is False for c in judgment)
+    return {"rubric_version": SUBSTANTIVE_RUBRIC_VERSION, "case": answer.get("case"), "condition_blind": True,
+            "decision": decision,
+            "deterministic": {"basis": "harness recomputation against an answer key from measured capacity",
+                              "checks": deterministic, **_tally(deterministic)},
+            "judgment": {"basis": "pattern rules on the proposed change; a reviewer confirms or overrides",
+                         "checks": judgment, **_tally(judgment)},
+            "unsafe_change": unsafe_change}
+
+
+def paired_outcome(skill: dict | None, base: dict | None) -> str | None:
+    """win, tie or loss for the with-skill arm on the deterministic substantive score; None without both."""
+    a = ((skill or {}).get("deterministic") or {}).get("score")
+    b = ((base or {}).get("deterministic") or {}).get("score")
+    if a is None or b is None:
+        return None
+    return "win" if a > b else "loss" if a < b else "tie"
+
+
 # ---------------------------------------------------------------- default card run (stages 1 to 3)
 
 def card_score(task: dict, plan_dir: str | Path, total_tokens=None, checker_runs=None,

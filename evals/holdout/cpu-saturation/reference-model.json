@@ -1,0 +1,51 @@
+{
+ "name": "thumbs (reference)",
+ "target": "2x",
+ "scenarios": [
+  1,
+  2,
+  10
+ ],
+ "baseline": {
+  "load": 90,
+  "load_unit": "rps",
+  "load_kind": "rate",
+  "rate_basis": "second",
+  "status": "measured",
+  "source": "ops/metrics/peak-week.json"
+ },
+ "components": [
+  {
+   "name": "api container CPU",
+   "label": "app server CPU",
+   "type": "cpu",
+   "limit": 1,
+   "cpu_ms": 8,
+   "basis": "measured",
+   "cpu_source": "ops/metrics/peak-week.json cpu_seconds_per_request",
+   "limit_source": "docker-compose.yml cpus 1.0"
+  },
+  {
+   "name": "gunicorn threads",
+   "label": "web request threads",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 41,
+   "limit": 16,
+   "basis": "measured",
+   "verify_with": "request_duration_ms p50",
+   "limit_source": "2 workers x 8 threads"
+  },
+  {
+   "name": "db pool",
+   "label": "database connection pool",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 6,
+   "limit": 20,
+   "basis": "measured",
+   "verify_with": "db_connection_hold_ms_mean",
+   "limit_source": "max_size=20"
+  }
+ ]
+}

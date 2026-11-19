@@ -1,0 +1,15 @@
+{
+ "schema_version": 1,
+ "id": "holdout-workload-mix-v1",
+ "case": "workload-mix",
+ "output": "card",
+ "answer": "answer.json",
+ "measurements_available": true,
+ "spend_provided": false,
+ "card": {
+  "max_total_tokens": 40000,
+  "max_repair_turns": 0
+ },
+ "prompt": "Next month the sales report moves onto every merchant's dashboard home page. We expect it to become 30% of requests, at the same 300 requests per second peak. What breaks first with that mix, and what should we change first? Use the repository and its metrics.",
+ "prices": []
+}

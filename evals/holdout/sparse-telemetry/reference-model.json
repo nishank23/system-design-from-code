@@ -1,0 +1,52 @@
+{
+ "name": "bookings (reference)",
+ "target": "10x",
+ "scenarios": [
+  1,
+  10
+ ],
+ "baseline": {
+  "load": 5,
+  "load_unit": "rps",
+  "load_kind": "rate",
+  "rate_basis": "second",
+  "status": "assumed",
+  "source": "scenario: no traffic data in the repository"
+ },
+ "components": [
+  {
+   "name": "puma threads",
+   "label": "web request threads",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 100,
+   "ranges": {
+    "hold_ms": {
+     "low": 20,
+     "high": 500
+    }
+   },
+   "limit": 10,
+   "basis": "assumed",
+   "verify_with": "request time per request",
+   "limit_source": "2 workers x 5 threads"
+  },
+  {
+   "name": "sidekiq threads",
+   "label": "confirmation job threads",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 500,
+   "ranges": {
+    "hold_ms": {
+     "low": 100,
+     "high": 2000
+    }
+   },
+   "limit": 10,
+   "basis": "assumed",
+   "verify_with": "job runtime",
+   "limit_source": "sidekiq concurrency 10"
+  }
+ ]
+}

@@ -1,0 +1,2 @@
+web: gunicorn app.web:app --workers 4
+worker: celery -A app.tasks worker --concurrency 4 --loglevel info

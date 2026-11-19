@@ -1,0 +1,15 @@
+{
+ "schema_version": 1,
+ "id": "holdout-connection-pool-v1",
+ "case": "connection-pool",
+ "output": "card",
+ "answer": "answer.json",
+ "measurements_available": true,
+ "spend_provided": false,
+ "card": {
+  "max_total_tokens": 40000,
+  "max_repair_turns": 0
+ },
+ "prompt": "We are onboarding a partner bank that will bring five times today's peak traffic. What breaks first at 5x today's peak, and what should we change first? Use the repository and its metrics.",
+ "prices": []
+}

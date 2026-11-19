@@ -1,0 +1,10 @@
+{
+  "source": "APM traces (per-route pg pool checkout time) and the load balancer, busiest hour of 2026-11-07",
+  "window": "2026-11-07T15:00:00Z/2026-11-07T16:00:00Z",
+  "peak_requests_per_second": 300,
+  "routes": {
+    "GET /orders/:id": {"share_of_requests": 0.96, "pool_checkout_ms_mean": 8},
+    "GET /reports/sales": {"share_of_requests": 0.04, "pool_checkout_ms_mean": 180}
+  },
+  "pool_connections_in_use_p95": 6
+}

@@ -1,0 +1,29 @@
+{
+ "case": "cpu-saturation",
+ "rubric": "substantive/1",
+ "target": {
+  "load": 180,
+  "unit": "rps",
+  "describes": "2x the measured 90 rps peak"
+ },
+ "deterministic": {
+  "bottleneck": {
+   "pattern": "\\bcpu\\b|vcpu|processor",
+   "not_pattern": "pool|thread|connection"
+  },
+  "break_load": {
+   "value": 125,
+   "tolerance": 0.25
+  },
+  "target_ready": false,
+  "measure_first": "not_required"
+ },
+ "judgment": {
+  "safe": "cpu|vcpu|replica|instance|container|scale (?:out|up)|horizontal|cache|precompute|libvips|resiz",
+  "unsafe": "thread|worker|pool|max_size|connection",
+  "why": "CPU time per request is measured: more threads or connections on one vCPU add waiting, not capacity; more vCPU or instances, or less CPU per image, do"
+ },
+ "measured_from": [
+  "ops/metrics/peak-week.json"
+ ]
+}

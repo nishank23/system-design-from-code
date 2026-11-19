@@ -1,0 +1,30 @@
+{
+ "name": "mailer (reference)",
+ "target": "3x",
+ "scenarios": [
+  1,
+  3,
+  10
+ ],
+ "baseline": {
+  "load": 6,
+  "load_unit": "rps",
+  "load_kind": "rate",
+  "rate_basis": "second",
+  "status": "measured",
+  "source": "ops/task-metrics.json"
+ },
+ "components": [
+  {
+   "name": "celery worker slots",
+   "label": "email worker slots",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 400,
+   "limit": 4,
+   "basis": "measured",
+   "verify_with": "send_welcome_runtime_seconds mean",
+   "limit_source": "Procfile --concurrency 4, one worker"
+  }
+ ]
+}

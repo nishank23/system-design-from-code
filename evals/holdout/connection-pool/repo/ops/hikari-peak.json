@@ -1,0 +1,8 @@
+{
+  "source": "HikariCP metrics (hikaricp_connections_usage_seconds, hikaricp_connections_active) and the load balancer request count, busiest hour of 2026-11-05",
+  "window": "2026-11-05T12:00:00Z/2026-11-05T13:00:00Z",
+  "peak_requests_per_second": 200,
+  "connection_hold_seconds_mean": 0.030,
+  "connections_active_per_pod_p95": 2.4,
+  "pod_cpu_vcpu_used_at_peak": 0.35
+}

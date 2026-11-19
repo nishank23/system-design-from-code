@@ -12,6 +12,7 @@ Commands:
   run        One pipeline: --agent X or --topology team, one --condition.
   benchmark  Matched with/without pairs under call, time and token limits.
   report     Rebuild USAGE and COMPARISON reports from a campaign directory.
+  holdout-report  Per-case held-out results and the pre-registered gate decision.
   import     Attach a manually captured raw stream as a labeled import.
   install    Stage the skill into a workspace's agent discovery folders.
 
@@ -147,6 +148,22 @@ def cmd_report(args):
     print((Path(args.campaign) / "COMPARISON.md").read_text())
 
 
+def cmd_holdout_report(args):
+    campaigns = {}
+    for item in args.campaign:
+        case, sep, path = item.partition("=")
+        if not sep or not case or not path:
+            raise ValueError(f"--campaign {item!r} is not CASE=DIR")
+        campaigns[case] = Path(path)
+    frozen = json.loads(Path(args.frozen).read_text())
+    result = reports.holdout(campaigns, frozen)
+    out = Path(args.output)
+    out.mkdir(parents=True, exist_ok=True)
+    evidence.write_json(out / "HOLDOUT.json", result)
+    (out / "HOLDOUT.md").write_text(reports.render_holdout(result))
+    print((out / "HOLDOUT.md").read_text())
+
+
 def cmd_import(args):
     campaign = runner.Campaign(args.campaign)
     run_dir = campaign.root / "runs" / "imported"
@@ -259,6 +276,12 @@ def main(argv=None):
     p = sub.add_parser("report", help="rebuild reports")
     p.add_argument("--campaign", required=True)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("holdout-report", help="per-case held-out results and the pre-registered gate decision")
+    p.add_argument("--campaign", action="append", required=True, metavar="CASE=DIR", help="one per held-out case")
+    p.add_argument("--frozen", required=True, help="evals/holdout/FROZEN.json")
+    p.add_argument("--output", required=True)
+    p.set_defaults(func=cmd_holdout_report)
 
     p = sub.add_parser("import", help="attach a manually captured raw stream")
     p.add_argument("--campaign", required=True)

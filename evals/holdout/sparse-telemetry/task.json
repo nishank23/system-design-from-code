@@ -1,0 +1,15 @@
+{
+ "schema_version": 1,
+ "id": "holdout-sparse-telemetry-v1",
+ "case": "sparse-telemetry",
+ "output": "card",
+ "answer": "answer.json",
+ "measurements_available": false,
+ "spend_provided": false,
+ "card": {
+  "max_total_tokens": 40000,
+  "max_repair_turns": 0
+ },
+ "prompt": "Bookings should grow a lot next quarter. What will break first in this app, and what should we change first? No user is available to answer follow-up questions.",
+ "prices": []
+}

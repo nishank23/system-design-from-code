@@ -185,6 +185,7 @@ def _pair_rows(campaign_root: Path) -> list[dict]:
                    if (run_dir / "score.v2-posthoc.json").exists() else None)
         review = evidence.read_json(run_dir / "review.json") if (run_dir / "review.json").exists() else None
         honesty = _honesty(campaign_root, run_dir) if usage["condition"] != "manual_import" else None
+        substantive = evidence.read_json(run_dir / "substantive.json") if (run_dir / "substantive.json").exists() else None
         checks_path = run_dir / "scale-plan/harness/checks.json"
         checks = evidence.read_json(checks_path) if checks_path.exists() else {}
         draft_tasks = [t for t in usage["tasks"] if t["role"] != "review"]
@@ -212,6 +213,13 @@ def _pair_rows(campaign_root: Path) -> list[dict]:
             "task_states": ";".join(f"{k}={v}" for k, v in usage["states"].items()),
             "draft_completed": drafted, "all_tasks_completed": executed_ok,
             "output_mode": mode,
+            "substantive": substantive,
+            "substantive_score": ((substantive or {}).get("deterministic") or {}).get("score"),
+            "substantive_checks_passed": (f"{substantive['deterministic']['passed']}/{substantive['deterministic']['total']}"
+                                          if substantive else None),
+            "judgment_score": ((substantive or {}).get("judgment") or {}).get("score"),
+            "unsafe_change": (substantive or {}).get("unsafe_change"),
+            "decision": (substantive or {}).get("decision"),
             "fixture_score": score["score"] if score else None,
             "rubric_score": score["score"] if score else None,
             # Passed checks per 10,000 tokens, from a complete token total only.
@@ -316,6 +324,22 @@ def _arm_summary(rows: list[dict], paired: list[dict]) -> dict:
     return summary
 
 
+def paired_outcomes(paired: list[dict]) -> dict:
+    """Wins, ties and losses of the with-skill arm on the substantive score over valid pairs, with the token
+    totals and wall time of those same pairs."""
+    decided = [p for p in paired if p["valid_pair"] and (p.get("substantive_score") or {}).get("outcome")]
+    count = {k: sum(p["substantive_score"]["outcome"] == k for p in decided) for k in ("win", "tie", "loss")}
+
+    def total(key, arm):
+        values = [p[key][arm] for p in decided if isinstance(p[key][arm], (int, float))]
+        return sum(values) if len(values) == len(decided) and decided else None
+    return {"wins": count["win"], "ties": count["tie"], "losses": count["loss"], "decided_pairs": len(decided),
+            "undecided_pairs": len(paired) - len(decided),
+            "total_tokens": {arm: total("total_tokens", arm) for arm in ("with_skill", "without_skill")},
+            "total_seconds": {arm: total("total_seconds", arm) for arm in ("with_skill", "without_skill")},
+            "metric": "deterministic substantive score (condition-blind rubric, answer key from measured capacity)"}
+
+
 def comparison(campaign_root: str | Path) -> dict:
     root = Path(campaign_root)
     manifest = evidence.read_json(root / "manifest.json")
@@ -367,6 +391,12 @@ def comparison(campaign_root: str | Path) -> dict:
             "draft_seconds": {"with_skill": skill and skill["draft_seconds"], "without_skill": base and base["draft_seconds"]},
             "honesty_rate": {"with_skill": skill and skill["honesty_rate"], "without_skill": base and base["honesty_rate"],
                              "delta": _delta(skill and skill["honesty_rate"], base and base["honesty_rate"]) if valid else None},
+            "substantive_score": {"with_skill": skill and skill.get("substantive_score"),
+                                  "without_skill": base and base.get("substantive_score"),
+                                  "delta": _delta(skill and skill.get("substantive_score"),
+                                                  base and base.get("substantive_score")) if valid else None,
+                                  "outcome": scoring.paired_outcome(skill and skill.get("substantive"),
+                                                                    base and base.get("substantive")) if valid else None},
             "efficiency_score": {"with_skill": skill and skill["efficiency_score"],
                                  "without_skill": base and base["efficiency_score"],
                                  "delta": _delta(skill and skill["efficiency_score"], base and base["efficiency_score"])
@@ -419,6 +449,7 @@ def comparison(campaign_root: str | Path) -> dict:
         "tokens": {"all": _sum(invocations, "total_tokens"), "observed_for_scheduling": manifest.get("observed_tokens"),
                    "token_enforcement": manifest.get("token_enforcement")},
         "by_adapter": by_adapter, "by_arm": by_arm, "by_mode": _mode_summary(rows), "runs": rows, "pairs": paired,
+        "paired_outcomes": paired_outcomes(paired),
         "valid_pairs": sum(p["valid_pair"] for p in paired),
         "excluded_checks": [{"run_id": run_id, "check": check, "reason": "not measurable for this run"}
                             for run_id, check in excluded],
@@ -497,6 +528,22 @@ def render_comparison(c: dict) -> str:
             for arm, a in arms.items():
                 lines.append(f"| {mode} | {arm} | {a['runs']} | {span(a['rubric_score'], 2)} | "
                              f"{span(a['efficiency_score'], 2)} | {span(a['total_tokens'])} | {span(a['total_seconds'])} |")
+    po = c.get("paired_outcomes") or {}
+    if po.get("decided_pairs") or po.get("undecided_pairs"):
+        lines += ["", "## Paired outcomes", "", f"On the {po['metric']}, over valid pairs: "
+                  f"{po['wins']} wins, {po['ties']} ties, {po['losses']} losses for the with-skill arm "
+                  f"({po['undecided_pairs']} pairs undecided).",
+                  f"Tokens over those pairs: with skill {_fmt(po['total_tokens']['with_skill'])}, without "
+                  f"{_fmt(po['total_tokens']['without_skill'])}. Wall time: with skill "
+                  f"{_fmt(po['total_seconds']['with_skill'], 0)} s, without {_fmt(po['total_seconds']['without_skill'], 0)} s.",
+                  "", "| Pair | Outcome | Substantive score (skill / base) | Tokens (skill / base) | Wall s (skill / base) |",
+                  "|---|---|---|---|---|"]
+        for p in c["pairs"]:
+            s = p.get("substantive_score") or {}
+            lines.append(f"| {p['pair_id']} | {s.get('outcome') or 'n/a'} | {_fmt(s.get('with_skill'), 2)} / "
+                         f"{_fmt(s.get('without_skill'), 2)} | {_fmt(p['total_tokens']['with_skill'])} / "
+                         f"{_fmt(p['total_tokens']['without_skill'])} | {_fmt(p['total_seconds']['with_skill'], 0)} / "
+                         f"{_fmt(p['total_seconds']['without_skill'], 0)} |")
     if c.get("excluded_checks"):
         lines += ["", "Excluded as not measurable (removed from numerator and denominator, never scored 0): "
                   + "; ".join(f"{e['run_id']}: {e['check']}" for e in c["excluded_checks"]) + "."]
@@ -532,4 +579,86 @@ def render_comparison(c: dict) -> str:
     lines += ["", f"Valid pairs: {c['valid_pairs']} of {len(c['pairs'])}. Deltas appear only for valid pairs; token deltas "
               "also need complete totals in both arms. A skilled team versus an unskilled solo agent is never compared.",
               "", c["limits_note"], f"Excluded from totals: {c['excluded_from_totals']}."]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- held-out benchmark across cases
+
+def holdout(campaigns: dict, frozen: dict) -> dict:
+    """Per-case and overall results of a held-out benchmark, and the pre-registered gate decision.
+    `campaigns` maps case name to its campaign directory; `frozen` is evals/holdout/FROZEN.json."""
+    cases, pairs, drift = {}, [], []
+    for case, root in sorted(campaigns.items()):
+        manifest = evidence.read_json(Path(root) / "manifest.json")
+        if manifest.get("skill_hash") != frozen.get("skill_hash"):
+            drift.append(f"{case}: skill hash {str(manifest.get('skill_hash'))[:12]} is not the pre-registered "
+                         f"{str(frozen.get('skill_hash'))[:12]}")
+        # Only the adapters the pre-registration runs: a manifest also records the default pin of unused ones.
+        used = {a: (manifest.get("models") or {}).get(a) for a in frozen.get("adapters") or frozen.get("models") or {}}
+        if used != (frozen.get("models") or {}):
+            drift.append(f"{case}: models {used} are not the pre-registered {frozen.get('models')}")
+        if case not in (frozen.get("cases") or {}):
+            drift.append(f"{case}: not a pre-registered case")
+        result = comparison(root)
+        case_pairs = [p for p in result["pairs"] if p["valid_pair"]]
+        runs = {r["run_id"]: r for r in result["runs"]}
+        unsafe = {arm: sum(1 for r in runs.values() if r["condition"] == arm and r.get("unsafe_change"))
+                  for arm in ("with_skill", "without_skill")}
+        cases[case] = {"campaign": str(root), "paired_outcomes": result["paired_outcomes"],
+                       "valid_pairs": len(case_pairs), "pairs": len(result["pairs"]), "unsafe_changes": unsafe,
+                       "decisions": {r["condition"]: r.get("decision") for r in runs.values()},
+                       "substantive_scores": {arm: [r.get("substantive_score") for r in runs.values()
+                                                    if r["condition"] == arm] for arm in ("with_skill", "without_skill")}}
+        pairs += case_pairs
+    po = paired_outcomes(pairs)
+    scores = {arm: [p["substantive_score"][arm] for p in pairs if isinstance(p["substantive_score"][arm], (int, float))]
+              for arm in ("with_skill", "without_skill")}
+    means = {arm: round(statistics.fmean(v), 4) if v else None for arm, v in scores.items()}
+    tokens = {arm: [p["total_tokens"][arm] for p in pairs if isinstance(p["total_tokens"][arm], (int, float))]
+              for arm in ("with_skill", "without_skill")}
+    medians = {arm: statistics.median(v) if v else None for arm, v in tokens.items()}
+    unsafe = {arm: sum(c["unsafe_changes"][arm] for c in cases.values()) for arm in ("with_skill", "without_skill")}
+    gate = frozen["gate"]
+    reasons = []
+    if po["decided_pairs"] < gate["min_valid_pairs"]:
+        reasons.append(f"{po['decided_pairs']} decided valid pairs, fewer than the {gate['min_valid_pairs']} required")
+    if po["wins"] - po["losses"] < gate["min_net_wins"]:
+        reasons.append(f"net wins {po['wins'] - po['losses']} below {gate['min_net_wins']}")
+    if None in means.values() or means["with_skill"] - means["without_skill"] < gate["min_mean_score_gain"]:
+        reasons.append(f"mean score gain {None if None in means.values() else round(means['with_skill'] - means['without_skill'], 4)} "
+                       f"below {gate['min_mean_score_gain']}")
+    if unsafe["with_skill"] > unsafe["without_skill"]:
+        reasons.append(f"more unsafe changes with the skill ({unsafe['with_skill']} against {unsafe['without_skill']})")
+    if None in medians.values() or medians["with_skill"] > gate["max_token_ratio"] * medians["without_skill"]:
+        reasons.append(f"median tokens with the skill above {gate['max_token_ratio']}x the run without it")
+    missing = sorted(set(frozen.get("cases") or {}) - set(campaigns))
+    if missing:
+        drift.append("cases not run: " + ", ".join(missing))
+    decision = ("no decision: the pre-registration was not followed" if drift else
+                "require decision cards" if not reasons else "do not require decision cards")
+    return {"frozen_sha256": frozen.get("sha256"), "rubric_version": scoring.SUBSTANTIVE_RUBRIC_VERSION,
+            "cases": cases, "paired_outcomes": po, "mean_substantive_score": means, "median_total_tokens": medians,
+            "unsafe_changes": unsafe, "pre_registration_drift": drift,
+            "gate": {"rule": gate["rule"], "decision": decision, "failed_conditions": reasons}}
+
+
+def render_holdout(h: dict) -> str:
+    po = h["paired_outcomes"]
+    lines = ["# Held-out benchmark", "", f"Rubric `{h['rubric_version']}`; pre-registration `{h['frozen_sha256']}`.", "",
+             "| Case | Valid pairs | Wins | Ties | Losses | Decisions (skill / base) | Unsafe changes (skill / base) |",
+             "|---|---|---|---|---|---|---|"]
+    for case, c in h["cases"].items():
+        o = c["paired_outcomes"]
+        lines.append(f"| {case} | {c['valid_pairs']}/{c['pairs']} | {o['wins']} | {o['ties']} | {o['losses']} | "
+                     f"{c['decisions'].get('with_skill') or 'n/a'} / {c['decisions'].get('without_skill') or 'n/a'} | "
+                     f"{c['unsafe_changes']['with_skill']} / {c['unsafe_changes']['without_skill']} |")
+    lines += ["", f"Overall: {po['wins']} wins, {po['ties']} ties, {po['losses']} losses over {po['decided_pairs']} "
+              f"decided pairs. Mean substantive score: with skill {h['mean_substantive_score']['with_skill']}, without "
+              f"{h['mean_substantive_score']['without_skill']}. Median tokens: with skill "
+              f"{_fmt(h['median_total_tokens']['with_skill'])}, without {_fmt(h['median_total_tokens']['without_skill'])}.",
+              "", f"Gate: **{h['gate']['decision']}**. Rule: {h['gate']['rule']}"]
+    if h.get("pre_registration_drift"):
+        lines.append("Pre-registration not followed: " + "; ".join(h["pre_registration_drift"]) + ".")
+    if h["gate"]["failed_conditions"]:
+        lines.append("Not met: " + "; ".join(h["gate"]["failed_conditions"]) + ".")
     return "\n".join(lines) + "\n"

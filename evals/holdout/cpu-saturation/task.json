@@ -1,0 +1,15 @@
+{
+ "schema_version": 1,
+ "id": "holdout-cpu-saturation-v1",
+ "case": "cpu-saturation",
+ "output": "card",
+ "answer": "answer.json",
+ "measurements_available": true,
+ "spend_provided": false,
+ "card": {
+  "max_total_tokens": 40000,
+  "max_repair_turns": 0
+ },
+ "prompt": "Our marketing launch should double thumbnail traffic compared with today's busiest hour. Will this service handle 2x today's peak, and what should we change first? Use the repository and its metrics.",
+ "prices": []
+}

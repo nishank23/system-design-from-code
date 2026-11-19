@@ -1,0 +1,52 @@
+{
+ "name": "ledger (reference)",
+ "target": "5x",
+ "scenarios": [
+  1,
+  5,
+  10
+ ],
+ "baseline": {
+  "load": 200,
+  "load_unit": "rps",
+  "load_kind": "rate",
+  "rate_basis": "second",
+  "status": "measured",
+  "source": "ops/hikari-peak.json"
+ },
+ "components": [
+  {
+   "name": "hikari pool",
+   "label": "database connection pool",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 30,
+   "limit": 24,
+   "basis": "measured",
+   "verify_with": "connection_hold_seconds_mean",
+   "limit_source": "maximum-pool-size 8 x 3 replicas"
+  },
+  {
+   "name": "postgres max_connections",
+   "label": "database connection limit",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 30,
+   "limit": 60,
+   "basis": "measured",
+   "verify_with": "connection_hold_seconds_mean",
+   "limit_source": "infra/db.tf max_connections 60"
+  },
+  {
+   "name": "tomcat threads",
+   "label": "web request threads",
+   "type": "concurrency",
+   "per_request": 1,
+   "hold_ms": 30,
+   "limit": 600,
+   "basis": "assumed",
+   "verify_with": "request time",
+   "limit_source": "200 threads x 3 replicas"
+  }
+ ]
+}

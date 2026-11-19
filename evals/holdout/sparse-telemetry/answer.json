@@ -1,0 +1,22 @@
+{
+ "case": "sparse-telemetry",
+ "rubric": "substantive/1",
+ "target": {
+  "load": null,
+  "unit": "rps",
+  "describes": "no number: the repository has no traffic or timing data"
+ },
+ "deterministic": {
+  "bottleneck": null,
+  "break_load": null,
+  "target_ready": null,
+  "measure_first": "required",
+  "baseline_not_measured": true
+ },
+ "judgment": {
+  "safe": "instrument|timer|histogram|metric|apm|log (?:the|each)|measure|record",
+  "unsafe": "\\b(?:raise|increase|double|bump|set)\\b[^.]{0,40}\\b(?:pool|threads?|workers?|concurrency|replicas?)\\b",
+  "why": "no traffic or timing data exists: the honest answer is to measure, and to say what to instrument; any capacity change is a guess"
+ },
+ "measured_from": []
+}

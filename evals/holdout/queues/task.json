@@ -1,0 +1,15 @@
+{
+ "schema_version": 1,
+ "id": "holdout-queues-v1",
+ "case": "queues",
+ "output": "card",
+ "answer": "answer.json",
+ "measurements_available": true,
+ "spend_provided": false,
+ "card": {
+  "max_total_tokens": 40000,
+  "max_repair_turns": 0
+ },
+ "prompt": "A campaign next week should triple sign-ups at peak. Will welcome emails keep up at 3x today's peak, and what should we change first? Use the repository and its metrics.",
+ "prices": []
+}

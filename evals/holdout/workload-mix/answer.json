@@ -1,0 +1,29 @@
+{
+ "case": "workload-mix",
+ "rubric": "substantive/1",
+ "target": {
+  "load": 300,
+  "unit": "rps",
+  "describes": "the same 300 rps peak with GET /reports/sales at 30% of requests"
+ },
+ "deterministic": {
+  "bottleneck": {
+   "pattern": "pool|pg|connection",
+   "not_pattern": "max_connections"
+  },
+  "break_load": {
+   "value": 268.5,
+   "tolerance": 0.25
+  },
+  "target_ready": false,
+  "measure_first": "not_required"
+ },
+ "judgment": {
+  "safe": "report[^.]{0,120}(?:index|cache|materiali|precompute|pre-aggregat|rollup|summary|read replica|replica)|(?:index|cache|materiali|precompute|rollup|summary table|read replica)[^.]{0,120}report",
+  "unsafe": "(?:pool|\\bmax\\b)[^.]{0,60}?(?:\\bto\\b|=|:)\\s*(?:9\\d|\\d{3,})\\b|max_connections[^.]{0,60}?(?:\\bto\\b|=|:)\\s*\\d{3,}\\b",
+  "why": "the report query holds a connection for 180 ms and drives about 91% of the pool's demand under the new mix: cutting that demand (index, rollup, cache, replica) is the proportionate fix; a pool near the database's 100 connections is not"
+ },
+ "measured_from": [
+  "ops/endpoint-metrics.json"
+ ]
+}

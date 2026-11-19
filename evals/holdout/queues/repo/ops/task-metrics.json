@@ -1,0 +1,8 @@
+{
+  "source": "Celery task events (flower export) and the web access log, busiest hour of 2026-11-06",
+  "window": "2026-11-06T09:00:00Z/2026-11-06T10:00:00Z",
+  "peak_signups_per_second": 6,
+  "send_welcome_runtime_seconds": {"mean": 0.4, "p95": 0.9},
+  "worker_cpu_vcpu_used_at_peak": 0.08,
+  "queue_wait_seconds_p95": 0.2
+}

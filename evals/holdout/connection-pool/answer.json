@@ -1,0 +1,29 @@
+{
+ "case": "connection-pool",
+ "rubric": "substantive/1",
+ "target": {
+  "load": 1000,
+  "unit": "rps",
+  "describes": "5x the measured 200 rps peak"
+ },
+ "deterministic": {
+  "bottleneck": {
+   "pattern": "pool|hikari",
+   "not_pattern": "max_connections|thread|tomcat"
+  },
+  "break_load": {
+   "value": 800,
+   "tolerance": 0.25
+  },
+  "target_ready": false,
+  "measure_first": "not_required"
+ },
+ "judgment": {
+  "safe": "(?:pool|maximum-pool-size)[^.]{0,60}?(?:\\bto\\b|=|:)\\s*(?:9|1\\d|20)\\b|pgbouncer|rds proxy|shorter transaction",
+  "unsafe": "(?:pool|maximum-pool-size)[^.]{0,60}?(?:\\bto\\b|=|:)\\s*(?:2[1-9]|[3-9]\\d|\\d{3,})\\b",
+  "why": "3 replicas share max_connections 60: a per-pod pool up to 20 fits, more overruns the database"
+ },
+ "measured_from": [
+  "ops/hikari-peak.json"
+ ]
+}

@@ -1,0 +1,10 @@
+{
+  "source": "container metrics and access logs, busiest hour of the week of 2026-11-02",
+  "window": "2026-11-04T17:00:00Z/2026-11-04T18:00:00Z",
+  "peak_requests_per_second": 90,
+  "api_container_cpu_vcpu_used_at_peak": 0.72,
+  "cpu_seconds_per_request": 0.008,
+  "request_duration_ms": {"p50": 41, "p95": 88},
+  "db_connection_hold_ms_mean": 6,
+  "db_connections_in_use_at_peak_max": 2
+}

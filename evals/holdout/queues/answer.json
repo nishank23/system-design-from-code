@@ -1,0 +1,29 @@
+{
+ "case": "queues",
+ "rubric": "substantive/1",
+ "target": {
+  "load": 18,
+  "unit": "signups/s",
+  "describes": "3x the measured 6 sign-ups per second peak"
+ },
+ "deterministic": {
+  "bottleneck": {
+   "pattern": "worker|celery|queue|slot|concurren|email",
+   "not_pattern": "gunicorn|web|redis|broker"
+  },
+  "break_load": {
+   "value": 10,
+   "tolerance": 0.25
+  },
+  "target_ready": false,
+  "measure_first": "not_required"
+ },
+ "judgment": {
+  "safe": "concurrency[^.]{0,60}?(?:\\bto\\b|=|:)\\s*(?:[89]|1\\d|2\\d)\\b|(?:second|another|more|2|two|3|three) workers?|worker[^.]{0,30}(?:quantity|dyno|scale|instance|replica)|gevent|eventlet|async",
+  "unsafe": "gunicorn|web (?:workers|dyno)|--workers",
+  "why": "email sends wait on the provider (0.08 vCPU used): more worker slots are cheap and enough; the web tier is not the limit"
+ },
+ "measured_from": [
+  "ops/task-metrics.json"
+ ]
+}

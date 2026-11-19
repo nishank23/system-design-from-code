@@ -84,8 +84,9 @@ decision.md. Then finish with one short JSON object as your final message (no Ma
 {"files_written": [], "assumptions": [], "unknowns": [], "checks_run": []}
 - model.json: the capacity model, with "target" set to the load the decision is for.
 - capacity.json: the capacity calculation for model.json, unedited.
-- decision.md: "## Decision: <keep | change a setting | add capacity | measure first>" followed by the lines
-  "- **Why:**", "- **Change:**", "- **Cost:**", "- **Check first:**" and "- **Next limit after this:**", at most 150 words.
+- decision.md: "## Decision: <keep | change a setting | add capacity | change the code | measure first>" followed
+  by the lines "- **Why:**", "- **Change:**", "- **Cost:**", "- **Check first:**" and "- **Next limit after this:**",
+  at most 150 words.
 Capacity is recomputed from model.json, and the card is checked against it and against ./source.
 """.strip()
 
@@ -436,6 +437,11 @@ def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_f
         expected_path = (task_path.parent / expected).resolve()
         campaign.manifest["expected"] = {"path": str(expected_path),
                                          "sha256": evidence.digest(expected_path.read_bytes())}
+    answer = task.get("answer")
+    if answer:
+        # A held-out answer key: like expected, recorded by path and hash, never copied where a trial can read it.
+        answer_path = (task_path.parent / answer).resolve()
+        campaign.manifest["answer"] = {"path": str(answer_path), "sha256": evidence.digest(answer_path.read_bytes())}
     prices = capture_prices(task.get("prices", []), root / "inputs/prices")
     pre = preflight(models_file, agents)
     evidence.write_json(root / "inputs/preflight.json", pre)
@@ -1051,6 +1057,12 @@ class Runner:
             data = Path(expected["path"]).read_bytes()
             if evidence.digest(data) != expected["sha256"]:
                 raise ValueError("fixture expectations changed after freeze")
+        answer = self.campaign.manifest.get("answer")
+        if answer:
+            key = Path(answer["path"]).read_bytes()
+            if evidence.digest(key) != answer["sha256"]:
+                raise ValueError("held-out answer key changed after freeze")
+            evidence.write_json(run_dir / "substantive.json", scoring.substantive(json.loads(key), plan_dir))
         if self.output == "card":
             card_checks(plan_dir, self.campaign.root / "inputs/source", frozen if frozen.exists() else SCRIPTS)
             # Only a complete total is judged against the budget; a known subtotal could hide spend.
