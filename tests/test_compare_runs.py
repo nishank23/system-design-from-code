@@ -191,3 +191,136 @@ class MainTests(Case):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def target(name):
+    def change(model):
+        model["target"] = name
+    return change
+
+
+class TargetEditTests(Case):
+    """Regression: in docker_postgres, changing only target 10x -> 100x is a target edit, not a capacity change."""
+
+    def test_target_edit_alone(self):
+        result = compare_runs.compare(self.run_dir("old", target("10x")), self.run_dir("new", target("100x")))
+        self.assertEqual(result["status"], "comparable")
+        edit = result["target"]
+        self.assertTrue(edit["changed"])
+        self.assertEqual((edit["old"]["name"], edit["old"]["load"], edit["new"]["name"], edit["new"]["load"]),
+                         ("10x", 200, "100x", 2000))
+        own = {t["component"]: (t["old"], t["new"]) for t in result["at_own_target"]}
+        self.assertEqual(own, {POOL: ("ok", "fail"), POSTGRES: ("ok", "fail")})
+        agreed = result["at_agreed_target"]
+        self.assertTrue(agreed["capacity_unchanged"])
+        self.assertEqual((agreed["regressions"], agreed["pass_to_fail"], agreed["fail_to_pass"]), ([], [], []))
+        self.assertEqual({t["component"]: (t["old"], t["new"]) for t in agreed["transitions"]},
+                         {POOL: ("fail", "fail"), POSTGRES: ("fail", "fail")})
+        self.assertTrue(result["since_last_run"].startswith(
+            "Since last run: target 10x (200 rps) -> 100x (2000 rps); first failure unchanged; break point unchanged"))
+        self.assertIn("capacity at the new target unchanged", result["since_last_run"])
+
+    def test_text_names_the_edit_and_the_transitions(self):
+        old, new = self.run_dir("old", target("10x")), self.run_dir("new", target("100x"))
+        code, out, _ = support.run_main(compare_runs.main, [str(old), str(new)])
+        self.assertEqual(code, 0)
+        for line in ("Target: 10x (200 rps) -> 100x (2000 rps)", f"  {POOL}: ok -> fail", f"  {POSTGRES}: ok -> fail",
+                     "At the agreed target 100x (2000 rps): capacity unchanged"):
+            self.assertIn(line, out.splitlines())
+
+    def test_no_target_change_keeps_the_old_since_line(self):
+        result = compare_runs.compare(self.run_dir("old", target("10x")), self.run_dir("new", target("10x")))
+        self.assertFalse(result["target"]["changed"])
+        self.assertEqual(result["since_last_run"], "Since last run: no change in first failure, break point or cost.")
+
+    def test_a_real_capacity_regression_at_the_same_target(self):
+        def smaller(model):
+            model["target"] = "10x"
+            model["components"][0]["hold_ms"] = 400  # the pool now breaks at 100 rps
+        result = compare_runs.compare(self.run_dir("old", target("10x")), self.run_dir("new", smaller))
+        agreed = result["at_agreed_target"]
+        self.assertFalse(result["target"]["changed"])
+        self.assertEqual((agreed["regressions"], agreed["pass_to_fail"]), ([POOL], [POOL]))
+        self.assertFalse(agreed["capacity_unchanged"])
+
+    def test_a_target_edit_and_a_fix_are_told_apart(self):
+        def fixed(model):
+            model["target"] = "100x"
+            model["components"][0]["limit"] = 400
+            model["components"][1]["limit"] = 400
+        result = compare_runs.compare(self.run_dir("old", target("10x")), self.run_dir("new", fixed))
+        agreed = result["at_agreed_target"]
+        self.assertEqual(sorted(agreed["fail_to_pass"]), sorted([POOL, POSTGRES]))
+        self.assertEqual(agreed["regressions"], [])
+
+    def test_no_target_means_the_largest_scenario(self):
+        result = compare_runs.compare(self.run_dir("old"), self.run_dir("new"))
+        self.assertEqual((result["target"]["new"]["name"], result["target"]["new"]["source"]), ("100x", "largest scenario"))
+
+
+class ComparabilityTests(Case):
+    def test_different_units_are_incomparable(self):
+        def per_minute(model):
+            model["baseline"].update(load=1200, load_unit="requests/minute", rate_basis="minute")
+            model["components"] = [c for c in model["components"] if c["type"] != "concurrency"] or [
+                {"name": "rate limit", "type": "throughput", "per_request": 1, "limit": 6000, "limit_source": "t"}]
+        old, new = self.run_dir("old"), self.run_dir("new", per_minute)
+        result = compare_runs.compare(old, new)
+        self.assertEqual(result["status"], "incomparable")
+        self.assertIn("load_unit 'rps' -> 'requests/minute'", result["incomparable_reasons"])
+        self.assertIn("rate_basis 'second' -> 'minute'", result["incomparable_reasons"])
+        self.assertFalse(result["sign_off_ready"])
+        self.assertNotIn("at_agreed_target", result)
+        self.assertTrue(result["since_last_run"].startswith("Since last run: not comparable: load_unit"))
+        code, out, _ = support.run_main(compare_runs.main, ["--baseline", str(old), str(new), "--format", "json"])
+        self.assertEqual((code, json.loads(out)["status"]), (3, "incomparable"))
+
+
+class BaselineModeTests(Case):
+    def test_exit_codes_gate_ci(self):
+        same = support.run_main(compare_runs.main, ["--baseline", str(self.run_dir("a", target("10x"))),
+                                                    str(self.run_dir("b", target("100x"))), "--format", "json"])
+        self.assertEqual(same[0], 0)  # a target edit alone is no regression
+        result = json.loads(same[1])
+        self.assertEqual((result["mode"], result["status"]), ("baseline", "comparable"))
+        for key in ("target", "at_own_target", "at_agreed_target", "evidence_gaps", "sign_off_ready"):
+            self.assertIn(key, result)
+
+        def slower(model):
+            model["target"] = "10x"
+            model["components"][0]["hold_ms"] = 400  # the pool now breaks at 100 rps, under the 200 rps target
+        code, out, _ = support.run_main(compare_runs.main, ["--baseline", str(self.run_dir("c", target("10x"))),
+                                                            str(self.run_dir("d", slower))])
+        self.assertEqual(code, 1)
+        self.assertIn("regressions app DB connection pool", out)
+        self.assertIn("Evidence gaps for sign-off:", out)
+
+    def test_baseline_needs_two_runs(self):
+        code, _, err = support.run_main(compare_runs.main, ["--baseline", str(self.run_dir("only"))])
+        self.assertEqual(code, 2)
+        self.assertIn("--baseline needs BASE_RUN NEW_RUN", err)
+
+
+class EvidenceGapTests(Case):
+    def gaps(self, change=None, keep=("model.json", "capacity.json")):
+        result = compare_runs.compare(self.run_dir("old"), self.run_dir("new", change, keep=keep))
+        return {(g["kind"], g["component"]) for g in result["evidence_gaps"]}
+
+    def test_each_kind_of_gap(self):
+        def weak(model):
+            model["components"][0].update(limit_basis="assumed")
+            model["components"][1].pop("verify_with")
+        gaps = self.gaps(weak)
+        self.assertIn(("unverified_limit", POOL), gaps)
+        self.assertIn(("assumed_input_without_range", POOL), gaps)  # hold_ms is assumed with no low and high
+        self.assertIn(("missing_verify_with", POSTGRES), gaps)
+        self.assertIn(("unverified_deployment", None), gaps)
+
+    def test_a_range_and_a_verified_deployment_close_their_gaps(self):
+        def ranged(model):
+            model["components"][0]["ranges"] = {"hold_ms": {"low": 20, "high": 80}}
+        gaps = self.gaps(ranged, keep=("model.json", "capacity.json", "deployment.json", "prices.json"))
+        self.assertNotIn(("assumed_input_without_range", POOL), gaps)
+        kinds = {kind for kind, _ in gaps}
+        self.assertIn("unverified_deployment", kinds)  # the fixture's deployment is unverified
+        self.assertIn("unverified_prices", kinds)  # prices.json entries without verified_live status

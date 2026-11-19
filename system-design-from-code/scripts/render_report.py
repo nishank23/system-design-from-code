@@ -227,8 +227,19 @@ def component_html(row, warn_at):
     return (f'<div class="card comp"><div class="row"><span class="name">{esc(row.get("name") or UNKNOWN)}</span>'
             f'<span>{figure(percent(util))} {badge(status)}</span></div>'
             f'<div class="bar" role="img" aria-label="utilisation {esc(percent(util))}, {esc(status)}">{fill}{mark}</div>'
-            f'<div class="facts">demand {figure(num(row.get("demand")))} · limit {figure(num(row.get("limit")))}</div>'
-            f'<div>{tag(label)}</div></div>')
+            f'<div class="facts">demand {figure(num(row.get("demand"), "vCPU" if row.get("type") == "cpu" else ""))} · '
+            f'limit {figure(num(row.get("limit"), "vCPU" if row.get("type") == "cpu" else ""))}</div>'
+            f'<div>{tag(label)}{cpu_tags(row)}</div></div>')
+
+
+def cpu_tags(row):
+    """For a cpu row: where its CPU time and its quota come from. Assumed CPU time is missing telemetry."""
+    if row.get("type") != "cpu":
+        return ""
+    basis = row.get("cpu_basis") or UNKNOWN
+    time = (f"CPU time measured: {row.get('cpu_source')}" if basis == "measured" else
+            f"CPU time {basis}: no CPU telemetry, verify with {row.get('verify_with') or 'a CPU measurement'}")
+    return f" {tag(time)} {tag('quota ' + str(row.get('quota_status') or 'configured'))}"
 
 
 def scenarios_html(capacity):

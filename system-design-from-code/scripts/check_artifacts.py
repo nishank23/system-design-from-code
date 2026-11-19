@@ -85,7 +85,7 @@ DECISIONS = ("keep", "change a setting", "add capacity", "change the code", "mea
 # The decisions that change something; any of them answers a component that fails at the target.
 CHANGES = ("change a setting", "add capacity", "change the code")
 # An endpoint with at least this share of a component's demand drives it: the card names it.
-DRIVER_SHARE = 0.5
+DRIVER_SHARE = capacity_calc.DRIVER_SHARE
 # How a card says its change alone does not reach the target.
 SHORTFALL = re.compile(r"not enough|insufficient|short of the target|(?:below|under) the target|"
                        r"does(?: not|n't) reach|still (?:fails|breaks)|misses the target", re.I)
@@ -96,12 +96,36 @@ CARD_HEADING = re.compile(r"^\s*#{1,6}\s*\**\s*Decision\s*\**\s*:\s*\**\s*(.*?)[
 CARD_FIELD = re.compile(r"^\s*(?:[-*]\s+)?\**\s*(" + "|".join(CARD_FIELDS) + r")\s*\**\s*:\s*\**\s*(.*)$", re.I)
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 NOTHING = re.compile(r"^\W*(?:none|no change|nothing|n/a)\b", re.I)
-BREAK_UNIT = {"concurrency": "arrivals/s", "memory": "arrivals/s", "storage": "GB"}  # others: the load unit
+BREAK_UNIT = {"concurrency": "arrivals/s", "memory": "arrivals/s", "storage": "GB", "cpu": "arrivals/s"}  # others: the load unit
 # A card names a component by its "label" in model.json: plain words an owner would use.
 LABEL = re.compile(r"[A-Za-z]+(?:[ '-][A-Za-z]+){0,4}")
 # With baseline.users a card counts people; a rate is the model's unit, not the owner's.
 RATE = re.compile(r"\d[\d,.]*\s*(?:rps|qps|req(?:uest)?s?\s*(?:/|per)\s*s(?:ec(?:ond)?)?|arrivals\s*/\s*s)\b", re.I)
 LOAD_TEST = re.compile(r"load[- ]?test|stress[- ]?test|benchmark|\b(?:k6|locust|jmeter|wrk|vegeta|artillery)\b", re.I)
+# A measure-first card's Check first: the window it watches, where the number is read, or what to instrument.
+WINDOW = re.compile(r"\b\d+\s*(?:s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|days?|weeks?)\b|\b(?:daily|weekly|hourly)\b|"
+                    r"\bper (?:day|week|hour)\b|\bpeak (?:minute|hour|day|week)s?\b|\bover (?:a|one|the|each) "
+                    r"(?:minute|hour|day|week|peak|release)", re.I)
+INSTRUMENT = re.compile(r"\binstrument|\badd (?:a |an )?(?:timer|metric|histogram|counter|gauge|span|log(?: line)?)\b|"
+                        r"\blog (?:the|each|every)\b|\bemit\b|\brecord (?:the|each|every)\b", re.I)
+SOURCE = re.compile(r"\bfrom\b|\bvia\b|\bin (?:the )?[\w./`-]+|\bdashboard\b|\bquery\b|\bpg_stat\w*|\bcpu\.stat\b|"
+                    r"\blogs?\b|\bmetrics?\b|\bconsole\b", re.I)
+# Application telemetry a card may name, and the code that would send to it.
+APP_TELEMETRY = re.compile(r"\b(prometheus|grafana|datadog|new ?relic|opentelemetry|otel|statsd|honeycomb|sentry|"
+                           r"apm|cloudwatch metrics?|application insights)\b", re.I)
+TELEMETRY_CODE = re.compile(r"prometheus_client|prom-client|prometheus|opentelemetry|@opentelemetry|ddtrace|datadog|"
+                            r"newrelic|statsd|sentry_sdk|@sentry|honeycomb|micrometer|applicationinsights|"
+                            r"aws-embedded-metrics|put_metric_data", re.I)
+CODE_SUFFIXES = {".py", ".rb", ".js", ".ts", ".mjs", ".cjs", ".go", ".java", ".kt", ".cs", ".php", ".ex", ".exs",
+                 ".rs", ".toml", ".json", ".yml", ".yaml", ".txt", ".lock", ".gradle", ".xml", ".mod"}
+# Words a Check first uses for the input that decides it.
+METRIC_WORDS = {"hold_ms": (r"hold|checkout|check-out|wait|duration|time|latenc", "how long a request holds it"),
+                "cpu_ms": (r"\bcpu\b", "CPU seconds per request"),
+                "background_cpu_ms": (r"\bcpu\b", "CPU seconds of the background work per request"),
+                "background_vcpu": (r"\bcpu\b", "the background CPU draw"),
+                "per_request": (r"per request|calls?|quer(?:y|ies)|requests?|rate|uses", "uses per request"),
+                "per_request_mb": (r"memory|\bmb\b|rss|heap", "memory per request"),
+                "hit_ratio": (r"\bhit", "the cache hit ratio")}
 # decision.draft.md marks what the agent still has to write; a card that keeps one is unfinished.
 PLACEHOLDER = re.compile(r"<fill\b[^>]*>", re.I)
 THRESHOLD = re.compile(r"(?:above|below|over|under|at least|at most|more than|less than|exceeds?|[<>]=?|[\u2264\u2265])"
@@ -110,7 +134,7 @@ THRESHOLD = re.compile(r"(?:above|below|over|under|at least|at most|more than|le
 LIMIT_BASES = ("evidence", "documented", "assumed")
 QUOTE_NUMBER = re.compile(r"(?<![\w.])\d+(?:[_,]\d{3})*(?:\.\d+)?")
 UNIT_FACTORS = (60, 1000, 1024, 3600, 86400, 1_000_000, 1_048_576)  # unit conversions a factor list may use
-PAID_TYPES = ("concurrency", "memory", "storage")  # limits that hosts, nodes or volumes provide
+PAID_TYPES = ("concurrency", "memory", "storage", "cpu")  # limits that hosts, nodes or volumes provide
 QUICK_RUN = re.compile(r"\bquick\s+(?:run|mode)\b", re.I)
 CITATION = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 MIN_QUOTE_CHARS = 8  # non-space characters; a shorter quote matches almost any line
@@ -751,6 +775,10 @@ def parse_cards(text):
 def target_rows(model, end=None):
     """Component rows at model.json's target, by name; None without a target. With end "low" or "high", every
     ranged input is at the value that breaks earliest or latest."""
+    if any(c.get("drivers") for c in model["components"]):
+        # Already compiled from its endpoints: the components hold the result, and a ranged or changed input on
+        # them must not be checked against the endpoints again.
+        model = {k: v for k, v in model.items() if k != "endpoints"}
     if end:
         model = {**model, "components": [capacity_calc._variant(c, end) for c in model["components"]]}
     target = capacity_calc.analyze(model)["target"]
@@ -887,6 +915,70 @@ def _code(text):
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
+def telemetry_in(repo, out=None):
+    """Repository files that send application telemetry (a metrics, tracing or APM client), by path."""
+    repo = Path(repo)
+    found = []
+    for path, rel in walk_repo(repo, Path(out).resolve() if out else repo / ".scale-plan"):
+        if path.suffix.lower() in CODE_SUFFIXES and path.stat().st_size < 1_000_000:
+            if TELEMETRY_CODE.search(path.read_text(errors="replace")):
+                found.append(rel.as_posix())
+    return found
+
+
+def flip_reason(robust, components):
+    """What the assumed ranges change about the action, in words for a card failure."""
+    def name(n):
+        return (components.get(n) or {}).get("label") or n
+
+    def plan(p):
+        return "keep" if p["action"] == "keep" else f"{p['intervention']} on '{name(p['component'])}'"
+    d = robust.get("deciding_input")
+    if d:
+        unit = f" {d['unit']}" if d["unit"] else ""
+        return (f"with '{name(d['component'])}' {d['input']} {d['direction']} {d['threshold']:g}{unit} the action is "
+                f"{plan(d['changes_to'])}, not {plan(robust['cases'][0])}")
+    what = [w for w, k in (("the first failure", "first_failure_changes"), ("whether the target is met",
+                                                                            "target_ready_changes"),
+                           ("the best fix", "intervention_changes")) if robust.get(k)]
+    return " and ".join(what or ["the action"]) + " changes across the assumed ranges"
+
+
+def measure_first_errors(at, check, repo, out, robust, components):
+    """What a measure-first card's Check first is missing: a threshold, an observation window, where the metric
+    is read (or, when the repository sends no telemetry to the tool it names, what to instrument), and for the
+    first card, the input that decides it and the threshold the calculator finds for that input."""
+    if not check or PLACEHOLDER.search(check):
+        return []
+    errors = []
+    if not THRESHOLD.search(check):
+        errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number and "
+                      "above, below, over, under, at least or at most")
+    if not WINDOW.search(check):
+        errors.append(f"{at} Check first must give the observation window (for example over the daily peak hour, "
+                      "or over 7 days)")
+    tool = APP_TELEMETRY.search(check)
+    if tool and not INSTRUMENT.search(check) and not telemetry_in(repo, out):
+        errors.append(f"{at} Check first reads '{tool.group(1)}', but the repository sends nothing there; say what to "
+                      "instrument (a timer, counter or log line around the code that decides it) and where to read it")
+    elif not SOURCE.search(check) and not INSTRUMENT.search(check):
+        errors.append(f"{at} Check first must say where to read the metric, or what to instrument when nothing "
+                      "records it")
+    d = (robust or {}).get("deciding_input")
+    if d:
+        label = (components.get(d["component"]) or {}).get("label") or d["component"]
+        words, hint = METRIC_WORDS.get(d["input"], (re.escape(d["input"]), d["input"]))
+        if not re.search(words, check, re.I):
+            errors.append(f"{at} Check first must measure what decides it: {d['input']} of '{label}' ({hint})")
+        given = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", check)]
+        given += [g / 100 for g in given] if d["input"] == "hit_ratio" else []
+        if not any(math.isclose(g, d["threshold"], rel_tol=0.1) for g in given):
+            unit = f" {d['unit']}" if d["unit"] else ""
+            errors.append(f"{at} Check first must state the threshold that flips the decision: {d['direction']} "
+                          f"{d['threshold']:.3g}{unit} of {d['input']} for '{label}'")
+    return errors
+
+
 def card_draft(model, result, out=None, plan=None, prices=None):
     """decision.md for the first failure at model.json's target, as far as the calculator decides it: the
     decision type, the Why line (label, break point as the checker wants it, where the limit comes from), the
@@ -911,7 +1003,9 @@ def card_draft(model, result, out=None, plan=None, prices=None):
     counted = "users" in base
     low = (block.get("break_load_range") or {}).get("low", block.get("break_load"))
     today = number(low) and number(base.get("load")) and base["load"] > 0 and low <= base["load"]
-    if today:
+    robust = result.get("robustness")
+    flips = bool(robust and robust["action_changes"])
+    if today or flips:
         decision = "measure first"
     else:
         allowed, reason = decision_for(first, rows, base.get("status"))
@@ -953,7 +1047,17 @@ def card_draft(model, result, out=None, plan=None, prices=None):
         raise ValueError(f"'{first}' has no evidence quote to cite; add one or mark its limit_basis")
     driver = top_driver(component)
     drives = f" {driver[0]} holds {driver[1]:.0%} of its demand." if driver else ""
-    why = f"{opening}; the target is {goal}.{drives} {source}"
+    deciding = (robust or {}).get("deciding_input") if flips else None
+    comps = {c["name"]: c for c in normal["components"]}
+    decides = ""
+    if deciding:
+        unit = f" {deciding['unit']}" if deciding["unit"] else ""
+        owner = comps[deciding["component"]].get("label") or deciding["component"]
+        decides = (f" The assumed {deciding['input']} of {owner} decides it: {deciding['direction']} "
+                   f"{deciding['threshold']:.3g}{unit} the action changes.")
+    elif flips:
+        decides = " The assumed ranges change the action."
+    why = f"{opening}; the target is {goal}.{drives}{decides} {source}"
     if decision in CHANGES and step:
         delta = money(step, "monthly_cost_delta")
         currency = str(plan.get("currency") or "USD").upper()
@@ -962,8 +1066,22 @@ def card_draft(model, result, out=None, plan=None, prices=None):
         cost = "unknown" if decision == "add capacity" else "USD 0.00 per month"
     change = {"change a setting": "<fill: `path:line` `setting` from `old value` to `new value`>",
               "add capacity": "<fill: the exact resource to add: type, size, count>"}.get(decision, "none")
-    check = ("<fill: one measurement the running system already gives (not a load test), how to read it, and the "
-             "number above or below which the decision reverses>" if decision == "measure first" else
+    if deciding:
+        hint = METRIC_WORDS.get(deciding["input"], ("", deciding["input"]))[1]
+        unit = f" {deciding['unit']}" if deciding["unit"] else ""
+        owner = comps[deciding["component"]].get("label") or deciding["component"]
+        live = " from the running system, not a load test" if today else ""
+        check_hint = (f"<fill: {hint} for {owner}{live}, where to read it (or what to instrument when nothing records it), "
+                      f"over what window, and the threshold: {deciding['direction']} {deciding['threshold']:.3g}{unit} "
+                      "changes the action>")
+    else:
+        check_hint = None
+    check = check_hint or ("<fill: the CPU measurement that replaces the assumed CPU time (container CPU seconds per request at "
+             "peak), and the number above which the decision reverses>"
+             if component["type"] == "cpu" and component.get("basis") != "measured" else
+             "<fill: one measurement the running system already gives (not a load test), where to read it (or what to "
+             "instrument when nothing records it), over what window, and the number above or below which the decision "
+             "reverses>" if decision == "measure first" else
              "<fill: one measurement, how to get it, and the result that would reverse this decision>")
     after = f"{label} at {phrase}" if decision == "keep" else (
         "<fill: the label and break point capacity_calc.py prints for the change written as a one-step plan in next.json>")
@@ -1010,6 +1128,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
     low = (block.get("break_load_range") or {}).get("low", block.get("break_load"))
     today = bool(first and number(low) and number(base.get("load")) and base["load"] > 0 and low <= base["load"])
     judged = bool(rows and rows[None])
+    robust = fresh[0].get("robustness") if fresh else None
     urgent = {first} | ({n for n, row in rows["low"].items() if row["status"] == "fail"} if judged else set())
     subjects = []
     for n, card in enumerate(cards[:MAX_CARDS], 1):
@@ -1067,9 +1186,10 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
             elif LOAD_TEST.search(check):
                 failures.append(f"{at} Check first must name a measurement from the running system, not a load test: "
                                 "the model cannot say the system works at today's load")
-            elif check and not THRESHOLD.search(check):
-                failures.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number "
-                                "and above, below, over, under, at least or at most")
+        elif n == 1 and subject and robust and robust["action_changes"] and decision in DECISIONS \
+                and decision != "measure first":
+            failures.append(f"{at} decision '{decision}' does not hold across the assumed ranges: "
+                            f"{flip_reason(robust, components)}; the decision is measure first")
         elif subject and judged and decision in DECISIONS:
             allowed, reason = decision_for(subject, rows, base.get("status"))
             over = [f"{name} at {row['utilization']:.0%}" for name, row in rows[None].items() if row["status"] != "ok"]
@@ -1142,6 +1262,13 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
         elif any(amounts) and not priced:
             failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; "
                             "write 'unknown'")
+        cpu_guess = subject and components[subject]["type"] == "cpu" and components[subject].get("basis") != "measured"
+        if cpu_guess and fields.get("Check first") and not re.search(r"\bcpu\b", fields["Check first"], re.I):
+            failures.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time "
+                            "(for example container CPU seconds per request at peak)")
+        if decision == "measure first":
+            failures += measure_first_errors(at, fields.get("Check first", ""), repo, out,
+                                             robust if n == 1 else None, components)
         if fields.get("Check first") and NOTHING.match(fields["Check first"]):
             failures.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
         after = re.sub(r"[*`]", "", fields.get("Next limit after this", ""))
@@ -1185,6 +1312,33 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
     elif since:
         failures.append(f"{where} card 1 has a 'Since last run' line but there is no previous run next to this one")
     return failures, computed
+
+
+def check_cpu(model, deployment, where="model.json"):
+    """CPU components: CPU time is not wall time; assumed CPU time carries a range and the measurement that
+    replaces it; a quota called verified needs deployment.json to show the live deployment."""
+    comps = [c for c in model.get("components", []) if isinstance(c, dict)]
+    holds = [(c.get("name", "?"), c["hold_ms"]) for c in comps
+             if c.get("type") in ("concurrency", "memory") and number(c.get("hold_ms"))]
+    live = isinstance(deployment, dict) and (deployment.get("verified") or {}).get("status") == "verified"
+    failures = []
+    for c in (c for c in comps if c.get("type") == "cpu"):
+        at, cpu = f"{where} cpu component '{c.get('name', '?')}'", c.get("cpu_ms")
+        same = next((name for name, hold in holds if number(cpu) and math.isclose(cpu, hold, rel_tol=1e-9)), None)
+        if same:
+            failures.append(f"{at}: cpu_ms {cpu:g} is the hold time of '{same}'; CPU time is not wall time (a request "
+                            "waiting on I/O holds a connection but no CPU): measure CPU seconds per request or "
+                            "assume a CPU time with a range")
+        if c.get("basis") != "measured":
+            missing = [what for what, ok in (("ranges.cpu_ms", "cpu_ms" in (c.get("ranges") or {})),
+                                             ("verify_with", str(c.get("verify_with") or "").strip())) if not ok]
+            if missing:
+                failures.append(f"{at}: CPU time is not measured, so it needs {' and '.join(missing)} (the CPU "
+                                "measurement that replaces the assumption)")
+        if c.get("quota_status") == "verified" and not live:
+            failures.append(f"{at}: quota_status is verified but deployment.json does not show the live deployment "
+                            "verified; use configured")
+    return failures
 
 
 def check_contention(model, where="model.json"):
@@ -1298,6 +1452,7 @@ def main(argv=None):
     plan = art["plan.json"] if isinstance(art["plan.json"], dict) else {}
     docs = {n: art[n] for n in ("REPORT.md", "architecture.md", "decision.md") if art[n]}
     failures += check_citations(repo, model) + check_limits(model) + check_labels(model)
+    failures += check_cpu(model, art["deployment.json"])
     failures += check_traffic(repo, model, docs)
     failures += check_steps(repo, plan)
     if not (light and art["deployment.json"] is None):

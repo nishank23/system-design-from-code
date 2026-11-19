@@ -45,7 +45,8 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
 }
 ```
 
-   - `type`: `concurrency` (pools, threads, workers: needs `per_request` and `hold_ms`), `throughput` (rate limits: `per_request` per unit of load), `memory` or `storage`.
+   - `type`: `concurrency` (pools, threads, workers: needs `per_request` and `hold_ms`), `throughput` (rate limits: `per_request` per unit of load), `cpu` (a CPU quota: `limit` in vCPUs, `cpu_ms` CPU time per request, never the request's wall time), `memory` or `storage`.
+   - Any process with a CPU limit gets a `cpu` component. Without CPU telemetry, `cpu_ms` is `assumed` with `ranges.cpu_ms` and a `verify_with` CPU measurement; with it, `basis` `measured` and `cpu_source`. See "CPU" in model-schema.md for background work on the same quota.
    - `limit_basis`: `evidence` when the limit is the product of `limit_factors` and each factor is a number in an evidence quote; `documented` with `source_url` and `checked` (YYYY-MM-DD); or `assumed`.
    - `ranges`: a low and high for every assumed `hold_ms` or `per_request`; it needs `basis` `assumed` or `theoretical`.
    - `evidence`: each `cite` is `path:line` or `path:start-end` (at most 40 lines), and its `quote` is copied verbatim from those lines (at least 8 non-space characters).
@@ -67,8 +68,8 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
 - **Next limit after this:** <label> at <break point>
 ```
 
-   - How the draft decides: `keep` when every component stays under the warn level at the target, at the low end of every range too; `measure first` when an assumed range spans the target, or when the first failure's low end is at or below today's load (then Check first names no load test); otherwise `change a setting`, `add capacity` or `change the code`. The draft picks a setting or capacity; switch to `change the code` when cutting demand is the smaller change (Change then gives the `path:line` of the code and what changes there).
-   - For `measure first`, Change is `none` and Cost is `USD 0.00 per month`.
+   - How the draft decides: `keep` when every component stays under the warn level at the target, at the low end of every range too; `measure first` when an assumed range changes the first failure, whether the target is met or the best fix (`capacity.json` `robustness`), or when the first failure's low end is at or below today's load (then Check first names no load test); otherwise `change a setting`, `add capacity` or `change the code`. The draft picks a setting or capacity; switch to `change the code` when cutting demand is the smaller change (Change then gives the `path:line` of the code and what changes there).
+   - For `measure first`, Change is `none` and Cost is `USD 0.00 per month`, and Check first gives the deciding metric, where to read it (or what to instrument), the window, and the threshold the draft prints. A wide range that changes none of those three keeps the concrete action.
    - At most 150 words. An `assumed` limit cites no file and says "assumed"; a `documented` one gives its `source_url`.
    - When the next limit still fails at the target, say so ("not enough for the target") or add a card for it; the checker applies `<out>/next.json` to tell.
    - Model `endpoints` (see model-schema.md) when requests hold a resource for very different times, such as a slow external call inside a database transaction. When one endpoint has at least half of a component's demand, the draft names it; weigh cutting its hold time or calls against raising the limit.

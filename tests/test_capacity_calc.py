@@ -1473,3 +1473,103 @@ class QueueingTests(unittest.TestCase):
                 self.assertEqual(json.loads(json.dumps(result)), saved)
                 for key in ("latency_by_utilization", "p95_latency_multiplier_at_target"):
                     self.assertNotIn(key, result)
+
+
+def cpu_model(pool_hold=5, cpu_ms=2, vcpu=1, **cpu):
+    """100 rps; a 40-connection pool held pool_hold ms; one instance with `vcpu` vCPUs costing cpu_ms each."""
+    return {"name": "cpu", "target": "10x",
+            "baseline": {"load": 100, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                         "status": "assumed", "source": "scenario"},
+            "components": [
+                {"name": "db pool", "type": "concurrency", "per_request": 1, "hold_ms": pool_hold, "limit": 40,
+                 "limit_source": "t", "verify_with": "pool wait"},
+                {"name": "app cpu", "label": "app server CPU", "type": "cpu", "limit": vcpu, "cpu_ms": cpu_ms,
+                 "limit_source": "t", "basis": "assumed", "verify_with": "container CPU seconds per request",
+                 "ranges": {"cpu_ms": {"low": cpu_ms / 2, "high": cpu_ms * 2}}, **cpu}]}
+
+
+class CpuTests(unittest.TestCase):
+    def test_cpu_breaks_first_when_cpu_time_runs_out_before_the_pool(self):
+        result = capacity_calc.analyze(cpu_model())
+        # cpu: 1 vCPU / 2 ms = 500 rps; pool: 40 / 5 ms = 8000 rps
+        self.assertEqual(result["first_failure"]["component"], "app cpu")
+        self.assertAlmostEqual(result["first_failure"]["break_load"], 500)
+        cpu = row(result, "1x", "app cpu")
+        self.assertAlmostEqual(cpu["demand"], 0.2)  # 100 rps x 2 ms = 0.2 vCPU
+        self.assertAlmostEqual(cpu["utilization"], 0.2)
+        self.assertEqual(row(result, "10x", "app cpu")["status"], "fail")
+        self.assertIn("| app cpu | cpu | 1 |", capacity_calc.scenario_report(cpu_model()))
+
+    def test_pool_breaks_first_when_requests_wait_more_than_they_compute(self):
+        result = capacity_calc.analyze(cpu_model(pool_hold=40, cpu_ms=1, vcpu=2))
+        # pool: 40 / 40 ms = 1000 rps; cpu: 2 vCPU / 1 ms = 2000 rps
+        self.assertEqual(result["first_failure"]["component"], "db pool")
+        self.assertAlmostEqual(row(result, "1x", "app cpu")["break_arrival_rate"], 2000)
+
+    def test_shared_quota_with_background_work(self):
+        alone = capacity_calc.analyze(cpu_model(instances=2))
+        shared = capacity_calc.analyze(cpu_model(instances=2, background_cpu_ms=1, background_vcpu=0.2))
+        self.assertAlmostEqual(row(alone, "1x", "app cpu")["break_arrival_rate"], 1000)  # 1 x 2 / 2 ms
+        # (1 - 0.2) vCPU free per instance x 2 instances / (2 + 1) ms = 533.3 rps
+        self.assertAlmostEqual(row(shared, "1x", "app cpu")["break_arrival_rate"], 533.333, places=2)
+        # demand per instance at 100 rps: 100 x 3 ms / 2 + 0.2 = 0.35 vCPU
+        self.assertAlmostEqual(row(shared, "1x", "app cpu")["demand"], 0.35)
+        self.assertAlmostEqual(row(shared, "1x", "app cpu")["break_multiplier"], 5.3333, places=3)
+        saturated = capacity_calc.analyze(cpu_model(background_vcpu=1.2))
+        self.assertEqual(row(saturated, "1x", "app cpu")["break_arrival_rate"], 0)
+        self.assertEqual(saturated["first_failure"]["component"], "app cpu")
+
+    def test_wall_time_is_never_cpu_time(self):
+        for where, change in (("component", lambda m: m["components"][1].update(hold_ms=5)),
+                              ("endpoint", lambda m: m.update(endpoints=[{"name": "GET /", "share": 1, "components": {
+                                  "app cpu": {"hold_ms": 2}}}]))):
+            with self.subTest(where=where):
+                model = cpu_model()
+                change(model)
+                with self.assertRaisesRegex(ValueError, "takes cpu_ms .*not hold_ms"):
+                    capacity_calc.analyze(model)
+
+    def test_endpoints_compile_cpu_time(self):
+        model = cpu_model()
+        del model["components"][1]["cpu_ms"], model["components"][1]["ranges"]
+        model["endpoints"] = [
+            {"name": "GET /items", "share": 0.8, "components": {"app cpu": {"cpu_ms": 1}}},
+            {"name": "POST /render", "share": 0.2, "components": {"app cpu": {"cpu_ms": 9}}}]
+        result = capacity_calc.analyze(model)
+        cpu = row(result, "1x", "app cpu")
+        self.assertAlmostEqual(cpu["cpu_ms"], 2.6)  # 0.8 x 1 + 0.2 x 9
+        self.assertEqual(cpu["top_driver"]["endpoint"], "POST /render")  # 1.8 of 2.6
+        self.assertAlmostEqual(cpu["break_arrival_rate"], 1000 / 2.6)
+
+    def test_ranges_and_sensitivity_cover_cpu_time(self):
+        model = cpu_model()
+        model["sensitivity"] = True
+        result = capacity_calc.analyze(model)
+        self.assertEqual(row(result, "1x", "app cpu")["break_range"], {"low": 250.0, "value": 500.0, "high": 1000.0})
+        cases = {(r["input"], r["case"]): r["break_load"] for r in result["sensitivity"] if r["component"] == "app cpu"}
+        self.assertEqual(cases[("cpu_ms", "low")], 1000.0)  # the input at its low end: less CPU, later break
+        self.assertEqual(cases[("cpu_ms", "high")], 250.0)
+        self.assertIn(("limit", "x2"), cases)
+
+    def test_provenance_is_carried_and_missing_telemetry_is_reported(self):
+        result = capacity_calc.analyze(cpu_model())
+        cpu = row(result, "1x", "app cpu")
+        self.assertEqual((cpu["cpu_basis"], cpu["quota_status"], cpu["cpu_source"]), ("assumed", "configured", None))
+        self.assertTrue(any("no CPU telemetry" in w and "'app cpu'" in w for w in result["warnings"]))
+        self.assertTrue(any("CPU quota not verified live for 'app cpu' (configured)" in w for w in result["warnings"]))
+        measured = capacity_calc.analyze(cpu_model(basis="measured", cpu_source="ops/cpu.csv:2", quota_status="verified",
+                                                   ranges={}))
+        self.assertFalse(any("CPU" in w for w in measured["warnings"]))
+
+    def test_bad_cpu_components_are_rejected(self):
+        for change, fragment in ((dict(basis="measured"), "basis measured needs cpu_source"),
+                                 (dict(quota_status="live"), "quota_status must be one of"),
+                                 (dict(curve={"by": "load", "exponent": 1}), "curve is not supported on cpu"),
+                                 (dict(background_vcpu=-1), "background_vcpu must be nonnegative"),
+                                 (dict(instances=0), "instances must be positive")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, fragment):
+                capacity_calc.analyze(cpu_model(**change))
+        model = cpu_model()
+        del model["components"][1]["cpu_ms"], model["components"][1]["ranges"]
+        with self.assertRaisesRegex(ValueError, "needs 'cpu_ms'"):
+            capacity_calc.analyze(model)

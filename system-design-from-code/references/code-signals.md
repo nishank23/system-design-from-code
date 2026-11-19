@@ -11,6 +11,12 @@ For each critical request or job, trace entry point, authentication, data access
 - Arrival rate × hold seconds predicts average occupancy, not latency. HTTP calls inside transactions extend hold time: a 300 ms payment call inside a checkout transaction holds a connection 300 ms longer than the query needs. When endpoints hold a resource for very different times, model them as `endpoints` so `top_driver` shows which one to fix, and consider moving the call out of the transaction (`change the code`) before growing the pool.
 - N+1 loops, missing pagination and unindexed predicates are source evidence of extra work; claiming observed slowness needs a query plan or measurement.
 
+## CPU
+
+- A container, pod or VM with a CPU limit caps throughput at limit / CPU time per request, however many workers or threads it runs: more workers than vCPUs add waiting, not CPU. Model it as a `cpu` component.
+- CPU time per request is the work the process does itself (serialising, templating, ORM, TLS), not the time it waits; read it from CPU metrics, never from response time.
+- Background work in the same container (an in-process job queue, a sidecar) draws on the same quota: `background_cpu_ms` per request, or `background_vcpu` when constant.
+
 ## Request concurrency
 
 - Follow worker/thread/process counts, instance bounds, per-instance concurrency, CPU/memory, timeouts and autoscaler settings into the effective environment.

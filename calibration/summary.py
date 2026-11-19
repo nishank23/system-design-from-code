@@ -102,11 +102,16 @@ def summarise(results, hashes, here=HERE, root=ROOT):
     return lines, changed
 
 
+def result_files(results):
+    """The scored results run.py writes; steady.py's *.steady.json measurements are evidence, not results."""
+    return sorted(p for p in results.glob("*.json") if not p.name.endswith(".steady.json"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--results", default=str(HERE / "results"))
     args = ap.parse_args(argv)
-    files = sorted(Path(args.results).glob("*.json"))
+    files = result_files(Path(args.results))
     if not files:
         print(f"no results in {args.results}; run calibration/run.py first", file=sys.stderr)
         return 2

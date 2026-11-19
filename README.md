@@ -129,7 +129,7 @@ An agent can write a confident answer that is wrong. Nine small scripts, all sta
 | `fetch_prices.py` | Gets official prices and saves exactly what was quoted, with its hash and fetch time: the AWS bulk feed (read as a stream, so a 500 MB feed does not fill memory), the Azure Retail Prices API, or any official page by URL with the excerpt checked on it. If the download fails or the price is not on the page it says so and writes nothing. |
 | `check_prices.py` | Confirms each price appears on the saved copy of the page it is said to come from |
 | `check_artifacts.py` | Confirms each quoted line is in the file at the cited place, that the saved results match a fresh calculation, and that the card and the report say what those results say: the decision, the break point, the old value of a setting to change |
-| `compare_runs.py` | Says what changed between two runs (first failure, break point, cost) and which cited source lines explain it |
+| `compare_runs.py` | Says what changed between two runs (first failure, break point, cost) and which cited source lines explain it. With `--baseline` it compares a run with an approved one for sign-off: it refuses runs that measure load differently, tells a target edit apart from a real capacity change, lists the evidence gaps, and sets an exit code a CI job can gate on. |
 | `render_report.py` | Builds `report.html` from the result files only |
 
 You can rerun the checks on a finished run:
@@ -255,6 +255,15 @@ Two of the four first failures were also the wrong part:
 - The skill has no CPU component, so it cannot predict that limit.
 
 Each fixture's `diagnosis.md` gives the evidence.
+
+The skill now has a `cpu` component type, for any process with a CPU limit. Its CPU time comes from a measurement, or is marked assumed with a range and the measurement that replaces it. `calibration/steady.py NAME --rate N` records CPU time per request at a steady rate well below saturation. It reads the cgroup CPU counter over the requests served, plus the services' logged request and job times. With that evidence the model finds CPU first in both cases the static prediction missed:
+
+| Fixture | Predicted, CPU from the steady run | Measured |
+|---|---|---|
+| `docker_postgres` | 1,528 rps | 1,800 rps |
+| `rails_sidekiq` | 374 rps | 375 rps |
+
+`tests/test_calibration.py` builds these models in memory and checks that the locked predictions are unchanged.
 
 What this says about the skill: it reads the right settings from the code, but its break points are only as good as the assumed hold times. Here those assumptions were 2 to 8 times too pessimistic, which is why "measure first" matters. Two improvements follow from these results:
 

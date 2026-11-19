@@ -89,7 +89,8 @@ class CardLanguageTests(CardCase):
         phrase = "between 540,000 and 2,200,000, most likely 1,100,000 active users"
         text = card("measure first", f"{POOL_LABEL} runs out {phrase}, and the target is 1,100,000 active users, so "
                     f"the assumed hold time decides it. {CITE}.", "none until measured",
-                    check="mean pool checkout time under a load test of GET /items. Under 40 ms: keep.",
+                    check="mean pool checkout time per request from pg_stat_statements over the daily peak hour. "
+                          "Below 32 ms the database connection limit fails first.",
                     after=f"{POSTGRES_LABEL}, at about 1,400,000 active users, not enough for the target")
         code, checks, _ = self.run_card(50, text, HOLD, model=with_users)
         self.assertEqual((code, checks["failures"]), (0, []))
@@ -230,7 +231,8 @@ class FailingTodayTests(CardCase):
     # Hold time assumed between 20 ms and 3 s: the pool breaks somewhere between 13.33 rps and 2000 rps; today is 20.
     WIDE = {"hold_ms": {"low": 20, "high": 3000}}
     WHY = f"{POOL_LABEL} breaks at 13.33 rps to 2000 rps and today's load is 20 rps. {CITE}."
-    LIVE = "connections in use from pg_stat_activity at the daily peak. Above 35 of 40 confirms it; under 20 clears it."
+    LIVE = ("mean connection hold time per request from pg_stat_statements over the daily peak hour. Above 140 ms the "
+            "pool fails at the target; under 140 ms it holds.")
 
     def measure(self, check=LIVE, decision="measure first", change="none until measured"):
         return card(decision, self.WHY, change, check=check, after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
@@ -253,18 +255,22 @@ class FailingTodayTests(CardCase):
         for check in (CHECK, "run a load test at 20 rps and watch the pool. Above 35 of 40 confirms it.",
                       "benchmark GET /items with k6 until 40 connections are in use."):
             with self.subTest(check=check):
-                self.assert_card_fails(want, "10x", self.measure(check), self.WIDE)
+                self.assert_card_fails(want, "10x", self.measure(check), self.WIDE, only=False)
 
     def test_threshold_is_required(self):
         self.assert_card_fails("card 1 Check first needs the threshold that confirms or clears the problem: a number "
                                "and above, below, over, under, at least or at most", "10x",
-                               self.measure("connections in use from pg_stat_activity at the daily peak."), self.WIDE)
+                               self.measure("connections in use from pg_stat_activity at the daily peak."), self.WIDE,
+                               only=False)
         self.assert_card_fails("card 1 Check first needs the threshold", "10x",
-                               self.measure("look at pg_stat_activity for 5 minutes at the daily peak."), self.WIDE)
+                               self.measure("look at pg_stat_activity for 5 minutes at the daily peak."), self.WIDE,
+                               only=False)
 
     def test_range_that_starts_above_today_is_judged_at_the_target_as_before(self):
         text = card("measure first", f"{POOL_LABEL} breaks at 500 rps to 2000 rps, and the target is 1000 rps. {CITE}.",
-                    "none until measured", after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")  # CHECK is a load test: allowed here
+                    "none until measured", check="mean pool checkout time per request from pg_stat_statements over "
+                    "the daily peak hour. Below 32 ms the database connection limit fails first.",
+                    after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
         code, checks, _ = self.run_card(50, text, HOLD)
         self.assertEqual((code, checks["failures"]), (0, []))
 

@@ -19,6 +19,8 @@ from test_check_artifacts import ArtifactCase
 POOL_NAME, POSTGRES_NAME = "app DB connection pool", "Postgres max_connections"  # as model.json names them
 POOL, POSTGRES = "database connection pool", "database connection limit"  # their labels: what a card calls them
 CITE = "`app/db.py:6` sets `pool_size=10, max_overflow=0`"
+CHECK32 = ("mean pool checkout time per request from pg_stat_statements over the daily peak hour. Below 32 ms the "
+           "database connection limit fails first; above, the pool.")
 CHECK = ("mean time a request holds a connection, from a load test of GET /items. "
          "Above 80 ms this is not enough.")
 
@@ -39,8 +41,10 @@ KEEP = card("keep", f"{POOL} is the first limit, at 1000 rps; the target is 200 
 # Target 50x (1000 rps) with the hold time assumed between 20 and 80 ms: the pool breaks at 500 to 2000 rps.
 MEASURE = card("measure first", f"{POOL} breaks at 500 rps to 2000 rps, and the target is 1000 rps, so the assumed "
                f"40 ms hold time decides it. {CITE}.", "none until measured",
-               check="mean pool checkout time under a load test of GET /items. Under 40 ms: keep. Over: raise pool_size.")
+               check=CHECK32)
 HOLD = {"hold_ms": {"low": 20, "high": 80}}
+# 35 to 80 ms: the pool breaks at 500 to 1143 rps, always before Postgres (1250 rps), so the action is stable.
+HOLD_STABLE = {"hold_ms": {"low": 35, "high": 80}}
 CASES = {"keep": ("10x", None, KEEP), "change a setting": ("100x", None, CHANGE), "measure first": (50, HOLD, MEASURE)}
 
 
@@ -116,21 +120,22 @@ class DecisionTests(CardCase):
                 text = MEASURE.replace("## Decision: measure first", f"## Decision: {decision}").replace(
                     "none until measured", "none" if decision == "keep" else
                     "`app/db.py:6` `pool_size` from `10` to `25`")
-                checks = self.assert_card_fails("does not match capacity.json", 50, text, HOLD)
-                if decision != "keep":  # keep fails on the level alone: the pool is at 100% at 1000 rps
-                    self.assertIn("at the low end", checks["failures"][0])
-        checks = self.assert_card_fails("decision 'add capacity' does not match capacity.json", 50,
+                checks = self.assert_card_fails(f"decision '{decision}' does not hold across the assumed ranges", 50,
+                                                text, HOLD)
+                self.assertIn("the decision is measure first", checks["failures"][0])
+        checks = self.assert_card_fails("decision 'add capacity' does not hold across the assumed ranges", 50,
                                         MEASURE.replace("measure first", "add capacity", 1).replace(
                                             "none until measured", "one more app host"), HOLD)
-        self.assertIn("has an assumed input whose range spans the target: it fails at the low end and holds at the "
-                      "high end; the decision is measure first", checks["failures"][0])
+        self.assertIn(f"with '{POOL}' hold_ms below 32 ms the action is raise the limit on '{POSTGRES}', not raise "
+                      f"the limit on '{POOL}'; the decision is measure first", checks["failures"][0])
 
     def test_range_wholly_below_or_above_the_target_is_not_measure_first(self):
-        ranged = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 2000 rps")
-        code, checks, _ = self.run_card("100x", ranged, HOLD)  # at 2000 rps it fails even at the high end
+        ranged = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
+        code, checks, _ = self.run_card("100x", ranged, HOLD_STABLE)  # at 2000 rps it fails even at the high end
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x",
-                               MEASURE.replace("1000 rps", "2000 rps"), HOLD)
+                               MEASURE.replace("500 rps to 2000 rps", "500 rps to 1143 rps").replace("1000 rps", "2000 rps"),
+                               HOLD_STABLE, only=False)
         code, checks, _ = self.run_card("10x", KEEP.replace("at 1000 rps; the", "at 500 rps to 2000 rps; the"), HOLD)
         self.assertEqual((code, checks["failures"]), (0, []))  # 200 rps: 40% of the limit at the low end
 
@@ -473,7 +478,7 @@ class DraftCardTests(CardCase):
         self.assertEqual(self.draft.count("<fill"), 1)
 
     def test_measure_first_draft_gives_the_range(self):
-        code, checks, _ = self.draft_run(50, HOLD, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run(50, HOLD, check=CHECK32, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("## Decision: measure first", self.draft)
         self.assertIn(f"{POOL} breaks first at 500 rps to 2000 rps", self.draft)
@@ -481,7 +486,7 @@ class DraftCardTests(CardCase):
     def test_failing_today_is_measure_first(self):
         def busy(m):
             m["baseline"]["load"] = 600  # above the 500 rps low end of the pool's range
-        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=CHECK32, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("## Decision: measure first", self.draft)
         self.assertIn("not a load test", self.draft)
@@ -632,3 +637,197 @@ class ChangeTheCodeTests(CardCase):
     def test_not_a_decision_when_everything_holds(self):
         self.assert_card_fails("decision 'change the code' does not match capacity.json", "10x",
                                CODE_CHANGE.replace("the target is 2000 rps", "the target is 200 rps"))
+
+
+# ---------------------------------------------------------------- cpu components
+
+CPU_NAME, CPU = "app container CPU", "app server CPU"
+
+
+def with_cpu(**fields):
+    """The fixture model plus an app CPU quota of 1 vCPU at 1.5 ms of CPU per request (666.7 rps): it breaks
+    before the pool's 1000 rps."""
+    def change(m):
+        m["components"].append({
+            "name": CPU_NAME, "label": CPU, "type": "cpu", "limit": 1, "cpu_ms": 1.5, "limit_basis": "assumed",
+            "limit_source": "assumed 1 vCPU per app container", "basis": "assumed",
+            "verify_with": "container CPU seconds per request at peak", "ranges": {"cpu_ms": {"low": 1.5, "high": 3}},
+            "evidence": [{"cite": "Dockerfile:6", "quote": "\"--workers\", \"4\""}], **fields})
+    return change
+
+
+def cpu_card(check):
+    return card("add capacity", f"{CPU} breaks first at 333.3 rps to 666.7 rps; the target is 2000 rps. Its limit of 1 "
+                "is assumed.", "a second app container with 1 vCPU", "unknown", check=check,
+                after=f"{POOL} at 1000 rps, not enough for the target")
+
+
+class CpuCardTests(CardCase):
+    def test_assumed_cpu_time_needs_a_cpu_measurement_under_check_first(self):
+        self.assert_card_fails("card 1 Check first must name the CPU measurement that replaces the assumed CPU time",
+                               "100x", cpu_card(LIVE_CHECK), model=with_cpu())
+        code, checks, _ = self.run_card("100x", cpu_card("container CPU seconds per request at peak, from cpu.stat. "
+                                                         "Above 1.5 ms confirms it."), model=with_cpu())
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_draft_asks_for_the_cpu_measurement(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        with_cpu()(model)
+        draft = check_artifacts.card_draft(model, capacity_calc.analyze(model))
+        self.assertIn(f"{CPU} breaks first at 333.3 rps to 666.7 rps", draft)
+        self.assertIn("<fill: the CPU measurement that replaces the assumed CPU time", draft)
+
+
+class CheckCpuTests(unittest.TestCase):
+    def model(self, **fields):
+        model = support.artifact("docker_postgres", "model.json")
+        with_cpu(**fields)(model)
+        return model
+
+    def test_a_clean_assumed_cpu_passes(self):
+        self.assertEqual(check_artifacts.check_cpu(self.model(), None), [])
+
+    def test_cpu_time_copied_from_a_hold_time_fails(self):
+        failures = check_artifacts.check_cpu(self.model(cpu_ms=40, ranges={"cpu_ms": {"low": 20, "high": 80}}), None)
+        self.assertEqual(len(failures), 1)
+        self.assertIn(f"cpu_ms 40 is the hold time of '{POOL_NAME}'; CPU time is not wall time", failures[0])
+
+    def test_missing_telemetry_needs_a_range_and_the_measurement(self):
+        failures = check_artifacts.check_cpu(self.model(ranges={}, verify_with=""), None)
+        self.assertEqual(failures, [f"model.json cpu component '{CPU_NAME}': CPU time is not measured, so it needs "
+                                    "ranges.cpu_ms and verify_with (the CPU measurement that replaces the assumption)"])
+        measured = self.model(basis="measured", cpu_source="ops/cpu.json", ranges={}, verify_with="")
+        self.assertEqual(check_artifacts.check_cpu(measured, None), [])
+
+    def test_a_verified_quota_needs_a_verified_deployment(self):
+        model = self.model(quota_status="verified")
+        self.assertIn("quota_status is verified but deployment.json does not show the live deployment verified",
+                      check_artifacts.check_cpu(model, {"verified": {"status": "unverified"}})[0])
+        self.assertEqual(check_artifacts.check_cpu(model, {"verified": {"status": "verified", "evidence": ["console"]}}),
+                         [])
+
+    def test_raising_a_cpu_limit_is_paid_capacity(self):
+        self.assertIn("cpu", check_artifacts.PAID_TYPES)
+        model = self.model()
+        plan = {"steps": [{"title": "2 vCPU", "changes": {CPU_NAME: {"limit": 2}}, "monthly_cost_delta": 0}]}
+        failures = check_artifacts.check_provided(model, plan, {"entries": []})
+        self.assertTrue(any("without provided_by" in f for f in failures), failures)
+
+    def test_full_checker_reports_cpu_failures(self):
+        # model.json from the fixture plus a CPU component whose cpu_ms is the pool's 40 ms hold time
+        bad = self.model(cpu_ms=40, ranges={"cpu_ms": {"low": 20, "high": 80}})
+        self.assertTrue(any("CPU time is not wall time" in f for f in check_artifacts.check_cpu(bad, None)))
+
+
+# ---------------------------------------------------------------- uncertainty that changes the action
+
+# 35 to 400 ms: the pool breaks somewhere from 100 to 1143 rps, an 11x spread, but always first, always under the
+# 2000 rps target, and always before Postgres (1250 rps): the action does not depend on where in the range it is.
+WIDE_STABLE = {"hold_ms": {"low": 35, "high": 400}}
+INSTRUMENTED = ("instrument the checkout with a timer around engine.connect() and read its mean from the app log over "
+                "the daily peak hour. Below 32 ms the database connection limit fails first.")
+
+
+class RobustnessTests(CardCase):
+    def capacity(self, target, ranges, change=None):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = target
+        model["components"][0]["ranges"] = ranges
+        if change:
+            change(model)
+        return model, capacity_calc.analyze(model)
+
+    def test_ranges_are_judged_without_the_sensitivity_flag(self):
+        model, result = self.capacity(50, HOLD)
+        self.assertNotIn("sensitivity", model)
+        robust = result["robustness"]
+        self.assertEqual((robust["first_failure_changes"], robust["action_changes"]), (True, True))
+        self.assertEqual(robust["deciding_input"]["threshold"], 32.0)
+        self.assertEqual(robust["cases"][0]["case"], "stated inputs")
+        self.assertNotIn("robustness", capacity_calc.analyze(support.artifact("docker_postgres", "model.json")))
+
+    def test_a_bottleneck_flip_forces_measure_first_and_the_draft_drafts_it(self):
+        self.assert_card_fails("decision 'change a setting' does not hold across the assumed ranges", 50,
+                               MEASURE.replace("measure first", "change a setting", 1).replace(
+                                   "none until measured", SETTING), HOLD)
+        model, result = self.capacity(50, HOLD)
+        draft = check_artifacts.card_draft(model, result)
+        self.assertTrue(draft.startswith("## Decision: measure first\n"))
+        self.assertIn(f"The assumed hold_ms of {POOL} decides it: below 32 ms the action changes.", draft)
+        self.assertIn("the threshold: below 32 ms changes the action>", draft)
+
+    def test_an_intervention_flip_forces_measure_first(self):
+        # POST /orders drives 55% of the pool: the stated fix is to cut its demand. With a 20 ms hold the database
+        # connection limit fails first instead, and the fix becomes raising that limit.
+        model, result = self.capacity(50, HOLD, driven)
+        robust = result["robustness"]
+        self.assertEqual(robust["cases"][0]["intervention"], "cut the demand of POST /orders")
+        self.assertTrue(robust["intervention_changes"])
+        text = MEASURE.replace("measure first", "change the code", 1).replace(
+            "none until measured", "`app/main.py:11` release the connection before building the response, not after")
+        text = text.replace("so the assumed", "POST /orders holds 55% of it, so the assumed")
+        checks = self.assert_card_fails("does not hold across the assumed ranges", 50, text, HOLD, model=driven)
+        self.assertIn("not cut the demand of POST /orders on 'database connection pool'", checks["failures"][0])
+
+    def test_a_wide_range_that_leaves_the_action_unchanged_keeps_it(self):
+        model, result = self.capacity("100x", WIDE_STABLE)
+        robust = result["robustness"]
+        self.assertEqual((robust["first_failure_changes"], robust["target_ready_changes"],
+                          robust["intervention_changes"], robust["action_changes"]), (False, False, False, False))
+        self.assertIsNone(robust["deciding_input"])
+        draft = check_artifacts.card_draft(model, result)
+        self.assertTrue(draft.startswith("## Decision: change a setting\n"))
+        self.assertIn(f"{POOL} breaks first at 100 rps to 1143 rps", draft)
+        text = CHANGE.replace("breaks first at 1000 rps", "breaks first at 100 rps to 1143 rps")
+        code, checks, _ = self.run_card("100x", text, WIDE_STABLE)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_check_first_for_measure_first_names_metric_source_window_and_threshold(self):
+        def without(old, new):
+            return MEASURE.replace(CHECK32, new)
+        for check, fragment in (
+                ("mean pool checkout time per request from pg_stat_statements. Below 32 ms it changes.",
+                 "Check first must give the observation window"),
+                ("mean pool checkout time per request over the daily peak hour. Below 32 ms it changes.",
+                 "Check first must say where to read the metric"),
+                ("connections in use from pg_stat_activity over the daily peak hour. Below 32 of 40 it changes.",
+                 "Check first must measure what decides it: hold_ms of 'database connection pool'"),
+                ("mean pool checkout time per request from pg_stat_statements over the daily peak hour. Below 40 ms "
+                 "it changes.", "Check first must state the threshold that flips the decision: below 32 ms of hold_ms")):
+            with self.subTest(fragment=fragment):
+                self.assert_card_fails(fragment, 50, without(CHECK32, check), HOLD)
+
+    def test_missing_telemetry_requires_instrumentation(self):
+        prometheus = ("mean pool checkout time per request from the Prometheus histogram over the daily peak hour. "
+                      "Below 32 ms the database connection limit fails first.")
+        self.assert_card_fails("Check first reads 'Prometheus', but the repository sends nothing there; say what to "
+                               "instrument", 50, MEASURE.replace(CHECK32, prometheus), HOLD)
+        code, checks, _ = self.run_card(50, MEASURE.replace(CHECK32, INSTRUMENTED), HOLD)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+        def instrumented(repo, out):
+            (repo / "app" / "metrics.py").write_text("from prometheus_client import Histogram\n"
+                                                     "CHECKOUT = Histogram('pool_checkout_seconds', 'checkout')\n")
+            card_run(50, MEASURE.replace(CHECK32, prometheus), HOLD)(repo, out)
+        code, checks, _ = self.check("docker_postgres", instrumented, mode="card")
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_a_compiled_model_with_ranges_is_still_judged(self):
+        # Regression: re-analysing a model compiled from endpoints at a range end once read as a conflict with the
+        # endpoints, and the checker skipped every card rule.
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = 50
+        model["components"][0]["ranges"] = HOLD
+        driven(model)
+        normal = json.loads(json.dumps(model))
+        capacity_calc.validate_model(normal)
+        self.assertEqual(check_artifacts.target_rows(normal, "low")[POOL_NAME]["status"], "fail")
+
+    def test_telemetry_is_found_in_the_repository(self):
+        repo = support.FIXTURES / "docker_postgres" / "repo"
+        self.assertEqual(check_artifacts.telemetry_in(repo), [])
+
+    def test_card_limit_still_150_words(self):
+        long = MEASURE.replace(CHECK32, INSTRUMENTED + " " + "Read it again each week. " * 20)
+        self.assert_card_fails("words; at most 150", 50, long, HOLD, only=False)

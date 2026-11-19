@@ -23,5 +23,15 @@
   "step": 25,
   "max": 800,
   "step_seconds": 10
+ },
+ "timings": {
+  "worker": {
+   "pattern": "class=PushWorker [^\\n]*elapsed=([0-9.]+) INFO: done",
+   "unit": "s"
+  },
+  "web": {
+   "pattern": "Completed 201 Created in ([0-9.]+)ms",
+   "unit": "ms"
+  }
  }
 }

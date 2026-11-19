@@ -1,0 +1,39 @@
+{
+ "fixture": "docker_postgres",
+ "taken_at": "2026-11-18T10:50:33Z",
+ "rate_rps": 600,
+ "seconds": 30,
+ "load": {
+  "rate": 600,
+  "duration_seconds": 30,
+  "requests": 18001,
+  "failed_ratio": 0,
+  "p50_ms": 0.598292,
+  "p95_ms": 1.252416,
+  "dropped": 0
+ },
+ "cpu": {
+  "db": {
+   "cpu_seconds": 2.8844,
+   "utilization_of_quota": 0.0961,
+   "cpu_ms_per_request": 0.1602
+  },
+  "api": {
+   "cpu_seconds": 11.78,
+   "utilization_of_quota": 0.3927,
+   "cpu_ms_per_request": 0.6544
+  }
+ },
+ "logged_times": {},
+ "hardware": {
+  "db": {
+   "vcpu": 1.0,
+   "memory_mb": 1024
+  },
+  "api": {
+   "vcpu": 1.0,
+   "memory_mb": 512
+  }
+ },
+ "method": "cgroup cpu.stat usage_usec before and after the steady window, over requests served (utilization law); logged times parsed from the services' own log lines in the window"
+}

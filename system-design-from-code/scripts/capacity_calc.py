@@ -19,9 +19,11 @@ import json
 import math
 import sys
 
-TYPES = ("throughput", "concurrency", "storage", "memory", "cache")
+TYPES = ("throughput", "concurrency", "storage", "memory", "cache", "cpu")
 LOAD_TYPES = ("throughput", "cache")  # driven by baseline.load
 ARRIVAL_TYPES = ("concurrency", "memory")  # driven by arrivals/second and hold_ms
+RATE_TYPES = ARRIVAL_TYPES + ("cpu",)  # driven by arrivals/second; cpu by CPU time, never wall time
+QUOTA_STATUSES = ("configured", "verified", "assumed")  # where a cpu limit comes from: repo config, live, a guess
 CURVE_DRIVERS = ("load", "data_gb")
 SECOND_UNITS = ("rps", "requests/s", "requests/second", "requests per second")
 RATE_BASES = ("second", "minute", "hour", "day")
@@ -34,14 +36,19 @@ HOURS_PER_MONTH = 730  # billing convention used for usage costs
 # output next to the neutral key when the plan currency is USD.
 MONEY_KEYS = ("monthly_cost_delta", "cumulative_delta", "total_monthly_cost", "proposed_total_monthly_cost",
               "baseline_monthly_cost", "monthly_budget")
-RANGE_FIELDS = ("hold_ms", "per_request", "per_request_mb", "hit_ratio")  # inputs that may carry a low/high range
+RANGE_FIELDS = ("hold_ms", "per_request", "per_request_mb", "hit_ratio", "cpu_ms", "background_cpu_ms",
+                "background_vcpu")  # inputs that may carry a low/high range
 RANGE_BASES = ("assumed", "theoretical")
-SENSITIVITY_INPUTS = ("limit", "per_request", "per_request_mb", "per_gb", "hold_ms", "hit_ratio")
+SENSITIVITY_INPUTS = ("limit", "per_request", "per_request_mb", "per_gb", "hold_ms", "hit_ratio", "cpu_ms",
+                      "background_cpu_ms", "background_vcpu")
 SENSITIVITY_FACTORS = (0.5, 2)
-ENDPOINT_FIELDS = ("per_request", "per_request_mb", "hold_ms")  # what an endpoint may say about a component
+ENDPOINT_FIELDS = ("per_request", "per_request_mb", "hold_ms", "cpu_ms")  # what an endpoint may say about a component
 QUEUEING_MODELS = ("mmc",)
 LATENCY_CURVE = (0.7, 0.8, 0.9, 0.95)  # utilizations at which the p95 latency multiplier is reported
 P95_TAIL = 0.05
+DRIVER_SHARE = 0.5  # an endpoint with at least this share of a component's demand drives it: cut that demand
+INPUT_UNITS = {"hold_ms": "ms", "cpu_ms": "ms", "background_cpu_ms": "ms", "background_vcpu": "vCPU",
+               "per_request_mb": "MB"}
 LOAD_PER_MONTH = {"second": HOURS_PER_MONTH * 3600, "minute": HOURS_PER_MONTH * 60, "hour": HOURS_PER_MONTH,
                   "day": HOURS_PER_MONTH / 24}
 
@@ -124,7 +131,9 @@ def validate_component(c, where):
         fail(f"{where} '{c['name']}': type must be one of {TYPES}")
     _number(c["limit"], f"{where} '{c['name']}'.limit", positive=True)
     normalize_per_unit(c)
-    field = {"storage": "per_gb", "memory": "per_request_mb"}.get(c["type"], "per_request")
+    if c["type"] == "cpu":
+        _validate_cpu(c, where)
+    field = {"storage": "per_gb", "memory": "per_request_mb", "cpu": "cpu_ms"}.get(c["type"], "per_request")
     if field not in c:
         fail(f"{where} '{c['name']}': needs '{field}'")
     _number(c[field], f"{where} '{c['name']}'.{field}")
@@ -177,6 +186,9 @@ def validate_component(c, where):
                 fail(f"{at}.high must be at most 1")
 
 
+TIMED = {"concurrency": "hold_ms", "memory": "hold_ms", "cpu": "cpu_ms"}  # the time an endpoint's use costs
+
+
 def _compile_endpoints(model):
     """Fold model["endpoints"] into its components, in place: per_request (or per_request_mb) becomes the
     share-weighted sum over endpoints and hold_ms the demand-weighted mean, so per_request x hold_ms, and with
@@ -210,19 +222,21 @@ def _compile_endpoints(model):
             if comp not in comps:
                 fail(f"{where}: no component of that name")
             kind = comps[comp].get("type")
-            if kind not in ("throughput", "concurrency", "memory", "cache"):
+            if kind not in ("throughput", "concurrency", "memory", "cache", "cpu"):
                 fail(f"{where}: a {kind} component is not driven per request")
             if not isinstance(use, dict) or set(use) - set(ENDPOINT_FIELDS):
                 fail(f"{where} must be an object of {ENDPOINT_FIELDS}")
             field = "per_request_mb" if kind == "memory" else "per_request"
             per = _number(use.get(field, 1 if kind != "memory" else None), f"{where}.{field}")
-            hold = None
-            if kind in ARRIVAL_TYPES:
-                if "hold_ms" not in use:
-                    fail(f"{where}: a {kind} component needs hold_ms")
-                hold = _number(use["hold_ms"], f"{where}.hold_ms")
-            elif "hold_ms" in use:
-                fail(f"{where}: hold_ms applies only to concurrency and memory components")
+            hold, timed = None, TIMED.get(kind)
+            if kind == "cpu" and "hold_ms" in use:
+                fail(f"{where}: a cpu component takes cpu_ms (CPU time), not hold_ms (wall time)")
+            if timed:
+                if timed not in use:
+                    fail(f"{where}: a {kind} component needs {timed}")
+                hold = _number(use[timed], f"{where}.{timed}")
+            elif "hold_ms" in use or "cpu_ms" in use:
+                fail(f"{where}: hold_ms applies only to concurrency and memory components, cpu_ms only to cpu")
             parts.setdefault(comp, []).append((name, share, per, hold))
     if total > 1 + 1e-9:
         fail(f"endpoint shares add up to {total:g}; they are fractions of baseline.load and may total at most 1")
@@ -230,10 +244,10 @@ def _compile_endpoints(model):
         c, field = comps[comp], "per_request_mb" if comps[comp]["type"] == "memory" else "per_request"
         weights = [share * per * (hold if hold is not None else 1) for _, share, per, hold in rows]
         compiled = {field: sum(share * per for _, share, per, _ in rows)}
-        if c["type"] in ARRIVAL_TYPES:
-            # hold_ms weighted by each endpoint's checkouts, so per_request x hold_ms is the summed demand
+        if c["type"] in TIMED:
+            # hold_ms (cpu_ms) weighted by each endpoint's uses, so per_request x time is the summed demand
             checkouts = compiled[field]
-            compiled["hold_ms"] = sum(w for w in weights) / checkouts if checkouts else 0.0
+            compiled[TIMED[c["type"]]] = sum(w for w in weights) / checkouts if checkouts else 0.0
         for key, value in compiled.items():
             if key in c and not math.isclose(c[key], value, rel_tol=1e-9, abs_tol=1e-12):
                 fail(f"component '{comp}'.{key} is {c[key]:g} but its endpoints give {value:g}; "
@@ -289,6 +303,34 @@ def queueing(c, utilization):
     return {"model": "mmc", "servers": servers, "wait_probability": wait,
             "mean_latency_multiplier": (1 + wait / (servers - offered)) if stable else None,
             "p95_latency_multiplier": _p95_multiplier(servers, offered)}
+
+
+def _validate_cpu(c, where):
+    """A cpu component: limit is vCPUs per instance, cpu_ms the CPU time (not wall time) one unit of
+    per_request costs, background_cpu_ms the CPU time per request of background work on the same quota, and
+    background_vcpu a constant vCPU draw per instance (agents, schedulers, idle work)."""
+    at = f"{where} '{c['name']}'"
+    if "hold_ms" in c:
+        fail(f"{at}: a cpu component takes cpu_ms (CPU time per request), not hold_ms (wall time); a request "
+             "that waits on the database holds a connection but no CPU")
+    if c.get("curve") is not None:
+        fail(f"{at}: curve is not supported on cpu components")
+    if "per_request" in c:
+        _number(c["per_request"], f"{at}.per_request")
+    for key in ("background_cpu_ms", "background_vcpu"):
+        if key in c:
+            _number(c[key], f"{at}.{key}")
+    if "instances" in c:
+        _number(c["instances"], f"{at}.instances", positive=True)
+    if c.get("quota_status", "configured") not in QUOTA_STATUSES:
+        fail(f"{at}.quota_status must be one of {QUOTA_STATUSES}")
+    if c.get("basis") == "measured" and not str(c.get("cpu_source") or "").strip():
+        fail(f"{at}: basis measured needs cpu_source (the CPU measurement cpu_ms comes from)")
+
+
+def _cpu_per_arrival(c):
+    """vCPU-seconds one arrival costs on one instance's quota."""
+    return (c.get("per_request", 1) * c["cpu_ms"] + c.get("background_cpu_ms", 0)) / 1000.0 / c.get("instances", 1)
 
 
 def validate_usage_cost(u, where):
@@ -434,7 +476,7 @@ def validate_model(model):
         names.add(c["name"])
     if any(c["type"] == "storage" for c in comps) and "data_gb" not in base:
         fail("storage components need baseline.data_gb")
-    if any(c["type"] in ARRIVAL_TYPES for c in comps):
+    if any(c["type"] in RATE_TYPES for c in comps):
         _arrival_rate(base)
     for c in comps:
         by = (c.get("curve") or {}).get("by")
@@ -503,6 +545,8 @@ def demand(c, load, data_gb, arrival_rate=None, factor=1):
     elif c["type"] == "memory":  # MB held on one instance by its share of the in-flight requests
         value = ((load if arrival_rate is None else arrival_rate) * c["per_request_mb"] * (c["hold_ms"] / 1000.0)
                  / c.get("instances", 1))
+    elif c["type"] == "cpu":  # vCPUs used on one instance: request and background CPU time, plus a constant draw
+        value = (load if arrival_rate is None else arrival_rate) * _cpu_per_arrival(c) + c.get("background_vcpu", 0)
     elif c["type"] == "cache":  # only misses reach the downstream limit
         value = load * c["per_request"] * (1 - c["hit_ratio"])
     else:
@@ -511,13 +555,19 @@ def demand(c, load, data_gb, arrival_rate=None, factor=1):
 
 
 BREAK_KEYS = {"throughput": "break_load", "concurrency": "break_arrival_rate", "storage": "break_data_gb",
-              "memory": "break_arrival_rate", "cache": "break_load"}
+              "memory": "break_arrival_rate", "cache": "break_load", "cpu": "break_arrival_rate"}
 
 
 def break_point(c, base=None):
     """Absolute break point: load units, arrivals/s or GB; None without unit demand.
     Independent of baseline unless the component has a curve. A curve on the component's own driver is
     solved (needs base); a curve on the other driver is held at its baseline value."""
+    if c["type"] == "cpu":  # the constant background draw comes off the quota first
+        per = _cpu_per_arrival(c)
+        if per == 0:
+            return None
+        return _number(max(0.0, c["limit"] - c.get("background_vcpu", 0)) / per,
+                       f"computed break point for '{c['name']}'")
     per = {"throughput": lambda: c["per_request"], "storage": lambda: c["per_gb"],
            "concurrency": lambda: c["per_request"] * c["hold_ms"] / 1000.0,
            "memory": lambda: c["per_request_mb"] * c["hold_ms"] / 1000.0 / c.get("instances", 1),
@@ -539,6 +589,9 @@ def break_multiplier(c, base):
     With a curve, load and data grow together, so demand grows as multiplier ** (1 + exponent)."""
     if break_point(c) is None:
         return math.inf
+    if c["type"] == "cpu":  # not limit / demand: the background draw does not grow with load
+        rate = _arrival_rate(base)
+        return None if rate == 0 else _number(break_point(c) / rate, f"computed break multiplier for '{c['name']}'")
     rate = _arrival_rate(base) if c["type"] in ARRIVAL_TYPES else None
     d = demand(c, base["load"], base.get("data_gb", 0), rate)
     if d == 0:
@@ -556,7 +609,7 @@ def _rank(c, base):
     m, load = break_multiplier(c, base), base["load"]
     if load > 0:
         return math.inf if m is None else m * load
-    if m is None and (c["type"] in LOAD_TYPES or (c["type"] in ARRIVAL_TYPES and _load_is_arrival(base))):
+    if m is None and (c["type"] in LOAD_TYPES or (c["type"] in RATE_TYPES and _load_is_arrival(base))):
         return break_point(c)
     return math.inf
 
@@ -754,6 +807,74 @@ def _factors(model):
     return None
 
 
+def _action(model, target):
+    """What the target asks for with these inputs: keep when every component stays under the warn level there,
+    otherwise a change to the component that breaks first among those that do not, by cutting the demand of an
+    endpoint that drives at least DRIVER_SHARE of it, or by raising its limit."""
+    base, comps = model["baseline"], {c["name"]: c for c in model["components"]}
+    scenario = _scenario_result(model, target)
+    first = min(model["components"], key=lambda c: _rank(c, base))["name"]
+    over = [r["name"] for r in scenario["components"] if r["status"] != "ok"]
+    if not over:
+        return {"first_failure": first, "target_ready": scenario["ready"], "action": "keep", "component": None,
+                "intervention": None}
+    hit = min(over, key=lambda name: _rank(comps[name], base))
+    drivers = comps[hit].get("drivers") or []
+    cut = bool(drivers) and drivers[0].get("share_of_demand", 0) >= DRIVER_SHARE
+    return {"first_failure": first, "target_ready": scenario["ready"], "action": "change", "component": hit,
+            "intervention": f"cut the demand of {drivers[0]['endpoint']}" if cut else "raise the limit"}
+
+
+def _plan_of(entry):
+    return entry["action"], entry["component"], entry["intervention"]
+
+
+def robustness(model, target):
+    """Whether the assumed ranges can change what the target asks for. None without a target or ranges.
+    Works out the action for the stated inputs, every range at its earliest and at its latest break, and each ranged input
+    alone at its low and high (the sensitivity cases). Reports whether the first failure, target_ready or the
+    action changes; the deciding input, the first one that changes the action on its own; and the threshold:
+    the value of that input, between its stated value and the end that changes the action, where it changes."""
+    comps = model["components"]
+    ranged = [(i, key, span) for i, c in enumerate(comps) for key, span in (c.get("ranges") or {}).items()]
+    if target is None or not ranged:
+        return None
+
+    def judge(components):
+        return _action({**model, "components": components}, target)
+
+    def one(i, key, value):
+        return [{**c, key: value} if j == i else c for j, c in enumerate(comps)]
+    cases = [("stated inputs", comps),
+             ("every assumed input at its earliest break", [_variant(c, "low") for c in comps]),
+             ("every assumed input at its latest break", [_variant(c, "high") for c in comps])]
+    cases += [(f"{comps[i]['name']} {key} {span[end]:g}", one(i, key, span[end]))
+              for i, key, span in ranged for end in ("low", "high") if span[end] != comps[i][key]]
+    rows = [{"case": name, **judge(components)} for name, components in cases]
+    stated = rows[0]
+    out = {"cases": rows,
+           "first_failure_changes": len({r["first_failure"] for r in rows}) > 1,
+           "target_ready_changes": len({r["target_ready"] for r in rows}) > 1,
+           "intervention_changes": len({(r["component"], r["intervention"]) for r in rows if r["action"] == "change"}) > 1,
+           "action_changes": len({_plan_of(r) for r in rows}) > 1, "deciding_input": None}
+    for i, key, span in ranged:
+        for end in ("low", "high"):
+            value = span[end]
+            if value == comps[i][key] or _plan_of(judge(one(i, key, value))) == _plan_of(stated):
+                continue
+            same, other = comps[i][key], value  # bisect for where the action stops being the stated one
+            for _ in range(60):
+                middle = (same + other) / 2
+                same, other = (middle, other) if _plan_of(judge(one(i, key, middle))) == _plan_of(stated) \
+                    else (same, middle)
+            out["deciding_input"] = {"component": comps[i]["name"], "input": key, "stated": comps[i][key],
+                                     "threshold": round(other, 6), "unit": INPUT_UNITS.get(key, ""),
+                                     "direction": "above" if value > comps[i][key] else "below",
+                                     "changes_to": judge(one(i, key, value))}
+            return out
+    return out
+
+
 def _sensitivity(model, factors):
     """Break points with one input changed at a time: a ranged input at its low and high, any other input at
     each factor. first_failure is the component that fails first with that one change."""
@@ -787,7 +908,7 @@ def _scenario_result(model, scenario, prices=None):
     rows = []
     for c in model["components"]:
         rate = (_number(_arrival_rate(base) * scenario["load_factor"], "scenario arrival rate")
-                if c["type"] in ARRIVAL_TYPES else None)
+                if c["type"] in RATE_TYPES else None)
         curve = c.get("curve")
         factor = (_power(scenario["load_factor" if curve["by"] == "load" else "data_factor"], curve["exponent"],
                          f"curve factor for '{c['name']}'") if curve else 1)
@@ -810,7 +931,10 @@ def _scenario_result(model, scenario, prices=None):
                      "evidence": c.get("evidence", []), "basis": c.get("basis"),
                      "verify_with": c.get("verify_with"),
                      **({"top_driver": c["drivers"][0], "drivers": c["drivers"]} if c.get("drivers") else {}),
-                     **({"latency": queueing(c, u)} if c.get("queueing") else {})})
+                     **({"latency": queueing(c, u)} if c.get("queueing") else {}),
+                     **({"cpu_ms": c["cpu_ms"], "cpu_basis": c.get("basis") or "unknown",
+                         "cpu_source": c.get("cpu_source"), "quota_status": c.get("quota_status", "configured")}
+                        if c["type"] == "cpu" else {})})
     return {**scenario, "load": load, "load_unit": base["load_unit"], "data_gb": data,
             "components": rows, "failed_components": [c["name"] for c in rows if c["status"] == "fail"],
             "covered": all(c["utilization"] < 1 for c in rows),
@@ -1031,6 +1155,17 @@ def analyze(model, plan=None, prices=None):
     if unverified:
         warnings.append(f"Concurrency {', '.join(unverified)}: hold time basis is not measured and no verify_with "
                         "names the measurement that would confirm it.")
+    cpus = [c for c in model["components"] if c["type"] == "cpu"]
+    untimed = [f"'{c['name']}'" for c in cpus if c.get("basis") != "measured"]
+    if untimed:
+        warnings.append(f"CPU {', '.join(untimed)}: CPU time per request is not measured (no CPU telemetry); "
+                        "the break point moves with it. Measure CPU seconds per request on the running service "
+                        "(container CPU usage over requests served) and record it with basis measured and cpu_source.")
+    unquoted = [f"'{c['name']}' ({c.get('quota_status', 'configured')})" for c in cpus
+                if c.get("quota_status", "configured") != "verified"]
+    if unquoted:
+        warnings.append(f"CPU quota not verified live for {', '.join(unquoted)}: the limit is the repository's "
+                        "configuration or an assumption, not what is deployed.")
     curved = [f"'{c['name']}'" for c in model["components"] if c.get("curve")]
     if curved:
         warnings.append(f"Curve on {', '.join(curved)}: multipliers assume load and data grow together; "
@@ -1052,6 +1187,9 @@ def analyze(model, plan=None, prices=None):
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
     result["target_ready"] = result["target"]["ready"] if target else None
+    robust = robustness(model, target)
+    if robust:
+        result["robustness"] = robust
     queued = [c for c in model["components"] if c.get("queueing")]
     if queued:
         result["latency_by_utilization"] = {c["name"]: {f"{u:.0%}": queueing(c, u)["p95_latency_multiplier"]
@@ -1094,7 +1232,7 @@ def _fmt_failure(f):
 def _render_scenarios(result):
     base = result["baseline"]
     units = {"throughput": base["load_unit"], "concurrency": "arrivals/s", "storage": "GB",
-             "memory": "arrivals/s", "cache": base["load_unit"]}
+             "memory": "arrivals/s", "cache": base["load_unit"], "cpu": "arrivals/s"}
     out = [f"# Capacity: {result['name']}", "",
            f"Baseline: {base['load']:g} {base['load_unit']}" +
            (f", {base['data_gb']:g} GB data" if "data_gb" in base else "") +
