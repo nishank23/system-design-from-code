@@ -69,8 +69,8 @@ class SpeedTests(unittest.TestCase):
         self.assertIn('{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z"', skill)
 
     def test_stage_1_runs_the_scan_first_and_treats_it_as_candidates(self):
-        skill = (SKILL / "SKILL.md").read_text()
-        stage = skill[skill.index("## 1. Read the code and infrastructure"):skill.index("## 2.")]
+        full = (SKILL / "references" / "full-report.md").read_text()
+        stage = full[full.index("## 1. Read the code and infrastructure"):full.index("## 2.")]
         self.assertLess(stage.index('python3 "<skill>/scripts/scan_repo.py" <target> --out <out>'), stage.index("infra-review.md"))
         self.assertIn("places to look, not findings", stage)
         self.assertIn("read the code around each one and decide", stage)
@@ -82,9 +82,11 @@ class SpeedTests(unittest.TestCase):
         self.assertIn("--mode card", skill)
         self.assertIn("Every rule on evidence, provenance and ranges still applies", skill)
         self.assertIn('python3 "<skill>/scripts/compare_runs.py" <out>', skill)
+        self.assertIn("For the full report, a costed plan or a scaling roadmap, read [full-report.md]", skill)
+        full = text(SKILL / "references" / "full-report.md")
         for heading in ("## 4. Fetch live prices (full report only)", "## Report (full report only)",
                         "## 5. Produce an ordered plan with cost per step (full report only)"):
-            self.assertIn(heading, skill)
+            self.assertIn(heading, full)
         self.assertIn("written only when the user asks for the full report or a costed plan", reporting)
         self.assertIn("an offer of the full report", reporting)
 
@@ -192,8 +194,11 @@ class PathTests(unittest.TestCase):
                     for name in re.findall(r"(?<![\w/>.])(model|capacity|plan|prices|next)\.json", command):
                         self.fail(f"{name}.json without <out>/ in {command}")
         skill = (SKILL / "SKILL.md").read_text()
-        for artifact in ("<out>/model.json", "<out>/capacity.json", "<out>/plan.json", "<out>/prices.json"):
+        for artifact in ("<out>/model.json", "<out>/capacity.json", "<out>/next.json"):
             self.assertIn(artifact, skill)
+        full = (SKILL / "references" / "full-report.md").read_text()
+        for artifact in ("<out>/model.json", "<out>/capacity.json", "<out>/plan.json", "<out>/prices.json"):
+            self.assertIn(artifact, full)
 
 
 class FastPathTests(unittest.TestCase):
@@ -201,7 +206,9 @@ class FastPathTests(unittest.TestCase):
 
     def section(self):
         skill = (SKILL / "SKILL.md").read_text()
-        return skill[skill.index("### Default card fast-path"):skill.index("Stages 4 and 5")]
+        start = skill.index("### Default card fast-path")
+        end = re.search(r"\n## (?!Decision:)", skill[start:])  # the card template's heading is not a section
+        return skill[start:start + end.start() if end else len(skill)]
 
     def test_example_model_passes_the_calculator_and_the_limit_check(self):
         section = self.section()
@@ -227,7 +234,7 @@ class FastPathTests(unittest.TestCase):
 
     def test_default_run_starts_from_the_bootstrap_and_the_draft(self):
         section = " ".join(self.section().split())
-        self.assertIn('python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap', section)
+        self.assertIn('python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap --brief', section)
         self.assertIn("--emit-card <out>/decision.draft.md > <out>/capacity.json", section)
         self.assertIn("Replace only the `<fill: ...>` fields", section)
         self.assertIn("--plan <out>/next.json", section)

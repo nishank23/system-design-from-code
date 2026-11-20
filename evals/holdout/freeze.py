@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "harness"))
-from scale_agents import evidence, runner, scoring  # noqa: E402
+from scale_agents import evidence, runner, sandbox, scoring  # noqa: E402
 
 CASES = ("cpu-saturation", "connection-pool", "queues", "workload-mix", "sparse-telemetry")
 MODELS = {"antigravity": "gemini-3.8-flash-low"}
@@ -22,9 +22,21 @@ REPEATS = 2
 # through ".." in run 1. The token threshold is soft (it stops scheduling new calls once passed): run 1 showed
 # 150,000 to 410,000 tokens per card run, so 200,000 per case cancelled every second pair.
 LIMITS = {"max_calls": 2 * REPEATS, "max_seconds": 7200, "max_tokens": 2_000_000, "call_timeout": 900, "concurrency": 1}
-SUPERSEDES = {"sha256": "0f54311443dc1ebd26eafa938d7a835aa2cd13ce5c244951053e261b6fe82c7d",
-              "why": "run 1 produced no valid pair: concurrent trials let the without-skill arm read the skill, and "
-                     "the soft token threshold cancelled every second pair; see evals/holdout/results/run-1.md"}
+SUPERSEDES = {"sha256": "2c3499ed1e6dfb4de958a27538e8bb75d6467c628423c7e2544622c104ba45de",
+              "why": "run 2 produced no valid pair: Antigravity's sandbox confines file tools but not shell reads, "
+                     "so the without-skill agent read the home folder, /tmp and /var/folders, in half the pairs a "
+                     "copy of the skill; see evals/holdout/results/run-2.md",
+              "earlier": {"sha256": "0f54311443dc1ebd26eafa938d7a835aa2cd13ce5c244951053e261b6fe82c7d",
+                          "why": "run 1: concurrent trials let the without-skill arm read the skill, and the soft "
+                                 "token threshold cancelled every second pair; see evals/holdout/results/run-1.md"}}
+# Every trial runs in a container that mounts only its workspace (the skill only in the with-skill arm) and the
+# agent CLI's credentials read-only. The image is the base sandbox plus a Linux Antigravity CLI.
+SANDBOX = {"kind": "docker", "image": "sdfc-sandbox-antigravity:1", "base_image": sandbox.IMAGE,
+           "base_dockerfile_sha256": evidence.digest((sandbox.DOCKERFILE_DIR / "Dockerfile").read_bytes()),
+           "dockerfile_sha256": evidence.digest((sandbox.DOCKERFILE_DIR / "antigravity/Dockerfile").read_bytes()),
+           # The keyring login of runs 1 and 2 cannot reach a container: agy signs in with a Gemini API key.
+           "sign_in": "GEMINI_API_KEY, with per-run settings modelProvider gemini",
+           "requires": "isolation verified_by_container in preflight, and the agy CLI on PATH in the image"}
 GATE = {
     "min_valid_pairs": 8, "min_net_wins": 3, "min_mean_score_gain": 0.15, "max_token_ratio": 2.0,
     "rule": ("Require decision cards on capacity-sensitive pull requests only if, over the valid pairs of all five "
@@ -50,7 +62,7 @@ def frozen():
             "rubrics": {"substantive": scoring.SUBSTANTIVE_RUBRIC_VERSION, "card": scoring.CARD_RUBRIC_VERSION,
                         "harness": scoring.RUBRIC_VERSION},
             "primary_metric": "deterministic substantive score (condition-blind)", "gate": GATE,
-            "supersedes": SUPERSEDES}
+            "sandbox": SANDBOX, "supersedes": SUPERSEDES, "version": 3}
     return {**body, "sha256": evidence.digest(json.dumps(body, sort_keys=True).encode())}
 
 

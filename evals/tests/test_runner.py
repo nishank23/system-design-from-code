@@ -1016,7 +1016,13 @@ CARD_MODEL = {
                     "per_request": 1, "hold_ms": 75, "limit": 40, "limit_basis": "assumed",
                     "limit_source": "assumed 4 instances x 10", "basis": "assumed",
                     "verify_with": "pool wait time from the running service",
-                    "evidence": [{"cite": "app/db.py:9", "quote": 'max_size=int(os.environ.get("DB_POOL_SIZE", "5"))'}]}]}
+                    "evidence": [{"cite": "app/db.py:9", "quote": 'max_size=int(os.environ.get("DB_POOL_SIZE", "5"))'}]},
+                   # The service's Cloud Run CPU limit: every process with a CPU limit gets a cpu component.
+                   {"name": "service CPU", "label": "app server CPU", "type": "cpu", "limit": 1, "cpu_ms": 0.4,
+                    "ranges": {"cpu_ms": {"low": 0.2, "high": 0.5}}, "basis": "assumed", "limit_basis": "evidence",
+                    "limit_factors": [1], "verify_with": "container CPU seconds per request at peak",
+                    "evidence": [{"cite": "infra/modules/service/main.tf:23",
+                                  "quote": 'limits = { cpu = "1", memory = "512Mi" }'}]}]}
 CARD = """## Decision: add capacity
 - **Why:** database connection pool breaks first at 533.3 rps; the target is 1200 rps. Its limit of 40 is assumed.
 - **Change:** three more Cloud Run instances, each with its own 10-connection pool

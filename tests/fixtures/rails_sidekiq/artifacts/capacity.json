@@ -36,6 +36,11 @@
           "break_multiplier": 25.0,
           "safe_multiplier": 17.5,
           "break_arrival_rate": 100.0,
+          "break_range": {
+            "low": 50.0,
+            "value": 100.0,
+            "high": 200.0
+          },
           "evidence": [
             {
               "cite": "config/puma.rb:2",
@@ -67,6 +72,11 @@
           "break_multiplier": 10.0,
           "safe_multiplier": 7.0,
           "break_arrival_rate": 40.0,
+          "break_range": {
+            "low": 20.0,
+            "value": 40.0,
+            "high": 80.0
+          },
           "evidence": [
             {
               "cite": "config/sidekiq.yml:1",
@@ -98,6 +108,11 @@
           "break_multiplier": 125.0,
           "safe_multiplier": 87.5,
           "break_arrival_rate": 500.0,
+          "break_range": {
+            "low": 250.0,
+            "value": 500.0,
+            "high": 1000.0
+          },
           "evidence": [
             {
               "cite": "config/database.yml:3",
@@ -139,6 +154,11 @@
           "break_multiplier": 25.0,
           "safe_multiplier": 17.5,
           "break_arrival_rate": 100.0,
+          "break_range": {
+            "low": 50.0,
+            "value": 100.0,
+            "high": 200.0
+          },
           "evidence": [
             {
               "cite": "config/puma.rb:2",
@@ -170,6 +190,11 @@
           "break_multiplier": 10.0,
           "safe_multiplier": 7.0,
           "break_arrival_rate": 40.0,
+          "break_range": {
+            "low": 20.0,
+            "value": 40.0,
+            "high": 80.0
+          },
           "evidence": [
             {
               "cite": "config/sidekiq.yml:1",
@@ -201,6 +226,11 @@
           "break_multiplier": 125.0,
           "safe_multiplier": 87.5,
           "break_arrival_rate": 500.0,
+          "break_range": {
+            "low": 250.0,
+            "value": 500.0,
+            "high": 1000.0
+          },
           "evidence": [
             {
               "cite": "config/database.yml:3",
@@ -244,6 +274,11 @@
           "break_multiplier": 25.0,
           "safe_multiplier": 17.5,
           "break_arrival_rate": 100.0,
+          "break_range": {
+            "low": 50.0,
+            "value": 100.0,
+            "high": 200.0
+          },
           "evidence": [
             {
               "cite": "config/puma.rb:2",
@@ -275,6 +310,11 @@
           "break_multiplier": 10.0,
           "safe_multiplier": 7.0,
           "break_arrival_rate": 40.0,
+          "break_range": {
+            "low": 20.0,
+            "value": 40.0,
+            "high": 80.0
+          },
           "evidence": [
             {
               "cite": "config/sidekiq.yml:1",
@@ -306,6 +346,11 @@
           "break_multiplier": 125.0,
           "safe_multiplier": 87.5,
           "break_arrival_rate": 500.0,
+          "break_range": {
+            "low": 250.0,
+            "value": 500.0,
+            "high": 1000.0
+          },
           "evidence": [
             {
               "cite": "config/database.yml:3",
@@ -335,6 +380,33 @@
     "break_load": 40.0,
     "break_load_unit": "rps",
     "multiplier_basis": "assumed baseline",
+    "break_load_range": {
+      "low": 20.0,
+      "value": 40.0,
+      "high": 80.0
+    },
+    "assumed_inputs": [
+      "hold_ms",
+      "per_request"
+    ],
+    "possible_first_failures": [
+      {
+        "component": "sidekiq job threads",
+        "break_load": {
+          "low": 20.0,
+          "value": 40.0,
+          "high": 80.0
+        }
+      },
+      {
+        "component": "puma request threads",
+        "break_load": {
+          "low": 50.0,
+          "value": 100.0,
+          "high": 200.0
+        }
+      }
+    ],
     "status": "modeled linear break point"
   },
   "warnings": [

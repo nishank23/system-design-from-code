@@ -275,7 +275,9 @@ class ArtifactChecks(unittest.TestCase):
         self.model["components"].append({"name": "pool", "type": "concurrency", "per_request": 1, "hold_ms": 50,
                                          "limit": 100, "limit_source": "test", "limit_basis": "assumed",
                                          "evidence": [{"cite": "app.py:1", "quote": "def handler():"}],
-                                         "basis": "theoretical"})
+                                         "basis": "theoretical",
+                                         "ranges": {"hold_ms": {"low": 25, "high": 100},
+                                                    "per_request": {"low": 1, "high": 1}}})
         self.assertFails("no verify_with load test")
         self.model["components"][-1]["verify_with"] = "k6 ramp to 100 concurrent requests"
         self.assertEqual(self.ws.run()[0], 0)

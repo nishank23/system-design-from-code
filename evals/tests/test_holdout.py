@@ -44,6 +44,9 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(FROZEN["models"], {"antigravity": "gemini-3.8-flash-low"})
         self.assertEqual(FROZEN["budget"]["paid_calls"], 20)
         self.assertEqual(FROZEN["limits_per_case"]["concurrency"], 1)  # one trial alive at a time (run 1)
+        # Every trial in its own container (run 2: shell reads escaped Antigravity's sandbox).
+        self.assertEqual((FROZEN["version"], FROZEN["sandbox"]["kind"]), (3, "docker"))
+        self.assertEqual(FROZEN["supersedes"]["sha256"][:8], "2c3499ed")
         self.assertEqual(FROZEN["rubrics"]["substantive"], scoring.SUBSTANTIVE_RUBRIC_VERSION)
         for key in ("min_valid_pairs", "min_net_wins", "min_mean_score_gain", "max_token_ratio", "rule"):
             self.assertIn(key, FROZEN["gate"])
@@ -261,6 +264,8 @@ class HoldoutPipelineTests(RunnerTestCase):
         self.assertEqual(summary["gate"]["decision"], "no decision: the pre-registration was not followed")
         self.assertIn("cases not run: connection-pool, queues, sparse-telemetry, workload-mix",
                       summary["pre_registration_drift"])
+        self.assertIn("cpu-saturation: sandbox none is not the pre-registered docker sdfc-sandbox-antigravity:1",
+                      summary["pre_registration_drift"])
         drifted = reports.holdout({"cpu-saturation": campaign.root}, FROZEN)
         self.assertTrue(any("models {'antigravity': None} are not the pre-registered" in d
                             for d in drifted["pre_registration_drift"]))
@@ -283,3 +288,81 @@ class GateTests(unittest.TestCase):
         self.assertEqual((gate["min_valid_pairs"], gate["min_net_wins"], gate["min_mean_score_gain"],
                           gate["max_token_ratio"]), (8, 3, 0.15, 2.0))
         self.assertIn("Otherwise do not require them", gate["rule"])
+
+
+def _component(name, label, hold, low, high, cite, quote):
+    return {"name": name, "label": label, "type": "concurrency", "limit": 10, "per_request": 1, "hold_ms": hold,
+            "basis": "assumed", "ranges": {"hold_ms": {"low": low, "high": high}}, "limit_basis": "assumed",
+            "limit_source": "assumed", "verify_with": "request or job time", "evidence": [{"cite": cite, "quote": quote}]}
+
+
+# The shape of both skilled sparse-telemetry models in held-out run 2: an assumed baseline, ranges on every hold
+# time, and the background workers failing at the 10x target across the whole range, so nothing flipped.
+RUN_2_SPARSE = {
+    "name": "bookings", "target": "10x",
+    "baseline": {"load": 5, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second", "status": "assumed",
+                 "source": "scenario: 5 bookings per second at peak"},
+    "components": [
+        _component("puma worker threads", "web request threads", 50, 25, 100, "config/puma.rb:2",
+                   'threads_count = ENV.fetch("RAILS_MAX_THREADS") { 5 }'),
+        _component("sidekiq concurrency", "background job threads", 500, 200, 1000, "config/sidekiq.yml:1",
+                   ":concurrency: 10"),
+        _component("db pool", "database connection pool", 20, 10, 40, "config/database.yml:3",
+                   'pool: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>')]}
+
+
+class SparseTelemetryDraftTests(unittest.TestCase):
+    def test_the_sparse_telemetry_scenario_drafts_measure_first(self):
+        sys.path.insert(0, str(ROOT / "system-design-from-code/scripts"))
+        import check_artifacts
+        result = capacity_calc.analyze(RUN_2_SPARSE)
+        self.assertFalse(result["robustness"]["action_changes"])  # the ranges alone never forced it
+        self.assertEqual(result["first_failure"]["component"], "sidekiq concurrency")
+        repo = HOLDOUT / "sparse-telemetry" / "repo"
+        self.assertEqual(check_artifacts.telemetry_in(repo), [])
+        draft = check_artifacts.card_draft(RUN_2_SPARSE, result, repo=repo)
+        self.assertTrue(draft.startswith("## Decision: measure first\n"), draft)
+        self.assertIn("instrument request count and duration per route", draft)
+        key = json.loads((HOLDOUT / "sparse-telemetry" / "answer.json").read_text())
+        self.assertEqual(key["deterministic"]["measure_first"], "required")
+
+
+class WorkloadMixDraftTests(unittest.TestCase):
+    """Both skilled workload-mix runs in held-out run 2 drafted measure first with every input measured: the pool's
+    268.5 rps break sat below the 300 rps baseline (the new mix at today's peak), and the rule for a break at or
+    below today's load fired; the run with an assumed baseline also counted no telemetry, missing the repository's
+    metrics export. The reference model, with the citation a run reads from src/db.js, must draft the key's fix."""
+
+    def model(self, **baseline):
+        model = json.loads((HOLDOUT / "workload-mix" / "reference-model.json").read_text())
+        model["baseline"].update(baseline)
+        model["components"][0]["evidence"] = [{"cite": "src/db.js:4", "quote": (
+            "module.exports = new Pool({ connectionString: process.env.DATABASE_URL, max: 16 });")}]
+        return model
+
+    def test_the_reference_model_drafts_change_the_code(self):
+        sys.path.insert(0, str(ROOT / "system-design-from-code/scripts"))
+        import check_artifacts
+        repo = HOLDOUT / "workload-mix" / "repo"
+        key = json.loads((HOLDOUT / "workload-mix" / "answer.json").read_text())
+        self.assertEqual(key["deterministic"]["measure_first"], "not_required")
+        for baseline in ({}, {"status": "assumed", "source": "scenario: 300 requests per second at peak"}):
+            with self.subTest(baseline=baseline.get("status", "measured")):
+                model = self.model(**baseline)
+                result = capacity_calc.analyze(json.loads(json.dumps(model)))
+                self.assertIsNone(result.get("robustness"))
+                self.assertFalse(result["target_ready"])
+                self.assertEqual(round(result["first_failure"]["break_load"], 1), key["deterministic"]["break_load"]["value"])
+                draft = check_artifacts.card_draft(model, result, repo=repo)
+                self.assertTrue(draft.startswith("## Decision: change the code\n"), draft)
+                self.assertIn("GET /reports/sales holds 91% of its demand.", draft)
+                card = draft.replace(
+                    "<fill: `path:line` of the code behind GET /reports/sales and what the change does to its demand>",
+                    "`src/server.js:13` read the sales report from a daily rollup table instead of scanning orders"
+                ).replace("<fill: one measurement, how to get it, and the result that would reverse this decision>",
+                          "pool checkout time of GET /reports/sales from ops/endpoint-metrics.json over the peak hour; "
+                          "below 60 ms the pool holds").replace(
+                    "<fill: the label and break point capacity_calc.py prints for the change written as a one-step "
+                    "plan in next.json>", "database connection limit at 1678 rps")
+                failures, _ = check_artifacts.check_card(repo, repo / ".scale-plan", model, card, [result], False)
+                self.assertEqual(failures, [])

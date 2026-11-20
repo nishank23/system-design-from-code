@@ -122,7 +122,7 @@ An agent can write a confident answer that is wrong. Nine small scripts, all sta
 
 | Script | What it does |
 |---|---|
-| `scan_repo.py` | Lists the lines that look like capacity settings, so the agent knows where to start reading. It proposes; the agent still reads the code and decides. With `--bootstrap` it also writes the starter `run.json`, `deployment.json` and `infra-coverage.json`. |
+| `scan_repo.py` | Lists the lines that look like capacity settings, so the agent knows where to start reading. It proposes; the agent still reads the code and decides. With `--bootstrap` it also writes the starter `run.json`, `deployment.json` and `infra-coverage.json`; `--brief` prints one line per candidate line instead of JSON, without timeouts (the default card run uses it). |
 | `stage.py` | Writes the UTC start and end of each stage into `run.json`, so durations come from the clock and not from memory |
 | `capacity_calc.py` | Does all the arithmetic, so no number is worked out in the agent's head. With `--emit-card` it drafts the decision card: everything the numbers decide is filled in, and the agent writes only the change, the check and the next limit. |
 | `ingest_metrics.py` | Turns a metrics export into a measured peak and average. It refuses an export shorter than 24 hours as a peak. |

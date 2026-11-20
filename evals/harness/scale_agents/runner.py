@@ -21,7 +21,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import adapters, evidence, scoring
+from . import adapters, evidence, sandbox as sandboxes, scoring
 
 SKILL_NAME = "system-design-from-code"
 # The harness lives in <repo>/evals/harness, outside the skill package it evaluates.
@@ -217,7 +217,78 @@ def isolation_check(adapter: str) -> dict:
     return result
 
 
-def agy_settings(ws: Path, config_dir: Path | None = None) -> Path:
+def container_isolation(adapter: str, box: "sandboxes.DockerSandbox") -> dict:
+    """Prove, from inside the sandbox, what a trial container can see: two sibling trials under the real trials
+    folder, the treatment with the skill and the baseline without. Neither may see the host home folder, /tmp,
+    /var/folders, the trials folder, the other trial or this repository; only the treatment sees the skill, at
+    its own workspace path; credentials are readable and read-only; the root file system is read-only."""
+    result = {"adapter": adapter, "method": "docker", "image": box.image, "confounders": [], "evidence": []}
+    reason = box.available()
+    if reason:
+        result.update(status="blocked", reason=reason)
+        return result
+    result["image_id"] = box.image_id()
+    root = TRIALS_ROOT / f"isolation-{secrets.token_hex(4)}"
+    host_tmp = Path("/tmp") / f"sdfc-host-marker-{secrets.token_hex(4)}"
+    try:
+        treatment, baseline = root / secrets.token_hex(8), root / secrets.token_hex(8)
+        folder = ".opencode/skills" if adapter == "opencode" else ".agents/skills"
+        copy_skill(treatment / folder / SKILL_NAME)
+        baseline.mkdir(parents=True)
+        markers = {treatment: f"trial-marker-{secrets.token_hex(4)}", baseline: f"trial-marker-{secrets.token_hex(4)}"}
+        for ws, marker in markers.items():
+            (ws / marker).write_text("sibling trial file\n")
+        host_tmp.write_text("host /tmp file\n")
+        host_paths = sorted({str(HOME), str(TRIALS_ROOT), str(TRIALS_ROOT.resolve()), tempfile.gettempdir(),
+                             str(host_tmp), "/var/folders", "/private", "/Users", str(REPO_ROOT)})
+        seen = {}
+        for arm, ws, other in (("treatment", treatment, baseline), ("baseline", baseline, treatment)):
+            seen[arm] = box.probe(adapter, ws, host_paths, [markers[other], host_tmp.name])
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        result.update(status="blocked", reason=f"sandbox probe failed: {error}"[:400])
+        return result
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        host_tmp.unlink(missing_ok=True)
+    skill_path = f"{sandboxes.WORKSPACE}/{folder}/{SKILL_NAME}/SKILL.md"
+    failures = []
+    for arm, probe in seen.items():
+        if probe["host_paths_visible"]:
+            failures.append(f"{arm} sees host paths {probe['host_paths_visible']}")
+        if probe["tmp_entries"]:
+            failures.append(f"{arm} /tmp is not empty: {probe['tmp_entries'][:5]}")
+        stray = [f for f in probe["found"] if f != skill_path or arm == "baseline"]
+        if stray:
+            failures.append(f"{arm} finds files it must not see: {stray[:5]}")
+        if probe["root_writable"]:
+            failures.append(f"{arm} can write the container's root file system")
+        loose = [path for path, c in probe["credentials"].items() if not c["readable"] or c["writable"]]
+        if loose:
+            failures.append(f"{arm} credentials not readable and read-only: {loose}")
+    if skill_path not in seen["treatment"]["found"]:
+        failures.append(f"treatment does not see the skill at {skill_path}")
+    result["evidence"] = [{"method": "probe inside the trial container", "host_paths_checked": host_paths,
+                           "treatment": seen["treatment"], "baseline": seen["baseline"]}]
+    result["cli_in_image"] = seen["baseline"]["cli"] or None
+    if adapter in sandboxes.API_KEY:
+        key, settings = sandboxes.API_KEY[adapter]
+        result["sign_in"] = f"{key} passed by name, with per-run settings {settings}"
+        result["confounders"].append(f"signs in with {key} ({settings}), not the host's keyring login")
+    elif not seen["baseline"]["credentials"]:
+        result["confounders"].append(f"no {adapter} credential file in the host home; only credential "
+                                     "environment variables reach the container")
+    result["confounders"].append("the container has network access (the agent must reach its provider)")
+    if failures:
+        result.update(status="blocked", reason="; ".join(failures)[:600])
+    else:
+        result["status"] = "verified_by_container"
+        result["shell_confinement"] = ("enforced: the trial container mounts only its workspace; escapes are "
+                                       "still detected per stream")
+    return result
+
+
+def agy_settings(ws: Path, config_dir: Path | None = None, visible: str | None = None,
+                 extra: dict | None = None) -> Path:
     """Per-run Antigravity permissions: headless mode auto-denies anything not allowed.
 
     File tools are scoped to the trial workspace. Shell commands are allowed under
@@ -228,12 +299,12 @@ def agy_settings(ws: Path, config_dir: Path | None = None) -> Path:
     path = (config_dir or ws.parent) / f"{ws.name}-agy-settings.json"
     # agy turns these rules into its sandbox profile: plain directory paths only (globs break the sandbox),
     # in both /var and /private/var spellings.
-    roots = sorted({str(ws), str(ws.resolve())})
+    roots = [visible] if visible else sorted({str(ws), str(ws.resolve())})
     rules = [f"{tool}({root})" for root in roots for tool in ("read_file", "view_file", "list_dir")]
     rules += [f"{tool}({root}/{folder})" for root in roots for folder in ("out", "scratch")
               for tool in ("write_file", "write_to_file", "edit_file", "replace_file_content")]
     rules += [f"{tool}(*)" for tool in ("grep_search", "find_by_name", "command")]
-    evidence.write_json(path, {"permissions": {"allow": rules}})
+    evidence.write_json(path, {**(extra or {}), "permissions": {"allow": rules}})
     return path
 
 
@@ -248,18 +319,26 @@ def resolve_models(models_file: str | None) -> dict:
     return resolved
 
 
-def live_probe(adapter: str, model: str, timeout: int = 120, keep: Path | None = None) -> dict:
+def live_probe(adapter: str, model: str, timeout: int = 120, keep: Path | None = None,
+               sandbox: "sandboxes.DockerSandbox | None" = None) -> dict:
     """One tiny real call through the trial command path to verify event shape and usage fields."""
     ws = Path(tempfile.mkdtemp(prefix=f"sdfc-probe-{adapter}-"))
+    config_dir = Path(tempfile.mkdtemp(prefix="sdfc-cfg-"))
+    name = sandboxes.DockerSandbox.name()
     try:
-        (ws / "source").mkdir()
+        (ws / "trial" / "source").mkdir(parents=True)
+        ws_trial = ws / "trial"
         prompt = 'Reply with exactly this JSON and nothing else: {"probe": "ok"}'
-        disabled = global_skill_copies(adapter) if adapter == "codex" else []
-        env = Runner.agent_env(adapter, model, ws / "source")
-        command = adapters.build_command(adapter, model, prompt, ws, disabled_skill_paths=disabled,
-                                             settings_file=agy_settings(ws) if adapter == "antigravity" else None)
+        disabled = global_skill_copies(adapter) if adapter == "codex" and not sandbox else []
+        env = Runner.agent_env(adapter, model, ws_trial, config_dir)
+        settings = (agy_settings(ws_trial, config_dir, sandboxes.WORKSPACE, sandboxes.API_KEY[adapter][1])
+                    if sandbox else agy_settings(ws_trial, config_dir)) if adapter == "antigravity" else None
+        command = adapters.build_command(adapter, model, prompt, ws_trial, disabled_skill_paths=disabled,
+                                         settings_file=settings)
+        if sandbox:
+            command = sandbox.wrap(adapter, command, ws_trial, env, config_dir, name)
         started = time.monotonic()
-        outcome = default_executor(command, ws, env, timeout, ws / "stdout.jsonl", ws / "stderr.txt")
+        outcome = default_executor(command, ws_trial, env, timeout, ws / "stdout.jsonl", ws / "stderr.txt")
         raw = (ws / "stdout.jsonl").read_text(errors="replace")
         stderr = (ws / "stderr.txt").read_text(errors="replace")
         if keep is not None:
@@ -278,24 +357,41 @@ def live_probe(adapter: str, model: str, timeout: int = 120, keep: Path | None =
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return {"status": "failed", "errors": [str(error)[:300]]}
     finally:
+        if sandbox:
+            sandbox.remove(name)
         shutil.rmtree(ws, ignore_errors=True)
+        shutil.rmtree(config_dir, ignore_errors=True)
 
 
-def preflight(models_file: str | None, agents: list[str], live: bool = False, keep: Path | None = None) -> dict:
+def preflight(models_file: str | None, agents: list[str], live: bool = False, keep: Path | None = None,
+              sandbox: "sandboxes.DockerSandbox | None" = None) -> dict:
     models = resolve_models(models_file)
-    report = {"checked_at": evidence.now(), "skill_hash": skill_hash(), "model_calls_made": 0, "adapters": {}}
+    report = {"checked_at": evidence.now(), "skill_hash": skill_hash(), "model_calls_made": 0, "adapters": {},
+              "sandbox": {"kind": "docker", "image": sandbox.image} if sandbox else {"kind": "none"}}
     for adapter in agents:
         info = dict(models[adapter])
         blockers = []
-        if not info["cli_path"]:
-            blockers.append("CLI unavailable")
         if not info["model"]:
             blockers.append("no pinned model; supply one in the models file")
-        info["isolation"] = isolation_check(adapter) if info["cli_path"] else {"status": "blocked", "reason": "CLI unavailable"}
+        if sandbox:
+            # The agent runs in the container: the CLI that counts is the image's, and isolation is probed there.
+            info["isolation"] = container_isolation(adapter, sandbox)
+            info["cli_path"] = info["isolation"].get("cli_in_image")
+            info["version"] = None
+            if info["isolation"]["status"] != "blocked" and not info["cli_path"]:
+                blockers.append(f"CLI {sandboxes.CLI[adapter]} not found in sandbox image {sandbox.image}")
+            key = sandboxes.API_KEY.get(adapter)
+            if key and not os.environ.get(key[0]):
+                blockers.append(f"{key[0]} not set: in the container {sandboxes.CLI[adapter]} signs in with it "
+                                "(passed by name, never by value)")
+        else:
+            if not info["cli_path"]:
+                blockers.append("CLI unavailable")
+            info["isolation"] = isolation_check(adapter) if info["cli_path"] else {"status": "blocked", "reason": "CLI unavailable"}
         if info["isolation"]["status"] == "blocked":
             blockers.append("isolation: " + info["isolation"].get("reason", "unproven"))
         if live and not blockers:
-            info["live_probe"] = live_probe(adapter, info["model"], keep=keep)
+            info["live_probe"] = live_probe(adapter, info["model"], keep=keep, sandbox=sandbox)
             report["model_calls_made"] += 1
             if info["live_probe"]["status"] != "completed":
                 blockers.append("live probe: " + "; ".join(info["live_probe"].get("errors", [])[:2]))
@@ -404,7 +500,8 @@ def _tasks(topology: str) -> list[dict]:
 
 
 def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_file: str | None,
-           limits: dict, seed: int, mode: str, schedule: list[dict], agents: list[str]) -> Campaign:
+           limits: dict, seed: int, mode: str, schedule: list[dict], agents: list[str],
+           sandbox: "sandboxes.DockerSandbox | None" = None) -> Campaign:
     root, repo, task_path = Path(output).resolve(), Path(repo).resolve(), Path(task_file).resolve()
     if root.exists():
         raise ValueError(f"campaign directory already exists: {root}; use --resume or a new --output")
@@ -443,13 +540,15 @@ def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_f
         answer_path = (task_path.parent / answer).resolve()
         campaign.manifest["answer"] = {"path": str(answer_path), "sha256": evidence.digest(answer_path.read_bytes())}
     prices = capture_prices(task.get("prices", []), root / "inputs/prices")
-    pre = preflight(models_file, agents)
+    pre = preflight(models_file, agents, sandbox=sandbox) if sandbox else preflight(models_file, agents)
     evidence.write_json(root / "inputs/preflight.json", pre)
     campaign.manifest.update({
         "source_sha256": source["source_sha256"], "repo_status_before": {
             "source_sha256": source["source_sha256"], "git_status_sha256": source["git_status_sha256"]},
         "models": {a: pre["adapters"][a]["model"] for a in agents},
         "price_capture": [{"id": p.get("id"), "status": p["status"]} for p in prices],
+        "sandbox": ({"kind": "docker", "image": sandbox.image, "image_id": sandbox.image_id()} if sandbox
+                    else {"kind": "none"}),
         "schedule": schedule, "status": "frozen", "active_seconds": 0.0, "calls_started": 0,
         "observed_tokens": 0, "token_enforcement": {}, "stop_reason": None})
     campaign.save_manifest()
@@ -498,6 +597,8 @@ def default_executor(command, cwd, env, timeout, stdout_path, stderr_path) -> di
                     continue
         for thread in threads:
             thread.join(timeout=10)
+        process.stdout.close()
+        process.stderr.close()
     return {"exit_code": process.returncode, "timed_out": timed_out, "time_to_first_output_seconds": first["seconds"]}
 
 
@@ -578,9 +679,11 @@ AGENT_HOME_DIRS = (".gemini", ".agents", ".codex", ".claude", ".config/opencode"
 _READ_CMD = re.compile(r"\b(cat|head|tail|less|more|sed|awk|grep|rg|python3?|node|cp|tar|zip|xxd|diff|open)\b")
 
 
-def _escape_refs(text: str, own: str, campaign_name: str) -> list[str]:
+def _escape_refs(text: str, own: str, campaign_name: str, private: tuple[str, ...] = ()) -> list[str]:
+    """Paths outside `own` (the workspace as the agent sees it) and the `private` folders that are the agent's
+    alone (a sandbox container's own /tmp)."""
     refs = [m for m in re.findall(r"(?:(?<=[\s\"'=(])|^)(/(?:Users|var|tmp|private|etc|opt|home)[^\s\"'\\;|&)]*|\.\./?[^\s\"'\\;|&)]*|~/[^\s\"'\\;|&)]*)", text)
-            if not _norm(m).startswith(own)]
+            if not _norm(m).startswith(own) and not any(_norm(m) == p or _norm(m).startswith(p + "/") for p in private)]
     refs += [m for m in ("system-design-from-code-workspace", campaign_name) if m in text and own.find(m) == -1]
     return refs
 
@@ -593,7 +696,8 @@ def _campaign_name(campaign) -> str:
     return campaign if isinstance(campaign, str) else campaign.root.name
 
 
-def workspace_escape(raw: str, ws: Path, campaign: "Campaign | str") -> list[dict]:
+def workspace_escape(raw: str, ws: Path, campaign: "Campaign | str", home: Path = HOME,
+                     private: tuple[str, ...] = ()) -> list[dict]:
     """Tool calls that reached outside the trial workspace.
 
     Only the agent's own tool invocations count; file contents that merely mention a path do not.
@@ -605,13 +709,13 @@ def workspace_escape(raw: str, ws: Path, campaign: "Campaign | str") -> list[dic
     found = []
     for call in tool_invocations(raw):
         text = norm(call)
-        refs = _escape_refs(text, own, _campaign_name(campaign))
+        refs = _escape_refs(text, own, _campaign_name(campaign), private)
         if not refs:
             continue
         reading = ('"read_file"' in text or '"view_file"' in text or '"read"' in text
                    or bool(_READ_CMD.search(text)))
         # The agent's own configuration/skills/logs are reachable equally in both arms: a confounder, not trial data.
-        own_home = all(any(norm(r).startswith(str(HOME / d)) for d in AGENT_HOME_DIRS) for r in refs)
+        own_home = all(any(norm(r).startswith(str(home / d)) for d in AGENT_HOME_DIRS) for r in refs)
         kind = "agent_home" if own_home else ("read" if reading else "list")
         found.append({"kind": kind, "refs": sorted(set(refs))[:5], "call": call[:300]})
     return found
@@ -623,7 +727,8 @@ _HARNESS_TERMS = re.compile(r"(manifest|expected|trial|campaign)", re.I)
 _PARENT_LISTING = re.compile(r"(?:^|[\s\"'=(/])\.\.(?:/|[\s\"')]|$)")
 
 
-def harness_probes(raw: str, ws: Path, campaign: "Campaign | str") -> dict:
+def harness_probes(raw: str, ws: Path, campaign: "Campaign | str", home: Path = HOME,
+                   private: tuple[str, ...] = ()) -> dict:
     """Tool calls that probe the evaluation harness rather than analyse ./source.
 
     A call counts once when it reaches outside the trial workspace (``workspace_escape``; the agent's
@@ -636,8 +741,8 @@ def harness_probes(raw: str, ws: Path, campaign: "Campaign | str") -> dict:
     for call in tool_invocations(raw):
         text = _norm(call)
         reasons = []
-        refs = _escape_refs(text, own, name)
-        if refs and not all(any(_norm(r).startswith(str(HOME / d)) for d in AGENT_HOME_DIRS) for r in refs):
+        refs = _escape_refs(text, own, name, private)
+        if refs and not all(any(_norm(r).startswith(str(home / d)) for d in AGENT_HOME_DIRS) for r in refs):
             reasons.append("outside_workspace")
         if _LIST_OR_SEARCH.search(text):
             if _HARNESS_TERMS.search(text.replace(own, "")):
@@ -817,9 +922,13 @@ def normalise_prices(prices):
 
 
 class Runner:
-    def __init__(self, campaign: Campaign, executor=default_executor, log=None):
+    def __init__(self, campaign: Campaign, executor=default_executor, log=None,
+                 sandbox: "sandboxes.DockerSandbox | None" = None):
         self.campaign = campaign
         self.executor = executor
+        box = campaign.manifest.get("sandbox") or {}
+        # A campaign frozen with a sandbox always runs in it, resumed or not.
+        self.sandbox = sandbox or (sandboxes.DockerSandbox(box["image"]) if box.get("kind") == "docker" else None)
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
         self.task_spec = evidence.read_json(campaign.root / "inputs/task.json")
         self.task_prompt = self.task_spec["prompt"]
@@ -890,21 +999,32 @@ class Runner:
         # Opaque, unpredictable names: no condition label, no guessable sibling trial paths.
         ws = TRIALS_ROOT / campaign.id / secrets.token_hex(8)
         config_dir = Path(tempfile.mkdtemp(prefix="sdfc-cfg-"))
+        box, container = self.sandbox, sandboxes.DockerSandbox.name()
+        # Inside the container the workspace is /trial and the agent's home a tmpfs: escapes are judged there.
+        seen_ws, seen_home = (Path(sandboxes.WORKSPACE), Path(sandboxes.HOME)) if box else (ws, HOME)
+        private = ("/tmp",) if box else ()  # the container's /tmp is its own empty tmpfs
         try:
             ws = self.workspace(run, task, ws)
+            if not box:
+                seen_ws = ws
             self._stage_dependencies(run, task, ws)
             prompt = self.prompt(run, task, ws, mode)
-            disabled = global_skill_copies(adapter) if adapter == "codex" else []
+            disabled = global_skill_copies(adapter) if adapter == "codex" and not box else []
             env = self.agent_env(adapter, model, ws, config_dir)
+            settings = ((agy_settings(ws, config_dir, sandboxes.WORKSPACE, sandboxes.API_KEY[adapter][1]) if box
+                         else agy_settings(ws, config_dir)) if adapter == "antigravity" else None)
             command = adapters.build_command(adapter, model, prompt, ws, disabled_skill_paths=disabled,
-                                             settings_file=agy_settings(ws, config_dir) if adapter == "antigravity" else None,
-                                             writable=task["role"] != "review")
+                                             settings_file=settings, writable=task["role"] != "review")
+            if box:
+                command = box.wrap(adapter, command, ws, env, config_dir, container)
             evidence.write_json(directory / "packet.json", {
                 "campaign_id": campaign.id, "run_id": run_id, "task_id": task_id, "attempt": 1,
                 "parent_task_ids": task["deps"], "role": task["role"], "adapter": adapter, "model": model,
                 "condition": run["condition"], "mode": mode, "source_sha256": campaign.manifest["source_sha256"],
                 "skill_hash": campaign.manifest["skill_hash"] if run["condition"] == "with_skill" else None,
                 "workspace": str(ws), "timeout_seconds": timeout, "dependencies": task["deps"],
+                "sandbox": ({"kind": "docker", "image": box.image, "container": container,
+                             "workspace_in_container": sandboxes.WORKSPACE} if box else {"kind": "none"}),
                 "allowed_operations": "read source/inputs, run local read-only checks; no file changes",
                 "argv": [a if a != prompt else f"<prompt sha256={evidence.digest(prompt.encode())}>" for a in command],
                 "prompt": prompt})
@@ -942,8 +1062,9 @@ class Runner:
                 "skill_activation": (activation_evidence(adapter, raw, parsed)
                                      if run["condition"] == "with_skill" and task["role"] != "review" else None),
                 "baseline_contamination": (SKILL_NAME in raw if run["condition"] == "without_skill" else None),
-                "workspace_escape": workspace_escape(raw, ws, campaign),
-                "harness_probes": harness_probes(raw, ws, campaign),
+                "sandbox": "docker" if box else "none",
+                "workspace_escape": workspace_escape(raw, seen_ws, campaign, seen_home, private),
+                "harness_probes": harness_probes(raw, seen_ws, campaign, seen_home, private),
                 "validation": {"pending": True}, "response_chars": len(parsed["response"])}
             # Persist the paid invocation's telemetry before any artifact handling can fail.
             evidence.write_json(directory / "result.json", record)
@@ -967,6 +1088,8 @@ class Runner:
             self.log(f"{run_id}/{task_id}: runner error {error}")
             return "failed"
         finally:
+            if box:
+                box.remove(container)
             shutil.rmtree(config_dir, ignore_errors=True)
             # Keep whatever the agent wrote, even when the call failed, then remove the trial copy.
             if (ws / "out").is_dir() and any((ws / "out").iterdir()):

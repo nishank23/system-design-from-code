@@ -140,13 +140,17 @@ class DecisionTests(CardCase):
         self.assertEqual((code, checks["failures"]), (0, []))  # 200 rps: 40% of the limit at the low end
 
     def test_measure_first_is_allowed_when_the_load_itself_is_assumed(self):
-        guess = lambda m: m["baseline"].update(status="assumed", source="scenario: launch day")  # noqa: E731
-        text = card("measure first", f"{POOL} breaks first at 1000 rps; the target is 2000 rps, from an assumed "
-                    f"20 rps today. {CITE}.", check="peak requests per second from 24 hours of access logs. "
+        def guess(m):
+            m["baseline"].update(status="assumed", source="scenario: launch day")
+            for c in m["components"]:  # a guessed load needs a range on every assumed input
+                c["ranges"] = {"hold_ms": {"low": 35, "high": 45}, "per_request": {"low": 1, "high": 1}}
+        text = card("measure first", f"{POOL} breaks first at 888.9 rps to 1143 rps; the target is 2000 rps, from an "
+                    f"assumed 20 rps today. {CITE}.", check="peak requests per second from 24 hours of access logs. "
                     "Under 10 rps today: keep.")
         code, checks, _ = self.run_card("100x", text, model=guess)
         self.assertEqual((code, checks["failures"]), (0, []))
-        self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x", text)
+        self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x",
+                               text.replace("888.9 rps to 1143 rps", "1000 rps"))
 
     def test_decision_must_be_one_of_the_four(self):
         self.assert_card_fails("decision 'scale up' is not one of: keep, change a setting, add capacity, change the code, measure first",
@@ -831,3 +835,259 @@ class RobustnessTests(CardCase):
     def test_card_limit_still_150_words(self):
         long = MEASURE.replace(CHECK32, INSTRUMENTED + " " + "Read it again each week. " * 20)
         self.assert_card_fails("words; at most 150", 50, long, HOLD, only=False)
+
+
+# ---------------------------------------------------------------- a guessed load and no telemetry
+
+GUESS = {"status": "assumed", "source": "scenario: launch day"}
+GUESS_CHECK = ("instrument request count and duration per route in the app log, then read the peak over 7 days. "
+               "Above 500 rps the pool fails first.")
+
+
+def guessed(m):
+    """The shape a skilled model had in a run that drafted a change: ranges on the assumed hold time, an action
+    that does not flip across them, and a baseline load that is itself a guess. Every assumed input carries a
+    range, as a guessed load requires; uses per request are counted from the code, so their ends are equal."""
+    m["baseline"].update(GUESS)
+    m["components"][0]["ranges"] = {**HOLD_STABLE, "per_request": {"low": 1, "high": 1}}
+    m["components"][1]["ranges"] = {"hold_ms": {"low": 35, "high": 40}, "per_request": {"low": 1, "high": 1}}
+
+
+GUESS_CHANGE = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
+GUESS_MEASURE = card("measure first", f"{POOL} breaks first at 500 rps to 1143 rps; the target is 2000 rps, from an "
+                     f"assumed 20 rps today. {CITE}.", "none", "USD 0.00 per month", check=GUESS_CHECK,
+                     after=f"{POSTGRES} at 1250 rps, not enough for the target")
+
+
+class GuessedLoadTests(CardCase):
+    def test_ranges_alone_do_not_flip_the_action(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        guessed(model)
+        self.assertFalse(capacity_calc.analyze(model)["robustness"]["action_changes"])
+
+    def test_a_concrete_decision_on_a_guessed_load_without_telemetry_fails(self):
+        for decision, text in (("change a setting", GUESS_CHANGE),
+                               ("add capacity", GUESS_CHANGE.replace("change a setting", "add capacity", 1).replace(
+                                   "`app/db.py:6` `pool_size` from `10` to `25`", "a second app host")),
+                               ("keep", KEEP.replace("at 1000 rps; the", "at 500 rps to 1143 rps; the"))):
+            with self.subTest(decision=decision):
+                self.assert_card_fails(f"card 1 decision '{decision}' rests on a guessed load: baseline.status is "
+                                       "assumed and the repository sends no telemetry", "100x" if decision != "keep"
+                                       else "10x", text, model=guessed, only=False)
+
+    def test_measure_first_with_instrumentation_passes(self):
+        code, checks, _ = self.run_card("100x", GUESS_MEASURE, model=guessed)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_telemetry_in_the_repository_lets_a_concrete_decision_stand(self):
+        def with_metrics(repo, out):
+            (repo / "app" / "metrics.py").write_text("from prometheus_client import Counter\n"
+                                                     "REQUESTS = Counter('requests_total', 'requests')\n")
+            card_run("100x", GUESS_CHANGE, model=guessed)(repo, out)
+        code, checks, _ = self.check("docker_postgres", with_metrics, mode="card")
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_a_measured_load_is_unaffected(self):
+        text = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
+        code, checks, _ = self.run_card("100x", text, HOLD_STABLE)
+        self.assertEqual((code, checks["failures"]), (0, []))
+
+    def test_draft_is_measure_first_and_asks_what_to_instrument(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        guessed(model)
+        result = capacity_calc.analyze(model)
+        repo = support.FIXTURES / "docker_postgres" / "repo"
+        for where in (repo, None):
+            with self.subTest(repo=where):
+                draft = check_artifacts.card_draft(model, result, repo=where)
+                self.assertTrue(draft.startswith("## Decision: measure first\n"))
+                self.assertIn("Today's load is assumed and nothing in the repository measures it.", draft)
+                self.assertIn("instrument request count and duration per route", draft)
+                self.assertIn(f"above 500 rps to 1143 rps {POOL} fails at the target", draft)
+        model["baseline"].update(status="user-provided", source="user: 20 rps at peak")
+        self.assertTrue(check_artifacts.card_draft(model, capacity_calc.analyze(model), repo=repo).startswith(
+            "## Decision: change a setting\n"))
+
+    def test_emit_card_finds_the_repository_above_the_run_directory(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            shutil.copytree(support.FIXTURES / "docker_postgres" / "repo", repo)
+            out = repo / ".scale-plan" / "20261119T090000Z"
+            out.mkdir(parents=True)
+            model = support.artifact("docker_postgres", "model.json")
+            model["target"] = "100x"
+            guessed(model)
+            (out / "model.json").write_text(json.dumps(model))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.md")])
+            self.assertTrue((out / "draft.md").read_text().startswith("## Decision: measure first\n"))
+            (repo / "app" / "metrics.py").write_text("import prometheus_client\n")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.md")])
+            self.assertTrue((out / "draft.md").read_text().startswith("## Decision: change a setting\n"))
+
+
+class GuessedRangeTests(unittest.TestCase):
+    """On a guessed load every assumed input carries a range, as in the model that drafted a change in run 2:
+    ranged hold times but per_request with none."""
+
+    def model(self, change=None):
+        model = support.artifact("docker_postgres", "model.json")
+        model["baseline"].update(GUESS)
+        for c in model["components"]:
+            c["ranges"] = {"hold_ms": {"low": 30, "high": 60}}  # hold times ranged; per_request left bare
+        if change:
+            change(model)
+        return model
+
+    def failures(self, model, repo=support.FIXTURES / "docker_postgres" / "repo"):
+        return check_artifacts.check_guessed_ranges(model, repo, None)
+
+    def test_an_assumed_input_without_a_range_fails(self):
+        failures = self.failures(self.model())
+        self.assertEqual(len(failures), 2)
+        self.assertIn(f"component '{POOL_NAME}': per_request is assumed with no low and high", failures[0])
+
+    def test_every_input_ranged_passes_and_a_counted_value_may_be_certain(self):
+        def ranged(m):
+            for c in m["components"]:
+                c["ranges"]["per_request"] = {"low": 1, "high": 1}
+        self.assertEqual(self.failures(self.model(ranged)), [])
+
+    def test_a_guessed_time_with_equal_ends_fails(self):
+        def flat(m):
+            for c in m["components"]:
+                c["ranges"] = {"hold_ms": {"low": 40, "high": 40}, "per_request": {"low": 1, "high": 1}}
+        failures = self.failures(self.model(flat))
+        self.assertEqual(len(failures), 2)
+        self.assertIn("the range of hold_ms has equal ends, which is a single guessed value", failures[0])
+
+    def test_measured_loads_and_repositories_with_telemetry_are_not_held_to_it(self):
+        measured = self.model(lambda m: m["baseline"].update(status="user-provided", source="user: 20 rps"))
+        self.assertEqual(self.failures(measured), [])
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "metrics.py").write_text("import prometheus_client\n")
+            self.assertEqual(self.failures(self.model(), Path(tmp)), [])
+
+
+class GuessedRangeCheckerTests(CardCase):
+    def test_the_full_checker_reports_it(self):
+        def bare(m):
+            guessed(m)
+            for c in m["components"]:
+                c["ranges"].pop("per_request")
+        checks = self.assert_card_fails("per_request is assumed with no low and high", "100x", GUESS_MEASURE,
+                                        model=bare, only=False)
+        self.assertEqual(sum("no low and high" in f for f in checks["failures"]), 2)
+
+
+
+# ---------------------------------------------------------------- a measured mix with one driving endpoint
+
+# The shape of a model that drafted measure first although every input was measured: per-route pool checkout
+# times read from a metrics export, a new mix at today's peak (target 1x), and the report route holding 91% of the
+# pool's demand. The pool (16 connections) breaks at 268.5 rps, below the 300 rps the decision is for.
+MIX_POOL = "database connection pool"
+MIX_DB = "module.exports = new Pool({ connectionString: process.env.DATABASE_URL, max: 16 });"
+MIX_REPORT = 'app.get("/reports/sales", async (req, res) => {'
+
+
+def mix_model(**baseline):
+    return {
+        "name": "store api", "target": "1x",
+        "baseline": {"load": 300, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                     "status": "measured", "source": "ops/route-metrics.json peak; mix from the request", **baseline},
+        "components": [
+            {"name": "pg pool", "label": MIX_POOL, "type": "concurrency", "limit": 16, "basis": "measured",
+             "verify_with": "pool checkout time per route", "evidence": [{"cite": "src/db.js:4", "quote": MIX_DB}]},
+            {"name": "postgres max_connections", "label": "database connection limit", "type": "concurrency",
+             "per_request": 1, "hold_ms": 59.6, "limit": 100, "basis": "measured",
+             "verify_with": "pool checkout time", "evidence": [{"cite": "src/db.js:4", "quote": MIX_DB}]}],
+        "endpoints": [{"name": "GET /orders/:id", "share": 0.7, "components": {"pg pool": {"hold_ms": 8}}},
+                      {"name": "GET /reports/sales", "share": 0.3, "components": {"pg pool": {"hold_ms": 180}}}]}
+
+
+MIX_CODE = card("change the code", f"{MIX_POOL} breaks first at 268.5 rps; the target is 300 rps. GET /reports/sales "
+                "holds 91% of its demand. `src/db.js:4` sets `process.env.DATABASE_URL, max: 16`.",
+                "`src/server.js:3` serve the sales report from a daily rollup table instead of scanning every order",
+                "USD 0.00 per month", check="mean pool checkout time of GET /reports/sales from ops/route-metrics.json "
+                "over the daily peak hour. Below 60 ms the pool holds at 300 rps.",
+                after="database connection limit at 1678 rps")
+
+
+class MeasuredMixTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "db.js").write_text('const { Pool } = require("pg");\n\n// one process\n' + MIX_DB + "\n")
+        (self.repo / "src" / "server.js").write_text('const pool = require("./db");\nconst app = require("express")();\n'
+                                                     + MIX_REPORT + "\n  res.json(await pool.query(\"SELECT 1\"));\n});\n")
+
+    def metrics(self):
+        (self.repo / "ops").mkdir()
+        (self.repo / "ops" / "route-metrics.json").write_text(json.dumps(
+            {"peak_requests_per_second": 300, "routes": {"GET /reports/sales": {"pool_checkout_ms_mean": 180}}}))
+
+    def draft(self, model):
+        return check_artifacts.card_draft(model, capacity_calc.analyze(model), repo=self.repo)
+
+    def test_the_measured_mix_drafts_change_the_code(self):
+        model = mix_model()
+        result = capacity_calc.analyze(model)
+        self.assertEqual((result["first_failure"]["component"], round(result["first_failure"]["break_load"], 1)),
+                         ("pg pool", 268.5))
+        self.assertIsNone(result.get("robustness"))  # measured inputs carry no ranges, so nothing can flip
+        draft = self.draft(model)
+        self.assertTrue(draft.startswith("## Decision: change the code\n"), draft)
+        self.assertIn("GET /reports/sales holds 91% of its demand.", draft)
+        self.assertIn("<fill: `path:line` of the code behind GET /reports/sales", draft)
+
+    def test_a_filled_code_change_passes_and_measure_first_is_not_forced(self):
+        model = mix_model()
+        fresh = [capacity_calc.analyze(json.loads(json.dumps(model)))]
+        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, MIX_CODE, fresh, False)
+        self.assertEqual(failures, [])
+        setting = MIX_CODE.replace("change the code", "change a setting", 1)
+        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, setting, fresh, False)
+        self.assertFalse(any("today's load" in f for f in failures), failures)
+
+    def test_an_assumed_first_failure_below_todays_load_still_measures_first(self):
+        model = mix_model()
+        model["components"][0].update(basis="assumed", ranges={})
+        self.assertTrue(self.draft(model).startswith("## Decision: measure first\n"))
+        fresh = [capacity_calc.analyze(json.loads(json.dumps(model)))]
+        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, MIX_CODE, fresh, False)
+        self.assertTrue(any("at or below today's load" in f for f in failures), failures)
+
+    def test_measured_inputs_cannot_carry_ranges(self):
+        model = mix_model()
+        model["components"][1]["ranges"] = {"hold_ms": {"low": 30, "high": 120}}
+        with self.assertRaisesRegex(ValueError, "ranges needs basis"):
+            capacity_calc.analyze(model)
+
+    def test_a_metrics_export_measures_an_assumed_load(self):
+        model = mix_model(status="assumed", source="request: 300 rps at peak with 30% sales report")
+        self.assertTrue(self.draft(model).startswith("## Decision: measure first\n"))
+        self.metrics()
+        self.assertEqual(check_artifacts.metrics_in(self.repo), ["ops/route-metrics.json"])
+        self.assertEqual(check_artifacts.telemetry_in(self.repo), [])
+        self.assertTrue(self.draft(model).startswith("## Decision: change the code\n"))
+
+    def test_without_a_driving_endpoint_the_draft_raises_the_limit(self):
+        model = mix_model()
+        model["endpoints"] = [  # demand per request: 4.8 + 5.4 + 1.0 ms, so no route holds half of it
+            {"name": "GET /orders/:id", "share": 0.6, "components": {"pg pool": {"hold_ms": 8}}},
+            {"name": "GET /reports/sales", "share": 0.3, "components": {"pg pool": {"hold_ms": 18}}},
+            {"name": "GET /health", "share": 0.1, "components": {"pg pool": {"hold_ms": 10}}}]
+        model["baseline"]["load"] = 1500  # the pool breaks at 1428.6 rps
+        draft = self.draft(model)
+        self.assertTrue(draft.startswith("## Decision: change a setting\n"), draft)

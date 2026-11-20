@@ -36,6 +36,11 @@
           "break_multiplier": 800.0,
           "safe_multiplier": 560.0,
           "break_arrival_rate": 4000.0,
+          "break_range": {
+            "low": 2000.0,
+            "value": 4000.0,
+            "high": 8000.0
+          },
           "evidence": [
             {
               "cite": "functions/index.js:10",
@@ -100,6 +105,11 @@
           "break_multiplier": 800.0,
           "safe_multiplier": 560.0,
           "break_arrival_rate": 4000.0,
+          "break_range": {
+            "low": 2000.0,
+            "value": 4000.0,
+            "high": 8000.0
+          },
           "evidence": [
             {
               "cite": "functions/index.js:10",
@@ -151,6 +161,22 @@
     "break_load": 40.0,
     "break_load_unit": "rps",
     "multiplier_basis": "assumed baseline",
+    "break_load_range": {
+      "low": 40.0,
+      "value": 40.0,
+      "high": 40.0
+    },
+    "assumed_inputs": [],
+    "possible_first_failures": [
+      {
+        "component": "sms provider rate limit",
+        "break_load": {
+          "low": 40.0,
+          "value": 40.0,
+          "high": 40.0
+        }
+      }
+    ],
     "status": "modeled linear break point"
   },
   "warnings": [

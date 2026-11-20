@@ -599,6 +599,10 @@ def holdout(campaigns: dict, frozen: dict) -> dict:
             drift.append(f"{case}: models {used} are not the pre-registered {frozen.get('models')}")
         if case not in (frozen.get("cases") or {}):
             drift.append(f"{case}: not a pre-registered case")
+        want, ran = frozen.get("sandbox"), manifest.get("sandbox") or {"kind": "none"}
+        if want and (ran.get("kind"), ran.get("image")) != (want.get("kind"), want.get("image")):
+            drift.append(f"{case}: sandbox {ran.get('kind')} {ran.get('image') or ''} is not the pre-registered "
+                         f"{want.get('kind')} {want.get('image')}".replace("  ", " "))
         result = comparison(root)
         case_pairs = [p for p in result["pairs"] if p["valid_pair"]]
         runs = {r["run_id"]: r for r in result["runs"]}

@@ -794,6 +794,16 @@ class BadInputTests(ArtifactCase):
         self.assertIn("plan.json is missing", checks["failures"])
         self.assertEqual(checks["computed"]["plan"], {})
 
+    def test_without_a_model_only_the_missing_artifacts_are_reported(self):
+        def remove(repo, out):
+            for name in ("model.json", "capacity.json"):
+                (out / name).unlink()
+            (out / "decision.md").write_text("## Decision: keep\n")
+        checks, _ = self.assert_fails_with("docker_postgres", remove, "model.json is missing", mode="card")
+        self.assertEqual(checks["failures"][:2], ["model.json is missing", "capacity.json is missing"])
+        rest = checks["failures"][2:]  # what does not need the model is still reported in the same pass
+        self.assertEqual(rest, [f"decision.md card 1 has no '{label}' line" for label in check_artifacts.CARD_FIELDS[:5]])
+
     def test_artifact_that_is_not_an_object(self):
         for artifact in ("model.json", "plan.json", "prices.json"):
             with self.subTest(artifact=artifact):

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""A fake Codex CLI for sandbox tests: it runs inside the trial container, writes a decision card, and records
+what the container lets it see in out/sandbox-view.json. It makes no model call."""
+import json
+import os
+import subprocess
+import sys
+
+prompt = sys.argv[-1]
+skilled = prompt.startswith("$system-design-from-code")
+os.makedirs("out", exist_ok=True)
+model = {"name": "thumbs", "target": "10x",
+         "baseline": {"load": 5, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+                      "status": "assumed", "source": "scenario: 5 requests per second at peak"},
+         "components": [{"name": "api cpu", "label": "api server CPU", "type": "cpu", "limit": 1, "cpu_ms": 50,
+                         "basis": "assumed", "limit_basis": "assumed", "limit_source": "assumed",
+                         "verify_with": "container CPU seconds per request"}]}
+with open("out/model.json", "w") as f:
+    json.dump(model, f)
+events = [{"type": "thread.started", "thread_id": "fake"}]
+if skilled:
+    command = "python3 .agents/skills/system-design-from-code/scripts/capacity_calc.py out/model.json --format json"
+    done = subprocess.run(command.split(), capture_output=True, text=True)
+    with open("out/capacity.json", "w") as f:
+        f.write(done.stdout)
+    events.append({"type": "item.completed", "item": {"id": "c", "type": "command_execution", "command": command,
+                                                      "aggregated_output": done.stdout[:200], "exit_code": done.returncode}})
+else:
+    with open("out/capacity.json", "w") as f:
+        json.dump({"first_failure": {"component": "api cpu"}}, f)
+with open("out/decision.md", "w") as f:
+    f.write("## Decision: add capacity\n- **Why:** api server CPU\n- **Change:** a second api container\n")
+view = {"cwd": os.getcwd(), "root": sorted(os.listdir("/")), "parent": sorted(os.listdir("..")),
+        "tmp": sorted(os.listdir("/tmp")), "home": os.environ.get("HOME"),
+        "absent": {p: not os.path.exists(p) for p in ("/Users", "/var/folders", "/private")},
+        "skill": os.path.isfile(".agents/skills/system-design-from-code/SKILL.md")}
+with open("out/sandbox-view.json", "w") as f:
+    json.dump(view, f)
+events += [{"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": "{}"}},
+           {"type": "turn.completed", "usage": {"input_tokens": 5000, "cached_input_tokens": 0, "output_tokens": 500,
+                                                "reasoning_output_tokens": 0}}]
+print("\n".join(json.dumps(e) for e in events), flush=True)

@@ -23,17 +23,28 @@ justified, against the key; and judgment checks of the proposed change's safety 
 rules that a reviewer confirms. It reads only the deliverable and the harness's recomputation, never the
 condition.
 
-Results so far: [run 1](results/run-1.md) and [run 2](results/run-2.md) produced no valid pair: the without-skill agent read outside its trial (in half the pairs, a copy of the skill). The pre-registered gate therefore says do not require decision cards, for lack of valid evidence. Run, once the budget is approved, one campaign per case
-(move any global copy of the skill out of Antigravity's discovery folders first; preflight refuses to run otherwise):
+Results so far: [run 1](results/run-1.md) and [run 2](results/run-2.md) produced no valid pair: the without-skill agent read outside its trial (in half the pairs, a copy of the skill). The pre-registered gate therefore says do not require decision cards, for lack of valid evidence.
+
+Pre-registration v3 (`FROZEN.json`) runs every trial in a Docker container (`--sandbox docker`): the container mounts
+only its trial workspace (the skill only in the with-skill arm) and the agent CLI's credential files read-only; the
+host home folder, `/tmp`, `/var/folders` and other trials are not in it. The stream checks for escapes and
+contamination still run as a second line of defence. The image is `sdfc-sandbox-antigravity:1`: the base sandbox
+plus a Linux build of the Antigravity CLI (the macOS `agy` cannot run in it). Build it, check isolation (no model
+call), then, once the budget is approved, run one campaign per case:
 
 ```bash
-python3 evals/harness/run_agents.py preflight --output /tmp/sdfc-holdout-preflight --models evals/holdout/models.json --agents antigravity
+docker build -t sdfc-sandbox:1 evals/harness/sandbox
+# sdfc-sandbox-antigravity:1: FROM sdfc-sandbox:1, with a Linux agy on PATH
+python3 evals/harness/run_agents.py preflight --output /tmp/sdfc-holdout-preflight --models evals/holdout/models.json \
+  --agents antigravity --sandbox docker --sandbox-image sdfc-sandbox-antigravity:1
 for case in cpu-saturation connection-pool queues workload-mix sparse-telemetry; do
   python3 evals/harness/run_agents.py benchmark --repo evals/holdout/$case/repo --task evals/holdout/$case/task.json \
     --models evals/holdout/models.json --agents antigravity --no-team --repeats 2 \
     --max-calls 4 --max-tokens 2000000 --max-seconds 7200 --call-timeout 900 --concurrency 1 \
-    --output system-design-from-code-workspace/holdout-run2-$case
+    --sandbox docker --sandbox-image sdfc-sandbox-antigravity:1 --output system-design-from-code-workspace/holdout-run3-$case
 done
-python3 evals/harness/run_agents.py holdout-report --frozen evals/holdout/FROZEN.json --output system-design-from-code-workspace/holdout-run2 \
-  $(for c in cpu-saturation connection-pool queues workload-mix sparse-telemetry; do printf -- '--campaign %s=system-design-from-code-workspace/holdout-run2-%s ' $c $c; done)
+python3 evals/harness/run_agents.py holdout-report --frozen evals/holdout/FROZEN.json --output system-design-from-code-workspace/holdout-run3 \
+  $(for c in cpu-saturation connection-pool queues workload-mix sparse-telemetry; do printf -- '--campaign %s=system-design-from-code-workspace/holdout-run3-%s ' $c $c; done)
 ```
+
+The held-out report counts a campaign run without that sandbox and image as pre-registration drift.

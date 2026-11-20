@@ -36,6 +36,52 @@ Starting points for `provided_by.units_per_host` when a plan step raises a threa
 
 A limit that implies far more than these per vCPU (2,500 job threads on a 2 vCPU host) is not capacity until a measurement shows it. Raising a thread count also raises what those threads use: one database connection each, and memory per thread.
 
+## Assumed CPU and hold times by runtime and operation
+
+Starting values for `cpu_ms` and `hold_ms` when nothing in the repository measures them. Every number comes from
+the four calibration stacks (`calibration/results/*.json`, each case's `diagnosis.md`), measured on one machine:
+Docker Desktop's Linux VM on an Apple silicon laptop, each service limited to the vCPUs shown in its compose file,
+the database or cache on the same Docker network. Label each `assumed` (`basis`), keep its range, and name the
+measurement that replaces it (`verify_with`): container CPU seconds over requests served, the pool's checkout time.
+Never pick a value inside a range to match a load test.
+
+How a row was set. One recording: the value is that recording, the range half to double it. Two recordings: the
+range spans them and the value is their geometric middle. A recording read from a ramp's break point (marked
+*break*) is an upper bound (the CPU was saturated, or the pool full, at that rate), so it may be pessimistic. The
+half-to-double width is a convention, not a measured spread: repeated ramps agreed within 15%, but other hardware,
+versions and payloads were not measured. All four stacks were fitted with these rows, so they are not independent
+checks of them.
+
+| Runtime | Operation | CPU ms per request (low / value / high) | Hold ms (low / value / high) | Recorded evidence |
+|---|---|---|---|---|
+| Python 3.12, gunicorn sync, Flask, SQLAlchemy | primary-key query | 0.33 / 0.65 / 1.3 | 0.63 / 1.25 / 2.5 | docker_postgres, steady 600 rps: app CPU 0.654 ms per request; p95 response 1.25 ms bounds the connection hold |
+| Go, net/http, database/sql with pgx | primary-key query | 0.04 / 0.08 / 0.16 | 0.37 / 0.74 / 1.5 | go_pool, *break*: app at about 110% of 1 vCPU at 13,500 rps (0.081 ms); 10 connections at 13,500 rps (0.74 ms) |
+| Node.js 22, Express | key-value read (two pipelined Redis commands) | 0.075 / 0.15 / 0.3 | none: an event loop's time is CPU | node_redis, *break*: 1 vCPU at 100% at 6,750 rps (0.148 ms) |
+| Ruby, Rails on Puma | ORM write (create a row, enqueue a job, render JSON) | 1.3 / 2.7 / 5.4 | 2 / 4 / 8 | rails_sidekiq, steady 150 rps: web CPU 2.676 ms per request; Rails logged a median of 2 ms and a p95 of 4 ms |
+| Ruby, Sidekiq | ORM job (find a row, bulk insert) | 0.81 / 1.6 / 3.3 | 2 / 4 / 8 | rails_sidekiq, steady: worker CPU 1.625 ms per job; Sidekiq logged a median of 2 ms and a p95 of 4 ms |
+| PostgreSQL 16 server | primary-key query | 0.04 / 0.08 / 0.16 | none | docker_postgres, steady: 0.160 ms per query (psycopg); go_pool, *break*: 65 to 150% of 1 vCPU at 13,500 to 15,500 rps (0.04 to 0.10 ms, pgx) |
+| PostgreSQL 16 server | ORM write request (the insert, then its job's read and bulk insert) | 0.49 / 0.97 / 1.9 | none | rails_sidekiq, steady: 0.975 ms per request |
+| Redis 7 | key-value read (two commands) | 0.008 / 0.016 / 0.032 | none | node_redis, *break*: about 11% of 1 vCPU at 6,750 rps |
+| Redis 7 | Sidekiq job enqueued and run (every command it takes) | 0.1 / 0.19 / 0.39 | none | rails_sidekiq, steady: 0.193 ms per request |
+| nginx 1.27 | reverse proxy, upstream connection closed per request | 0.09 / 0.18 / 0.37 | none | rails_sidekiq, steady: 0.183 ms per request |
+| any | template render | no recorded evidence | no recorded evidence | no calibration stack renders a template |
+| any | HTTP call to an external service | no recorded evidence | no recorded evidence | no calibration stack calls an external service |
+
+- **Every process with a CPU limit gets a `cpu` component** (`limit` in vCPUs, `cpu_ms` from the row for its
+  runtime and operation, evidence citing the limit line). `check_artifacts.py` fails a model when `scan_repo.py`
+  finds a CPU limit (a `cpu` or `cpus` setting, not a Kubernetes request or a recorded metric) that no `cpu`
+  component cites. The database, cache and proxy processes count too. In all four stacks an app container's CPU
+  was at its limit at the break.
+- **One event loop** (Node.js): the process runs one request on the CPU at a time, so its limit is CPU. Model it as
+  a `cpu` component whose `limit` is the smaller of its quota and its process count; not as a concurrency
+  component with a hold time.
+- **Synchronous workers** (gunicorn sync, Puma with one thread): a worker serves one request at a time, so a
+  connection pool larger than the worker count is never full; count the workers.
+- **A template render or an external HTTP call** has no row: the calibration recorded neither. Give it a range
+  from the code and name its measurement. An external call holds its thread and connection for at most its
+  configured timeout (cite it as the high end); its low end needs the provider's measured latency. A render costs
+  at least the CPU of the runtime's row above, on top of it.
+
 ## Platform and API defaults
 
 Same framing: starting points, not facts. Each row was read from the linked official page on the check date; plans, tiers and numbers change, so re-read the source before using a row and record your own check date. Limits that could not be confirmed on an official page are left out, not guessed.

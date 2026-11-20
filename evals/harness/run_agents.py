@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scale_agents import adapters, evidence, reports, runner  # noqa: E402
+from scale_agents import adapters, evidence, reports, runner, sandbox  # noqa: E402
 
 INSTALL_DIRS = {"codex": ".agents/skills", "antigravity": ".agents/skills", "opencode": ".opencode/skills"}
 
@@ -87,9 +87,21 @@ def cmd_check_prices(args):
     return 0 if result["status"] == "complete" else 1
 
 
+def _sandbox(args):
+    """The trial sandbox the flags ask for, or None to run agents on the host."""
+    return sandbox.DockerSandbox(args.sandbox_image) if getattr(args, "sandbox", "none") == "docker" else None
+
+
+def _sandbox_flags(parser):
+    parser.add_argument("--sandbox", choices=("none", "docker"), default="none",
+                        help="docker: run each trial in a container that mounts only its workspace")
+    parser.add_argument("--sandbox-image", default=sandbox.IMAGE,
+                        help=f"image with python3 and a Linux agent CLI (default {sandbox.IMAGE})")
+
+
 def cmd_preflight(args):
     report = runner.preflight(args.models, args.agents.split(","), live=args.live,
-                              keep=Path(args.output) / "live-probes")
+                              keep=Path(args.output) / "live-probes", sandbox=_sandbox(args))
     out = Path(args.output)
     evidence.write_json(out / "preflight.json", report)
     for adapter, info in report["adapters"].items():
@@ -101,7 +113,7 @@ def cmd_preflight(args):
 def _execute(args, schedule, agents):
     out = _campaign_dir(args.output, "campaign")
     campaign = runner.freeze(out, args.repo, args.task, args.models, _limits(args), args.seed, args.mode,
-                             schedule, agents)
+                             schedule, agents, sandbox=_sandbox(args))
     print(f"campaign: {campaign.root}", file=sys.stderr)
     runner.Runner(campaign).run_schedule(args.mode)
     result = reports.comparison(campaign.root)
@@ -247,6 +259,7 @@ def main(argv=None):
     p.add_argument("--repo")
     p.add_argument("--task")
     p.add_argument("--live", action="store_true", help="one tiny real call per adapter to verify event/usage shape")
+    _sandbox_flags(p)
     p.set_defaults(func=cmd_preflight)
 
     p = sub.add_parser("run", help="one pipeline in a new campaign")
@@ -271,6 +284,7 @@ def main(argv=None):
         p.add_argument(flag, type=int, default=runner.DEFAULT_LIMITS[key])
     p.add_argument("--seed", type=int, default=20261112)
     p.add_argument("--mode", choices=("native", "packet"), default="native")
+    _sandbox_flags(p)
     p.set_defaults(func=cmd_benchmark)
 
     p = sub.add_parser("report", help="rebuild reports")

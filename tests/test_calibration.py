@@ -336,3 +336,175 @@ class SteadyTests(unittest.TestCase):
         names = [p.name for p in summary.result_files(CALIBRATION / "results")]
         self.assertIn("docker_postgres.json", names)
         self.assertFalse(any(n.endswith(".steady.json") for n in names))
+
+
+# ---------------------------------------------------------------- static re-models with the default ranges
+
+import check_artifacts  # noqa: E402
+
+LIMITS_MD = ROOT / "system-design-from-code/references/limits.md"
+PYTHON, GO = "Python 3.12, gunicorn sync, Flask, SQLAlchemy", "Go, net/http, database/sql with pgx"
+NODE, RAILS, SIDEKIQ = "Node.js 22, Express", "Ruby, Rails on Puma", "Ruby, Sidekiq"
+POSTGRES, REDIS, NGINX = "PostgreSQL 16 server", "Redis 7", "nginx 1.27"
+PK, KV = "primary-key query", "key-value read (two pipelined Redis commands)"
+# What a modeller reads from the code alone: which process each CPU limit belongs to, its runtime and the
+# operation one request makes it do, and which runtime's hold time each connection or thread component takes.
+STATIC = {
+    "docker_postgres": {
+        "cpu": {11: ("app container CPU", "app server CPU", PYTHON, PK),
+                25: ("database container CPU", "database server CPU", POSTGRES, PK)},
+        "hold": {"app DB connection pool": (PYTHON, PK), "Postgres max_connections": (PYTHON, PK)}},
+    "go_pool": {
+        "cpu": {8: ("app container CPU", "app server CPU", GO, PK),
+                12: ("database container CPU", "database server CPU", POSTGRES, PK)},
+        "hold": {"go database pool": (GO, PK), "Postgres max_connections": (GO, PK)}},
+    "node_redis": {
+        # One event loop: its limit is the CPU, so the event-loop concurrency component becomes this cpu one.
+        "cpu": {7: ("app container CPU", "app server CPU", NODE, KV),
+                16: ("cache container CPU", "cache server CPU", REDIS, "key-value read (two commands)")},
+        "hold": {}, "drop": ["node event loop"]},
+    "rails_sidekiq": {
+        "cpu": {22: ("web container CPU", "web server CPU", RAILS, "ORM write (create a row, enqueue a job, render JSON)"),
+                35: ("worker container CPU", "background job CPU", SIDEKIQ, "ORM job (find a row, bulk insert)"),
+                45: ("proxy container CPU", "web proxy CPU", NGINX,
+                     "reverse proxy, upstream connection closed per request"),
+                54: ("database container CPU", "database server CPU", POSTGRES,
+                     "ORM write request (the insert, then its job's read and bulk insert)"),
+                62: ("cache container CPU", "job queue CPU", REDIS,
+                     "Sidekiq job enqueued and run (every command it takes)")},
+        "hold": {"puma request threads": (RAILS, "ORM write (create a row, enqueue a job, render JSON)"),
+                 "web database pool": (RAILS, "ORM write (create a row, enqueue a job, render JSON)"),
+                 "sidekiq job threads": (SIDEKIQ, "ORM job (find a row, bulk insert)"),
+                 "sidekiq database pool": (SIDEKIQ, "ORM job (find a row, bulk insert)")}},
+}
+LOCKED = {"docker_postgres": ROOT / "tests/fixtures/docker_postgres/artifacts", "go_pool": CALIBRATION / "go_pool/artifacts",
+          "node_redis": CALIBRATION / "node_redis/artifacts", "rails_sidekiq": CALIBRATION / "rails_sidekiq/artifacts"}
+
+
+def default_rows():
+    """{(runtime, operation): {"cpu_ms": (low, value, high) | None, "hold_ms": ...}} from limits.md's table."""
+    text = LIMITS_MD.read_text()
+    section = text[text.index("## Assumed CPU and hold times"):]
+    section = section[:section.index("\n## ", 3)]
+
+    def triple(cell):
+        parts = cell.split(" / ")
+        return tuple(float(p.replace(",", "")) for p in parts) if len(parts) == 3 else None
+    rows = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 5 and cells[0] != "Runtime" and not set(cells[0]) <= {"-"}:
+            rows[(cells[0], cells[1])] = {"cpu_ms": triple(cells[2]), "hold_ms": triple(cells[3])}
+    return rows
+
+
+def ranged(component, key, span):
+    low, value, high = span
+    component[key] = value
+    component["ranges"] = {**{k: v for k, v in (component.get("ranges") or {}).items() if k != key},
+                           key: {"low": low, "high": high}}
+
+
+def static_model(name):
+    """The locked pre-measurement model, copied in memory, re-modelled from the code with the defaults: every
+    assumed hold time from its runtime's row, and a cpu component for every CPU limit scan_repo finds, citing it."""
+    rows, plan = default_rows(), STATIC[name]
+    model = json.loads((LOCKED[name] / "model.json").read_text())
+    model["components"] = [c for c in model["components"] if c["name"] not in plan.get("drop", [])]
+    for component in model["components"]:
+        if component["name"] in plan["hold"]:
+            ranged(component, "hold_ms", rows[plan["hold"][component["name"]]]["hold_ms"])
+    for limit in check_artifacts.cpu_limits(CALIBRATION / name):
+        process, label, runtime, operation = plan["cpu"][limit["line"]]
+        vcpu = float(limit["value"])
+        component = {"name": process, "label": label, "type": "cpu", "limit": vcpu, "limit_basis": "evidence",
+                     "limit_factors": [vcpu], "basis": "assumed",
+                     "verify_with": "container CPU seconds over requests served at peak",
+                     "evidence": [{"cite": f"{limit['path']}:{limit['line']}", "quote": limit["quote"]}]}
+        ranged(component, "cpu_ms", rows[(runtime, operation)]["cpu_ms"])
+        model["components"].append(component)
+    return model
+
+
+def measured_break(name):
+    ramp, _ = recorded_ramp(name)
+    # go_pool: one of three runs had not broken at the ramp's 16,000 top, so the median of the three is the
+    # middle broken run, 15,500, whatever that run's own break was.
+    return ramp["measured"]["break_rate_rps"] or ramp["measured"]["break_rate_at_least_rps"]
+
+
+def recorded_ramp(name):
+    return json.loads((CALIBRATION / "results" / f"{name}.json").read_text()), None
+
+
+class DefaultRangeTests(unittest.TestCase):
+    """Pass condition: re-modelled from static code with limits.md's defaults, at least 3 of the 4 stacks land
+    within 2x of the measured break; the locked predictions are untouched."""
+
+    def test_at_least_three_of_four_land_within_2x(self):
+        verdicts = {}
+        for name in STATIC:
+            result = capacity_calc.analyze(static_model(name))
+            verdicts[name] = (result["first_failure"]["component"], round(result["first_failure"]["break_load"]),
+                              calibration.score(result["first_failure"]["break_load"], measured_break(name))["verdict"])
+        self.assertEqual(verdicts, {"docker_postgres": ("app container CPU", 1538, "PASS"),
+                                    "go_pool": ("app container CPU", 12500, "PASS"),
+                                    "node_redis": ("app container CPU", 6667, "PASS"),
+                                    "rails_sidekiq": ("web container CPU", 370, "PASS")})
+        self.assertGreaterEqual(sum(v[2] == "PASS" for v in verdicts.values()), 3)
+
+    def test_the_locked_models_fail_the_cpu_limit_check_and_the_re_models_pass_it(self):
+        for name in STATIC:
+            with self.subTest(name=name):
+                locked = json.loads((LOCKED[name] / "model.json").read_text())
+                failures = check_artifacts.check_cpu_limits(CALIBRATION / name, None, locked)
+                self.assertEqual(len(failures), 1)
+                self.assertIn("no cpu component cites", failures[0])
+                model = static_model(name)
+                self.assertEqual(check_artifacts.check_cpu_limits(CALIBRATION / name, None, model), [])
+                self.assertEqual(check_artifacts.check_cpu(model, None), [])
+                self.assertEqual(check_artifacts.check_labels(model), [])
+                # No limit failure the locked model did not already have (rails' web pool factors, node's loop).
+                self.assertLessEqual(set(check_artifacts.check_limits(model)), set(check_artifacts.check_limits(locked)))
+
+    def test_every_default_is_a_recording(self):
+        rows = default_rows()
+        steady = {n: json.loads((CALIBRATION / "results" / f"{n}.steady.json").read_text())
+                  for n in ("docker_postgres", "rails_sidekiq")}
+        go, node = recorded_ramp("go_pool")[0], recorded_ramp("node_redis")[0]
+        recorded_values = {
+            (PYTHON, PK): steady["docker_postgres"]["cpu"]["api"]["cpu_ms_per_request"],
+            (RAILS, "ORM write (create a row, enqueue a job, render JSON)"): steady["rails_sidekiq"]["cpu"]["web"]["cpu_ms_per_request"],
+            (SIDEKIQ, "ORM job (find a row, bulk insert)"): steady["rails_sidekiq"]["cpu"]["worker"]["cpu_ms_per_request"],
+            (NGINX, "reverse proxy, upstream connection closed per request"): steady["rails_sidekiq"]["cpu"]["nginx"]["cpu_ms_per_request"],
+            (POSTGRES, "ORM write request (the insert, then its job's read and bulk insert)"): steady["rails_sidekiq"]["cpu"]["db"]["cpu_ms_per_request"],
+            (REDIS, "Sidekiq job enqueued and run (every command it takes)"): steady["rails_sidekiq"]["cpu"]["redis"]["cpu_ms_per_request"],
+            # Read from the break: the app's 1 vCPU saturated (Node at 100%, Go at about 110% of its quota).
+            (NODE, KV): 1000 / node["measured"]["break_rate_rps"],
+            (GO, PK): 1.1 * 1000 / min(r for r in go["measured"]["runs_rps"] if r),
+        }
+        for key, value in recorded_values.items():
+            with self.subTest(row=key):
+                low, stated, high = rows[key]["cpu_ms"]
+                self.assertAlmostEqual(stated, value, delta=0.06 * value)  # rounded to two figures
+                self.assertAlmostEqual(low * 2, stated, delta=0.06 * stated)
+                self.assertAlmostEqual(high / 2, stated, delta=0.06 * stated)
+        # Two recordings: the range spans them, the value their geometric middle.
+        low, stated, high = rows[(POSTGRES, PK)]["cpu_ms"]
+        self.assertLessEqual(low, 0.65 * 1000 / 15500)
+        self.assertAlmostEqual(high, steady["docker_postgres"]["cpu"]["db"]["cpu_ms_per_request"], delta=0.005)
+        self.assertAlmostEqual(stated, (low * high) ** 0.5, delta=0.005)
+        # Hold times: bounded by the recorded response time, the pool at the break, and the logged times.
+        self.assertEqual(rows[(PYTHON, PK)]["hold_ms"][1], round(steady["docker_postgres"]["load"]["p95_ms"], 2))
+        self.assertAlmostEqual(rows[(GO, PK)]["hold_ms"][1], 10 * 1000 / 13500, delta=0.01)
+        self.assertEqual(rows[(RAILS, "ORM write (create a row, enqueue a job, render JSON)")]["hold_ms"][1],
+                         steady["rails_sidekiq"]["logged_times"]["web"]["p95_ms"])
+        self.assertEqual(rows[("any", "template render")], {"cpu_ms": None, "hold_ms": None})
+        self.assertEqual(rows[("any", "HTTP call to an external service")], {"cpu_ms": None, "hold_ms": None})
+
+    def test_locked_predictions_are_unchanged(self):
+        hashes = summary.locked_hashes()
+        for name, artifacts in LOCKED.items():
+            with self.subTest(name=name):
+                path = (artifacts / "capacity.json").relative_to(ROOT).as_posix()
+                self.assertEqual(summary.prediction_state(path, hashes), "locked", path)

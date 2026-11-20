@@ -1163,6 +1163,8 @@ class RangeTests(unittest.TestCase):
         for name in support.NAMES:
             with self.subTest(fixture=name):
                 model = support.artifact(name, "model.json")
+                for c in model["components"]:  # the property under test: a model without ranges
+                    c.pop("ranges", None)
                 result = capacity_calc.analyze(model, support.artifact(name, "plan.json"))
                 text = json.dumps(result)
                 for key in ("break_load_range", "break_range", "possible_first_failures", "assumed_inputs", "sensitivity"):

@@ -1371,7 +1371,9 @@ def emit_card(model, result, path):
     out = path.parent
     side = {name: json.loads((out / name).read_text()) if (out / name).is_file() else None
             for name in ("plan.json", "prices.json")}
-    text = check_artifacts.card_draft(model, result, out, side["plan.json"], side["prices.json"])
+    # <out> is <target>/.scale-plan/<run>: the repository is two levels up. Elsewhere it is unknown.
+    repo = out.parent.parent if out.parent.name == ".scale-plan" else None
+    text = check_artifacts.card_draft(model, result, out, side["plan.json"], side["prices.json"], repo)
     path.write_text(text)
 
 

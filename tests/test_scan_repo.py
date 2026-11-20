@@ -201,6 +201,18 @@ class MainTests(unittest.TestCase):
         code, out, _ = support.run_main(scan_repo.main, [str(repo), "--kind", "workers"])
         self.assertEqual([c["kind"] for c in json.loads(out)["candidates"]], ["workers"])
 
+    def test_brief_prints_one_line_per_candidate_line(self):
+        repo = make_repo(self, {"src/db.py": "engine = make(pool_size=10, max_overflow=0)\n",
+                                "src/http.py": "client = Client(timeout=30)\n"})
+        code, out, _ = support.run_main(scan_repo.main, [str(repo), "--brief"])
+        self.assertEqual(code, 0)
+        lines = out.strip().split("\n")
+        self.assertEqual(lines[0], "src/db.py:1 pool_size=10, max_overflow=0 | engine = make(pool_size=10, max_overflow=0)")
+        self.assertEqual(len(lines), 2)  # the timeout is no component of a card's model
+        self.assertIn("1 timeout lines left out (--kind timeout lists them)", lines[1])
+        code, out, _ = support.run_main(scan_repo.main, [str(repo), "--brief", "--kind", "timeout"])
+        self.assertTrue(out.startswith("src/http.py:1 timeout=30 | client = Client(timeout=30)\n"), out)
+
     def test_missing_directory_exits_2(self):
         code, out, err = support.run_main(scan_repo.main, ["/nonexistent/repo"])
         self.assertEqual((code, out), (2, ""))

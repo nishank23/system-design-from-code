@@ -63,11 +63,25 @@
   "harness": "fixture-rubric/4+honesty/2",
   "substantive": "substantive/1"
  },
+ "sandbox": {
+  "base_dockerfile_sha256": "dee71d9427d4702abe5d540d31fda0c1ef352c4970c4358e495914230b5c2640",
+  "base_image": "sdfc-sandbox:1",
+  "dockerfile_sha256": "de0c41efaa0167291adc11ad7e3b372e6c6b6b3dc93006dac8d1c76b0f53f533",
+  "image": "sdfc-sandbox-antigravity:1",
+  "kind": "docker",
+  "requires": "isolation verified_by_container in preflight, and the agy CLI on PATH in the image",
+  "sign_in": "GEMINI_API_KEY, with per-run settings modelProvider gemini"
+ },
  "schema_version": 1,
- "sha256": "2c3499ed1e6dfb4de958a27538e8bb75d6467c628423c7e2544622c104ba45de",
- "skill_hash": "698b6f43165a25e2cdb7574781cc2a5e614c659e4b4fb091d6b210cd5a2dc484",
+ "sha256": "60c5975acdc05f43b417b6df8b68ca12c87631dbbaaafd99e3e2c19d14b04b60",
+ "skill_hash": "13104539166a914676512057e7fbf1603c01d95759e9aa4f82be09ea07a82e4f",
  "supersedes": {
-  "sha256": "0f54311443dc1ebd26eafa938d7a835aa2cd13ce5c244951053e261b6fe82c7d",
-  "why": "run 1 produced no valid pair: concurrent trials let the without-skill arm read the skill, and the soft token threshold cancelled every second pair; see evals/holdout/results/run-1.md"
- }
+  "earlier": {
+   "sha256": "0f54311443dc1ebd26eafa938d7a835aa2cd13ce5c244951053e261b6fe82c7d",
+   "why": "run 1: concurrent trials let the without-skill arm read the skill, and the soft token threshold cancelled every second pair; see evals/holdout/results/run-1.md"
+  },
+  "sha256": "2c3499ed1e6dfb4de958a27538e8bb75d6467c628423c7e2544622c104ba45de",
+  "why": "run 2 produced no valid pair: Antigravity's sandbox confines file tools but not shell reads, so the without-skill agent read the home folder, /tmp and /var/folders, in half the pairs a copy of the skill; see evals/holdout/results/run-2.md"
+ },
+ "version": 3
 }

@@ -184,6 +184,32 @@ def bootstrap(repo, out):
     return done
 
 
+# Kinds a card's model has no component for: --brief leaves them out unless --kind asks for them.
+UNMODELLED = ("timeout",)
+
+
+def brief(result, kinds=None):
+    """The scan as one line per candidate line, `path:line setting=value, ... | quote`, without the kinds the
+    model has no component for (unless asked by --kind), then one summary line."""
+    rows, skipped = {}, 0
+    for c in result["candidates"]:
+        if c["kind"] in UNMODELLED and not (kinds and c["kind"] in kinds):
+            skipped += 1
+            continue
+        row = rows.setdefault((c["path"], c["line"]), {"quote": c["quote"].strip(), "settings": []})
+        if f"{c['setting']}={c['value']}" not in row["settings"]:
+            row["settings"].append(f"{c['setting']}={c['value']}")
+    lines = [f"{path}:{line} {', '.join(row['settings'])} | {row['quote']}" for (path, line), row in rows.items()]
+    tail = f"{result['files_scanned']} files scanned; candidates only: read the code around each and cite it yourself"
+    if skipped:
+        tail += f"; {skipped} timeout lines left out (--kind timeout lists them)"
+    if "bootstrap" in result:
+        tail += f"; wrote {', '.join(result['bootstrap']['written']) or 'nothing'}"
+        if result["bootstrap"]["kept"]:
+            tail += f", kept {', '.join(result['bootstrap']['kept'])}"
+    return "\n".join(lines + [tail + "."])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("repo")
@@ -191,6 +217,8 @@ def main(argv=None):
     ap.add_argument("--kind", action="append", choices=KIND_NAMES, help="only this kind; repeat for several")
     ap.add_argument("--bootstrap", action="store_true",
                     help="also write starter run.json, deployment.json and infra-coverage.json under --out")
+    ap.add_argument("--brief", action="store_true",
+                    help="one line per candidate line instead of JSON, without timeouts unless --kind asks")
     args = ap.parse_args(argv)
     if not Path(args.repo).is_dir():
         print(f"error: {args.repo} is not a directory", file=sys.stderr)
@@ -201,7 +229,7 @@ def main(argv=None):
     result = scan(args.repo, args.out, args.kind)
     if args.bootstrap:
         result["bootstrap"] = bootstrap(args.repo, args.out)
-    print(json.dumps(result, indent=1))
+    print(brief(result, args.kind) if args.brief else json.dumps(result, indent=1))
     return 0
 
 
