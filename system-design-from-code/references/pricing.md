@@ -4,7 +4,7 @@ Read when costing the current architecture and plan steps in Stage 4. This file 
 
 ## Fetch
 
-1. List the services the effective architecture and plan steps use: provider, region, tier/SKU, currency, unit, billing period, purchase model, quantity.
+1. List the services the effective architecture and plan steps use: provider, region, tier/SKU, currency, unit, billing period, purchase model, quantity. The provider is where the repository deploys (`deployment.json` `configured` hosts). When the repository names none, the provider you price is a choice, not a finding: say in `REPORT.md` that it is assumed and why. `check_artifacts.py` fails an AWS, Azure or Google Cloud price whose provider no configured host names, unless `REPORT.md` calls that provider assumed.
 2. Use an official pricing API or the provider's official pricing page (for example [AWS Price List](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/price-changes.html), [Azure Retail Prices](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices), [Google Cloud Billing catalog](https://cloud.google.com/billing/docs/how-to/get-pricing-information-api)). Check a tool's freshness; it may bundle stale data.
 3. Save only the page or response that holds the quoted price, under `<out>/pages/`, and record its SHA-256. Do not save index pages, search results or responses you did not quote. Fetch each page once and reuse it.
 4. A saved page is at most 2 MB. From a larger feed, save only the matching record (the JSON object that holds the price) as its own `.json` file, hash that file, and say so in the entry: a `note` that the file is an extract and which request returned it.

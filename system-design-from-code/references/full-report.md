@@ -6,7 +6,7 @@ Read this only when the user asks for the full report, a costed plan or a scalin
 
 First run `python3 "<skill>/scripts/scan_repo.py" <target> --out <out>`: it lists lines that look like capacity settings (pools, workers, concurrency, timeouts, instance counts, memory, CPU, queues, rate limits, storage) with path, line and quote. They are places to look, not findings: read the code around each one and decide, and look for limits it has no name for.
 
-Read [infra-review.md](infra-review.md) to inventory infrastructure and write `infra-coverage.json` and `deployment.json`, then [code-signals.md](code-signals.md) to trace each critical request or job to the resources it uses. Write `architecture.md`. Model only components the code uses; each cites `path:line` with a verbatim quote in its `evidence`. Config files prove intent only, not what is running or what it costs.
+Read [infra-review.md](infra-review.md) to inventory infrastructure and write `infra-coverage.json` and `deployment.json`, then [code-signals.md](code-signals.md) to trace each critical request or job to the resources it uses. Write `architecture.md`. Code right after a `path:line` citation in `architecture.md` or `REPORT.md` is a quote: copy it verbatim; the checker compares it with the cited lines. Model only components the code uses; each cites `path:line` with a verbatim quote in its `evidence`. Config files prove intent only, not what is running or what it costs.
 
 ## 2. Establish traffic and data numbers
 
@@ -27,7 +27,7 @@ Read [pricing.md](pricing.md). Fetch official prices during this run, save each 
 
 - Order steps by the first bottleneck; keep demonstrated correctness, security and availability fixes separate from capacity steps.
 - A step that raises a thread, connection, memory or storage limit declares what provides it and what that costs (`provided_by` in model-schema.md); a limit raised for free on the same hosts is not a plan.
-- Write `<out>/plan.json` and recheck it with `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/plan.json --prices <out>/prices.json` (it prints the plan; `<out>/capacity.json` stays the run without the plan). Missing evidence never ends the plan: add a conditional step. Always show 100x outcomes.
+- Write `<out>/plan.json` and recheck it with `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/plan.json --prices <out>/prices.json` (it prints the plan; `<out>/capacity.json` stays the run without the plan). Missing evidence never ends the plan: add a conditional step. A step that changes a component whose limit is an environment variable's default in the code (`ENV.fetch('WEB_CONCURRENCY') { 2 }`) names each variable: its title sets it (`WEB_CONCURRENCY=4`), or it is conditional on the deployed value with a condition that names it. Always show 100x outcomes.
 - Run `python3 "<skill>/scripts/check_artifacts.py" --repo <target> --out <out> --since <run start>`; fix every failure or list it as open in `REPORT.md`.
 
 ## Report (full report only)

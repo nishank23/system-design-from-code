@@ -28,6 +28,7 @@ import re
 import sys
 from datetime import timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
@@ -616,6 +617,20 @@ def check_plan(model, plan):
     for i, step in enumerate(plan.get("steps", []), 1):
         if isinstance(step, dict) and step.get("status") == "conditional" and not step.get("condition"):
             failures.append(f"plan.json step {i} is conditional without a condition")
+    components = {c.get("name"): c for c in model.get("components") or [] if isinstance(c, dict)}
+    for i, step in enumerate(plan.get("steps", []), 1):
+        if not isinstance(step, dict):
+            continue
+        touched = {*(step.get("changes") or {}), *(step.get("provided_by") or {})}
+        for name in sorted(touched, key=str):
+            names = env_defaults(components.get(name) or {})
+            said = f"{step.get('title') or ''} {step.get('condition') or ''}"
+            missing = [n for n in names if not re.search(rf"\b{re.escape(n)}\b", said)]
+            if missing:
+                failures.append(f"plan.json step {i} changes '{name}', whose limit is the code's default for "
+                                f"{', '.join(names)}, so what runs today is not known: the step's title sets each "
+                                f"(`{missing[0]}=<value>`), or it is conditional on their deployed values with a "
+                                f"condition that names {', '.join(missing)}")
     try:
         if not plan.get("steps"):
             initial = capacity_calc.analyze(model)
@@ -1555,6 +1570,67 @@ def check_costs(prices, plan, pages, since):
     return failures, computed
 
 
+# Public clouds a price can come from: (name, price source hosts, words a deployment.json host uses for it).
+CLOUDS = (("AWS", r"(?:^|\.)(?:amazonaws\.com|aws\.amazon\.com)$", r"\baws\b|amazon|lambda|\bec2\b|\becs\b|fargate|\brds\b"),
+          ("Azure", r"(?:^|\.)(?:azure\.com|microsoft\.com)$", r"azure|microsoft"),
+          ("Google Cloud", r"(?:^|\.)(?:cloud\.google\.com|googleapis\.com)$",
+           r"google|\bgcp\b|cloud run|firebase|\bgke\b|app engine"))
+CLOUD_FEEDS = {"aws": "AWS", "azure": "Azure"}  # fetch_prices.py --provider
+
+
+def check_price_provider(prices, deployment, report):
+    """A price from a public cloud the repository does not deploy to is a choice of provider, not a finding:
+    REPORT.md says that provider is assumed. Where it runs comes from deployment.json's configured hosts."""
+    entries = prices.get("entries") if isinstance(prices, dict) else None
+    if not report or not isinstance(entries, list):
+        return []
+    configured = (deployment or {}).get("configured") if isinstance(deployment, dict) else None
+    hosts = " ".join(f"{e.get('host', '')} {e.get('plan_tier', '')}" for e in configured or []
+                     if isinstance(e, dict)).lower()
+    lines = [squash(line) for line in report.splitlines()]
+    failures, seen = [], set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        host = urlparse(str(entry.get("source_url") or "")).hostname or ""
+        name = CLOUD_FEEDS.get(str(entry.get("provider") or "").lower()) or next(
+            (n for n, sources, _ in CLOUDS if re.search(sources, host)), None)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        words = next(w for n, _, w in CLOUDS if n == name)
+        if re.search(words, hosts):
+            continue
+        if not any(re.search(words, line, re.I) and re.search(r"\bassum", line, re.I) for line in lines):
+            failures.append(f"prices.json entry '{entry.get('id')}' prices {name}, but deployment.json names no "
+                            f"{name} deployment: the repository does not say where this runs, so REPORT.md must say "
+                            f"{name} is an assumed provider, or price the platform the repository deploys to")
+    return failures
+
+
+# Between a `path:line` span and the span it quotes: nothing, an opening bracket, or a verb such as "sets".
+QUOTE_GAP = re.compile(r"[ \t]*(?:sets|set|with|reads|says|has|:|=)?[ \t]*\(?[ \t]*")
+
+
+def check_doc_quotes(repo, docs):
+    """In REPORT.md and architecture.md, code right after a `path:line` citation is a quote of those lines,
+    checked as model evidence is: copied verbatim, whitespace aside."""
+    failures = []
+    for where in ("REPORT.md", "architecture.md"):
+        text = re.sub(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", "", docs.get(where) or "", flags=re.M | re.S)
+        spans = list(CODE_SPAN.finditer(text))
+        for cite, quote in zip(spans, spans[1:]):
+            if not CITATION.match(cite.group(2).strip()) or CITATION.match(quote.group(2).strip()) \
+                    or not QUOTE_GAP.fullmatch(text[cite.end():quote.start()]):
+                continue
+            error, lines = cited_text(repo, cite.group(2).strip())
+            said = squash(quote.group(2))
+            if not error and said not in squash(lines):
+                failures.append(f"{where} quotes `{said[:80]}` after `{cite.group(2).strip()}`, but that text is not "
+                                "in the cited lines; copy it verbatim from the source")
+    return failures
+
+
 def check_timings(run):
     """Stage durations from run.json: {"stages": [{"stage", "start", "end"}]} with UTC ISO times. Reported, never
     a failure: a stage whose times cannot be read gets seconds null and a note."""
@@ -1658,6 +1734,8 @@ def main(argv=None):
     else:
         cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
         failures += cost_failures
+    failures += check_price_provider(art["prices.json"], art["deployment.json"], art["REPORT.md"])
+    failures += check_doc_quotes(repo, docs)
     if quick and art["REPORT.md"] and not QUICK_RUN.search(art["REPORT.md"]):
         failures.append("REPORT.md does not say this is a quick run (no prices, no plan)")
     fresh = fresh_capacity(model, art["prices.json"])

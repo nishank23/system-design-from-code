@@ -1137,5 +1137,76 @@ class CiClassificationTests(ArtifactCase):
             self.assertEqual(checks["computed"]["coverage"]["ci_non_deploy_files"], [])
 
 
+
+DEFAULT_POOL = {"name": "web threads", "type": "concurrency", "limit": 10, "limit_factors": [2, 5], "per_request": 1,
+                "hold_ms": 4, "evidence": [{"cite": "config/puma.rb:15", "quote": "workers ENV.fetch('WEB_CONCURRENCY') { 2 }"},
+                                           {"cite": "config/puma.rb:5", "quote": "threads ENV.fetch('MAX_THREADS') { 5 }"}]}
+DEFAULT_MODEL = {"name": "web", "baseline": {"load": 150, "load_unit": "rps", "status": "user-provided",
+                                             "source": "scenario"}, "components": [DEFAULT_POOL]}
+
+
+class DefaultLimitPlanTests(unittest.TestCase):
+    """A plan step on a limit that is the code's environment default names each variable it depends on."""
+
+    def failures(self, step):
+        step = {"changes": {"web threads": {"limit": 20}}, "monthly_cost_delta": 0, **step}
+        return [f for f in check_artifacts.check_plan(DEFAULT_MODEL, {"steps": [step]})[0] if "default" in f]
+
+    def test_a_step_that_names_neither_variable_fails(self):
+        (failure,) = self.failures({"title": "Scale web tier to 2 hosts"})
+        self.assertIn("plan.json step 1 changes 'web threads', whose limit is the code's default for "
+                      "WEB_CONCURRENCY, MAX_THREADS", failure)
+        self.assertIn("`WEB_CONCURRENCY=<value>`", failure)
+
+    def test_a_step_that_sets_them_or_waits_on_them_passes(self):
+        self.assertEqual(self.failures({"title": "Set WEB_CONCURRENCY=4 and MAX_THREADS=5"}), [])
+        self.assertEqual(self.failures({"title": "Add a host", "status": "conditional",
+                                        "condition": "deployed WEB_CONCURRENCY x MAX_THREADS is under 20"}), [])
+        (failure,) = self.failures({"title": "Set WEB_CONCURRENCY=4"})  # one of the two named
+        self.assertIn("names MAX_THREADS", failure)
+
+
+AZURE = {"entries": [{"id": "d2s-v5", "source_url": "https://prices.azure.com/api/retail/prices?x=1"}]}
+
+
+class PriceProviderTests(unittest.TestCase):
+    """A public-cloud price from a provider the repository does not deploy to is said to be assumed."""
+
+    def test_an_unnamed_provider_must_be_called_assumed(self):
+        (failure,) = check_artifacts.check_price_provider(AZURE, {"configured": []}, "## Prices\nd2s-v5 at USD 0.096")
+        self.assertIn("prices.json entry 'd2s-v5' prices Azure, but deployment.json names no Azure deployment",
+                      failure)
+        self.assertEqual(check_artifacts.check_price_provider(
+            AZURE, {"configured": []}, "Azure is an assumed provider: the repository names no host."), [])
+
+    def test_a_configured_host_or_another_source_needs_nothing(self):
+        hosted = {"configured": [{"host": "Azure App Service", "evidence": ["infra/main.bicep:3"]}]}
+        self.assertEqual(check_artifacts.check_price_provider(AZURE, hosted, "d2s-v5 at USD 0.096"), [])
+        other = {"entries": [{"id": "db", "source_url": "https://db.example.com/pricing"}]}
+        self.assertEqual(check_artifacts.check_price_provider(other, {"configured": []}, "db at USD 9"), [])
+        fed = {"entries": [{"id": "m5", "provider": "aws", "source_url": "https://example.com/feed"}]}
+        self.assertEqual(len(check_artifacts.check_price_provider(fed, {"configured": []}, "m5 costs USD 70")), 1)
+
+
+class DocQuoteTests(ArtifactCase):
+    """Code right after a citation in REPORT.md is a quote of the cited lines."""
+
+    def add(self, sentence):
+        def change(repo, out):
+            report = out / "REPORT.md"
+            report.write_text(report.read_text() + f"\n{sentence}\n")
+        return change
+
+    def test_a_misquote_fails(self):
+        self.assert_fails_with("docker_postgres", self.add("The pool is set in `app/db.py:6` (`pool_size=20`)."),
+                               "REPORT.md quotes `pool_size=20` after `app/db.py:6`, but that text is not in the "
+                               "cited lines")
+
+    def test_a_verbatim_quote_and_a_setting_name_pass(self):
+        code, checks, _ = self.check("docker_postgres", self.add(
+            "`app/db.py:6` sets `pool_size=10, max_overflow=0`; raise `app/db.py:6` `pool_size` from `10`.\n\n"
+            "The engine at `app/db.py:6`:\n```python\nengine = create_engine(...)\n```"))
+        self.assertEqual((code, checks["failures"]), (0, []))
+
 if __name__ == "__main__":
     unittest.main()
