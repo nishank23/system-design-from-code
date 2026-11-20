@@ -446,8 +446,10 @@ class DraftCardTests(CardCase):
     """capacity_calc.py --emit-card: the parts the calculator decides are already right, so filling the three
     <fill: ...> fields gives a card that passes --mode card."""
 
-    def draft_run(self, target, ranges=None, model=None, previous=False, **fields):
+    def draft_run(self, target, ranges=None, model=None, previous=False, before=None, **fields):
         def apply(repo, out):
+            if before:
+                before(repo, out)
             card_run(target, "", ranges, model=model)(repo, out)
             if previous:
                 earlier = out.parent / "earlier"
@@ -550,6 +552,71 @@ def with_next(target, text, steps, model=None):
 
 
 RAISE_POOL = [{"title": "pool_size 25", "changes": {POOL_NAME: {"limit": 100}}, "monthly_cost_delta": 0}]
+
+
+POOL_FROM_ENV = 'pool_size=int(os.getenv("POOL_SIZE", "10"))'
+ENV_CHECK = ("the deployed POOL_SIZE, from the app container's environment, over the daily peak hour; a pool under "
+             "80 connections fails at the target.")
+
+
+def pool_from_env(repo, out):
+    """The fixture's pool size read from the environment, with the code falling back to 10."""
+    db = repo / "app/db.py"
+    db.write_text(db.read_text().replace("pool_size=10", POOL_FROM_ENV))
+
+    def cite(m):
+        m["components"][0]["evidence"][1]["quote"] = POOL_FROM_ENV
+    support.edit_json(out / "model.json", cite)
+
+
+class EnvDefaultTests(CardCase):
+    """A limit read from an environment lookup's fallback is the code's default, not the deployed value."""
+    draft_run = DraftCardTests.draft_run
+
+    def test_only_a_number_a_lookup_falls_back_to_counts(self):
+        cases = {"workers ENV.fetch('WEB_CONCURRENCY') { 2 }.to_i": (2, ["WEB_CONCURRENCY"]),
+                 "pool: <%= ENV[\"DB_POOL\"] || (if x then y else ENV['MAX_THREADS'] end) || 5 %>":
+                     (5, ["DB_POOL", "MAX_THREADS"]),
+                 POOL_FROM_ENV: (10, ["POOL_SIZE"]),
+                 "max: Number(process.env.PG_MAX ?? 20)": (20, ["PG_MAX"]),
+                 "--workers ${WEB_CONCURRENCY:-4}": (4, ["WEB_CONCURRENCY"]),
+                 "'max' => env('DB_POOL', 25),": (25, ["DB_POOL"]),
+                 "new Pool({ connectionString: process.env.DATABASE_URL, max: 16 })": (16, []),
+                 "pool_size=10, max_overflow=0": (10, [])}
+        for quote, (limit, names) in cases.items():
+            with self.subTest(quote=quote):
+                component = {"limit": limit, "evidence": [{"cite": "a:1", "quote": quote}]}
+                self.assertEqual(check_artifacts.env_defaults(component), names)
+        assumed = {"limit": 2, "limit_basis": "assumed", "evidence": [{"cite": "a:1", "quote": next(iter(cases))}]}
+        self.assertEqual(check_artifacts.env_defaults(assumed), [])
+
+    def test_the_draft_is_measure_first_and_names_the_variable(self):
+        code, checks, _ = self.draft_run("100x", before=pool_from_env, check=ENV_CHECK,
+                                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertTrue(self.draft.startswith("## Decision: measure first\n"), self.draft)
+        self.assertIn("That is the code's default; the deployment's `POOL_SIZE` may set another", self.draft)
+        self.assertIn("the deployed values of `POOL_SIZE`", self.draft)
+        self.assertIn("a limit under 80 fails at the target", self.draft)
+
+    def test_a_change_on_a_default_fails(self):
+        why = f"{POOL} breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `{POOL_FROM_ENV}`."
+        text = card("change a setting", why, "`app/db.py:6` `pool_size` from `10` to `25`", "USD 0.00 per month")
+
+        def apply(repo, out):
+            pool_from_env(repo, out)
+            card_run("100x", text)(repo, out)
+        code, checks, _ = self.check("docker_postgres", apply, mode="card")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("rests on the code's defaults" in f and "POOL_SIZE" in f for f in checks["failures"]),
+                        checks["failures"])
+
+    def test_check_first_must_read_the_deployed_value(self):
+        code, checks, _ = self.draft_run("100x", before=pool_from_env, check=LIVE_CHECK.replace(".", " over the daily peak hour.", 1),
+                                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.assertEqual(code, 1)
+        self.assertIn("decision.md card 1 Check first must read the deployed value of POOL_SIZE: the limit of "
+                      f"'{POOL_NAME}' is the code's default for it", checks["failures"])
 
 
 class ShortfallTests(CardCase):

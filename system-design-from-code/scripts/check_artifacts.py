@@ -137,6 +137,13 @@ THRESHOLD = re.compile(r"(?:above|below|over|under|at least|at most|more than|le
 # Where a limit comes from: numbers in the component's evidence quotes, a documented source, or an assumption.
 LIMIT_BASES = ("evidence", "documented", "assumed")
 QUOTE_NUMBER = re.compile(r"(?<![\w.])\d+(?:[_,]\d{3})*(?:\.\d+)?")
+# An environment lookup with a fallback in the code: Ruby, Python, Node, shell and compose, Go and Java, PHP.
+ENV_LOOKUP = re.compile(r"""\bENV\s*(?:\[\s*|\.fetch\(\s*)['"](\w+)|\bos\.(?:getenv\(|environ\.get\(|environ\[)\s*['"](\w+)"""
+                        r"""|\bprocess\.env(?:\.(\w+)|\[\s*['"](\w+))|\$\{(\w+):?-|\bgetenv\(\s*['"](\w+)"""
+                        r"""|\benv\(\s*['"](\w+)['"]\s*,""")
+# The number a lookup falls back to: `fetch('X') { 2 }`, `getenv("X", "4")`, `|| 5`, `?? 5`, `${X:-10}`.
+ENV_FALLBACK = re.compile(r"""(?:\)\s*\{|\|\||\?\?|\$\{\w+:?-)\s*['"]?(\d+(?:\.\d+)?)"""
+                          r"""|,\s*['"]?(\d+(?:\.\d+)?)['"]?\s*\)""")
 UNIT_FACTORS = (60, 1000, 1024, 3600, 86400, 1_000_000, 1_048_576)  # unit conversions a factor list may use
 PAID_TYPES = ("concurrency", "memory", "storage", "cpu")  # limits that hosts, nodes or volumes provide
 QUICK_RUN = re.compile(r"\bquick\s+(?:run|mode)\b", re.I)
@@ -248,6 +255,28 @@ def quote_numbers(component):
     quotes = " ".join(e["quote"] for e in component.get("evidence") or []
                       if isinstance(e, dict) and isinstance(e.get("quote"), str))
     return {float(re.sub(r"[_,]", "", n)) for n in QUOTE_NUMBER.findall(quotes)}
+
+
+def env_defaults(component):
+    """Environment variables behind a limit taken from the code's defaults: names a limit-setting evidence quote
+    looks up in the environment (`ENV.fetch('WEB_CONCURRENCY') { 2 }`, `os.getenv("WORKERS", "4")`,
+    `${POOL:-10}`) when that quote holds one of the limit's numbers. The number is only what the code falls back
+    to; the deployment may set another value, so the limit is not known from the repository."""
+    if component.get("limit_basis", "evidence") != "evidence":
+        return []
+    wanted = [f for f in component.get("limit_factors") or [component.get("limit")] if number(f)]
+    names = []
+    for entry in component.get("evidence") or []:
+        quote = entry.get("quote") if isinstance(entry, dict) else None
+        if not isinstance(quote, str):
+            continue
+        lookups = [(m.start(), next(g for g in m.groups() if g)) for m in ENV_LOOKUP.finditer(quote)]
+        for fallback in ENV_FALLBACK.finditer(quote):
+            value = float(fallback.group(1) or fallback.group(2))
+            before = [name for at, name in lookups if at <= fallback.start()]
+            if before and any(math.isclose(f, value, rel_tol=1e-9) for f in wanted):
+                names += [name for name in before if name not in names]
+    return names
 
 
 def limit_error(component):
@@ -912,6 +941,12 @@ def still_failing(model, out, subject, following):
     return [(following, comps[following])] if (rows.get(following) or {}).get("status") == "fail" else []
 
 
+def _names(names):
+    """Environment variable names for a card: `A`, `A` and `B`, `A`, `B` and `C`."""
+    spans = [f"`{n}`" for n in names]
+    return spans[0] if len(spans) == 1 else f"{', '.join(spans[:-1])} and {spans[-1]}"
+
+
 def _code(text):
     """text as one inline code span, with a longer fence when it holds a backtick."""
     fence = "``" if "`" in text else "`"
@@ -1067,7 +1102,8 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
     robust = result.get("robustness")
     flips = bool(robust and robust["action_changes"])
     guessed = guessed_load(base, repo, out)
-    if today or flips or guessed:
+    defaults = env_defaults(component)
+    if today or flips or guessed or defaults:
         decision = "measure first"
     else:
         allowed, reason = decision_for(first, rows, base.get("status"))
@@ -1124,6 +1160,9 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         decides = " The assumed ranges change the action."
     if guessed:
         decides += f" Today's load is {base.get('status')} and nothing in the repository measures it."
+    if defaults:
+        source += (f" That is the code's default; the deployment's {_names(defaults)} may set another, so the limit "
+                   "is not known.")
     why = f"{opening}; the target is {goal}.{drives}{decides} {source}"
     if decision in CHANGES and step:
         delta = money(step, "monthly_cost_delta")
@@ -1145,6 +1184,12 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
                       "changes the action>")
     else:
         check_hint = None
+    if defaults:
+        deployed = (f"the deployed values of {_names(defaults)} (the running process's environment or its "
+                    f"deployment config) and the limit of {label} they give")
+        check_hint = (check_hint[:-1] + f"; and {deployed}>" if check_hint else
+                      f"<fill: {deployed}, and the threshold: a limit under "
+                      f"{component['limit'] * rows[None][first]['utilization']:.3g} fails at the target>")
     if guessed and not check_hint:
         check_hint = (f"<fill: the traffic to measure (instrument request count and duration per route if nothing "
                       f"records them), where to read it, over what window, and the threshold: above {phrase} "
@@ -1202,6 +1247,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
     judged = bool(rows and rows[None])
     robust = fresh[0].get("robustness") if fresh else None
     guessed = bool(base) and guessed_load(base, repo, out)
+    defaults = env_defaults(components[first]) if first in components else []
     urgent = {first} | ({n for n, row in rows["low"].items() if row["status"] == "fail"} if judged else set())
     subjects = []
     for n, card in enumerate(cards[:MAX_CARDS], 1):
@@ -1263,6 +1309,12 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
             failures.append(f"{at} decision '{decision}' rests on a guessed load: baseline.status is "
                             f"{base.get('status')} and the repository sends no telemetry that would measure it; the "
                             "decision is measure first, with what to instrument")
+        elif n == 1 and defaults and decision in DECISIONS:
+            if decision != "measure first":
+                failures.append(f"{at} decision '{decision}' rests on the code's defaults: the limit of '{first}' is what "
+                                f"the code falls back to when {', '.join(defaults)} "
+                                f"{'is' if len(defaults) == 1 else 'are'} not set, and the deployment may set another; "
+                                "the decision is measure first, and Check first reads their deployed values")
         elif n == 1 and subject and robust and robust["action_changes"] and decision in DECISIONS \
                 and decision != "measure first":
             failures.append(f"{at} decision '{decision}' does not hold across the assumed ranges: "
@@ -1346,6 +1398,11 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
         if decision == "measure first":
             failures += measure_first_errors(at, fields.get("Check first", ""), repo, out,
                                              robust if n == 1 else None, components)
+            unread = [name for name in defaults if n == 1 and fields.get("Check first")
+                      and not PLACEHOLDER.search(fields["Check first"]) and name not in fields["Check first"]]
+            if unread:
+                failures.append(f"{at} Check first must read the deployed value of {', '.join(unread)}: the limit of "
+                                f"'{first}' is the code's default for it")
         if fields.get("Check first") and NOTHING.match(fields["Check first"]):
             failures.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
         after = re.sub(r"[*`]", "", fields.get("Next limit after this", ""))

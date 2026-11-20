@@ -77,6 +77,16 @@ checks of them.
   component with a hold time.
 - **Synchronous workers** (gunicorn sync, Puma with one thread): a worker serves one request at a time, so a
   connection pool larger than the worker count is never full; count the workers.
+- **A thread or worker holds for the whole request.** Each row's hold is the whole request's time in its
+  calibration stack, for that one operation only. A web thread, worker or job slot is held for everything its
+  request does: add the time of each operation the request runs (queries, renders, CPU), and each external call
+  at up to its configured timeout (`scan_repo.py --kind timeout` lists the timeouts). Never take one row as the
+  hold of a request that does more, or a row for another operation: a request that runs many queries or calls
+  another service holds far longer than the 4 ms of the Rails row.
+- **A limit read from an environment default** (`ENV.fetch('WEB_CONCURRENCY') { 2 }`, `os.getenv("WORKERS",
+  "4")`, `${POOL:-10}`) is what the code falls back to, not what the deployment runs. Cite the line where the
+  deployment sets the variable when the repository has one. Otherwise `check_artifacts.py` accepts only
+  `measure first` for that first failure, with a Check first that reads the deployed value.
 - **A template render or an external HTTP call** has no row: the calibration recorded neither. Give it a range
   from the code and name its measurement. An external call holds its thread and connection for at most its
   configured timeout (cite it as the high end); its low end needs the provider's measured latency. A render costs
