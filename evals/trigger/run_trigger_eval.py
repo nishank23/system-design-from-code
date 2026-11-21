@@ -186,7 +186,7 @@ def main():
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--max-turns", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--model", default="claude-opus-5-5")
+    parser.add_argument("--model", default="claude-haiku-5-5")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if min(args.runs, args.workers, args.max_turns, args.timeout) < 1:
