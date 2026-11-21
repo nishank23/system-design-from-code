@@ -162,12 +162,21 @@ def money(obj, name, default=None):
     return obj.get(name, obj.get(f"{name}_usd", default))
 
 
+def run_folder(directory):
+    """A folder this skill writes: under .scale-plan, an earlier checked run, or a run with saved results."""
+    return (directory.name.startswith(".scale-plan") or (directory / "checks.json").exists()
+            or ((directory / "model.json").exists() and (directory / "capacity.json").exists()))
+
+
 def resolve(repo, path):
-    """Repo file for a relative path, or None if absent or escaping the repo."""
+    """Repo file for a relative path, or None if absent, escaping the repo, or inside a run folder: what an
+    analysis wrote is never evidence about the repository."""
     if not path or Path(path).is_absolute():
         return None
     target = (repo / path).resolve()
-    return target if target.is_relative_to(repo) and target.is_file() else None
+    if not (target.is_relative_to(repo) and target.is_file()):
+        return None
+    return None if any(run_folder(d) for d in target.parents if d.is_relative_to(repo) and d != repo) else target
 
 
 def cited_text(repo, cite):
@@ -459,7 +468,8 @@ def measured_baseline_error(repo, base):
     path = resolve(repo, cite[1] if cite else str(source or ""))
     obs = base.get("observation")
     if path is None:
-        return "source is not a repo path to a traffic export or saved observation"
+        return ("source is not a repo path to a traffic export or saved observation; a file in a run folder "
+                "(.scale-plan/) was written by an analysis and measures nothing")
     value = base.get("load", base.get("rps"))
     unit = base.get("load_unit", "rps")
     if value is None and isinstance(base.get("users"), dict):
@@ -623,7 +633,7 @@ def walk_repo(repo, out):
         here = Path(directory)
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (here / d).is_symlink()
                          and (here / d).resolve() != out and not (here / d / "pyvenv.cfg").exists()
-                         and not d.startswith(".scale-plan") and not (here / d / "checks.json").exists())
+                         and not run_folder(here / d))
         for name in sorted(names):
             path = here / name
             rel = path.relative_to(repo)

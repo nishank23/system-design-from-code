@@ -599,6 +599,24 @@ class RelativeTargetCommandTests(unittest.TestCase):
                 altered = {**model, "baseline": {**model["baseline"], **change}}
                 self.assertTrue(check_artifacts.check_traffic(repo, altered, {}))
 
+    def test_a_peak_file_written_into_the_run_folder_is_not_a_measurement(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "10x"
+        repo, out = self.run_directory("docker_postgres", model)
+        peak = {"workload": "items-api", "window": "2026-11-20T12:00:00Z/PT1H", "peak_requests_per_second": 20}
+        (out / "peak.json").write_text(json.dumps(peak))
+        model["baseline"].update(status="measured", source=f"{out.relative_to(repo)}/peak.json")
+        (out / "model.json").write_text(json.dumps(model))
+        card = fill(self.emit(out), check=LIVE_CHECK)
+        failures = self.check(repo, out, card, success=False)
+        self.assertTrue(any("measured baseline" in f and "run folder" in f for f in failures), failures)
+        # The same summary committed to the repository is evidence.
+        (repo / "ops").mkdir()
+        (repo / "ops" / "peak.json").write_text(json.dumps(peak))
+        model["baseline"]["source"] = "ops/peak.json"
+        (out / "model.json").write_text(json.dumps(model))
+        self.check(repo, out, fill(self.emit(out), check=LIVE_CHECK))
+
     def test_provisioned_write_capacity_uses_supplied_peak_and_unknown_cost(self):
         model = support.artifact("terraform_lambda", "model.json")
         model["target"] = "10x"
