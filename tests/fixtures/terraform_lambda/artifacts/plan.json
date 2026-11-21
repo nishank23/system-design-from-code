@@ -3,6 +3,7 @@
   "steps": [
     {"title": "Raise events table write_capacity to 100",
      "changes": {"DynamoDB write capacity": {"limit": 100}},
+     "provided_by": {"DynamoDB write capacity": {"units_per_host": 1, "existing_count": 25, "count": 100, "price_ref": "wcu-month"}},
      "monthly_cost_delta": 37.5, "price_refs": ["wcu-month"]}
   ]
 }

@@ -963,30 +963,65 @@ def existing_capacity(step, component):
             and number(given.get("existing_count")) and given["existing_count"] == count and units * count >= limit)
 
 
+def zero_rate(price):
+    """True when the verified tariff charges zero at every quantity."""
+    if "tiers" not in price:
+        return price.get("unit_price") == 0
+    tiers = price["tiers"]
+    return bool(tiers) and tiers[-1].get("up_to") is None and all(t["unit_price"] == 0 for t in tiers)
+
+
 def setting_delta(plan, component, verified):
-    """Return a step's incremental monthly cost only when its billing evidence covers the change."""
+    """Price this setting from the billed quantities before and after the change."""
     step = first_step(plan)
-    if not step or not isinstance(step.get("changes"), dict) or component["name"] not in step["changes"]:
+    name = component["name"]
+    if (not step or not isinstance(step.get("changes"), dict) or set(step["changes"]) != {name}
+            or not isinstance(step["changes"][name], dict) or step.get("add_components")
+            or step.get("remove_components")):
         return None
-    delta = money(step, "monthly_cost_delta")
-    if not number(delta) or step.get("cost_status") in ("unknown", "unverified"):
-        return None
-    if delta == 0 and not step.get("price_refs") and existing_capacity(step, component):
+    billed = provider(step, name) or {}
+    ref, refs = billed.get("price_ref"), step.get("price_refs")
+    if not ref and not refs and existing_capacity(step, component):
         return 0
-    refs = step.get("price_refs")
-    if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) and ref in verified for ref in refs):
+    if not isinstance(ref, str) or not isinstance(refs, list) or ref not in refs:
         return None
     currency = str(plan.get("currency") or "USD").upper()
-    prices = [verified[ref] for ref in refs]
-    if any(str(p.get("currency")).upper() != currency for p in prices):
-        return None
-    if delta == 0:
-        # A zero rate establishes nothing unless it is the price that bills this component's changed units: any
-        # free entry (inbound transfer, a free tier) could otherwise make a paid increase look free.
-        billed = (provider(step, component["name"]) or {}).get("price_ref")
-        if billed not in refs or any(t.get("unit_price") != 0 for p in prices for t in (p.get("tiers") or [p])):
+    for cited in refs:
+        price = verified.get(cited) if isinstance(cited, str) else None
+        if not price or str(price.get("currency")).upper() != currency:
             return None
-    return delta
+        if cited != ref and not zero_rate(price):
+            return None  # The step also cites a charge with no billed quantity.
+    price = verified[ref]
+    if zero_rate(price):
+        return 0
+
+    # Usage prices need separate demand evidence. Only a recurring price converts these counts to a monthly bill.
+    period = re.fullmatch(r"(?:per\s+)?(?:[a-z]+(?:\s+per\s+|[-/\s]+))?(month|mo|hour|hr)s?",
+                          str(price.get("unit") or "").strip(), re.I)
+    if not period:
+        return None
+    if existing_capacity(step, component):
+        return 0
+    before, after, size = billed.get("existing_count"), billed.get("count"), billed.get("units_per_host")
+    limit = step["changes"][name].get("limit")
+    if not (number(before) and before >= 0 and number(after) and after >= 0 and number(size) and size > 0
+            and number(limit) and math.isclose(before * size, component["limit"]) and math.isclose(after * size, limit)):
+        return None
+    periods = capacity_calc.HOURS_PER_MONTH if period[1].lower() in ("hour", "hr") else 1
+    tiers = price.get("tiers")
+    if tiers:
+        _, old_cost = capacity_calc._tiered(before * periods, tiers)
+        _, new_cost = capacity_calc._tiered(after * periods, tiers)
+        if not number(old_cost) or not number(new_cost):
+            return None
+        delta = new_cost - old_cost
+    else:
+        rate = price.get("unit_price")
+        if not number(rate) or rate < 0:
+            return None
+        delta = (after - before) * periods * rate
+    return delta if number(delta) else None
 
 
 def monthly_amount(delta, currency):
@@ -1026,10 +1061,14 @@ def plan_match(at, subject, component, decision, fields, plan, verified=None, fi
         if not any(math.isclose(limit, value, rel_tol=1e-9) for value in given):
             failures.append(f"{at} Change does not give the new limit {filename} step 1 sets for '{subject}': {limit:g}")
     delta, cost = money(step, "monthly_cost_delta"), fields.get("Cost", "")
-    if decision == "change a setting":
-        delta = setting_delta(plan, component, verified or {})
-    amounts = [float(a.replace(",", "")) for a in re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", cost)]
     cur = str(plan.get("currency") or "USD").upper()
+    if decision == "change a setting":
+        declared = delta
+        delta = setting_delta(plan, component, verified or {})
+        if number(delta) and number(declared) and monthly_amount(declared, cur) != monthly_amount(delta, cur):
+            failures.append(f"{at} {filename} step 1 declares {monthly_amount(declared, cur)} per month, "
+                            f"but the billing evidence gives {monthly_amount(delta, cur)} per month")
+    amounts = [float(a.replace(",", "")) for a in re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", cost)]
     step_cost = monthly_amount(delta, cur) if number(delta) else "unknown"
     card_cost = monthly_amount(amounts[0], cur) if amounts and number(amounts[0]) else "unknown"
     if cost and (card_cost != step_cost or (amounts and not number(amounts[0]))):
@@ -1226,8 +1265,11 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
                 and top_driver(component):
             decision = "change the code"  # one endpoint drives at least half its demand: cutting that is the fix
         elif {"change a setting", "add capacity"} <= allowed:
+            # A provisioned rate limit can be billed per configured unit on the same resource.
+            supply = provider(step, first) if step else None
+            per_unit = component["type"] == "throughput" and (supply or {}).get("units_per_host") in (None, 1)
             adds = step and (step.get("add_components") or
-                             (step.get("provided_by") and not existing_capacity(step, component)))
+                             (step.get("provided_by") and not per_unit and not existing_capacity(step, component)))
             by_setting = component.get("limit_basis", "evidence") == "evidence"
             decision = "add capacity" if (adds if step else not by_setting) else "change a setting"
         elif allowed == {"measure first"} or (allowed - {"keep"} == {"measure first"}):

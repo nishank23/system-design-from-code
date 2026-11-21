@@ -513,16 +513,15 @@ class RelativeTargetCommandTests(unittest.TestCase):
         self.check(repo, out, completed)
         free = completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month")
         self.check(repo, out, free, success=False)
-        # A verified price for the proposed 75 extra units establishes a nonzero delta.
+        # A verified price without the link to this component's billed units cannot price the change.
         artifacts = support.FIXTURES / "terraform_lambda" / "artifacts"
         shutil.copy(artifacts / "plan.json", out / "next.json")
         shutil.copy(artifacts / "prices.json", out)
         shutil.copytree(artifacts / "pages", out / "pages")
-        self.assertIn("- **Cost:** USD 37.50 per month", self.emit(out))
-        self.check(repo, out, completed.replace("**Cost:** unknown", "**Cost:** USD 37.50 per month"))
-        support.edit_json(out / "next.json", lambda p: p["steps"][0].update(monthly_cost_delta=0))
+        support.edit_json(out / "next.json", lambda p: p["steps"][0].pop("provided_by"))
         self.assertIn("- **Cost:** unknown", self.emit(out))
-        self.check(repo, out, free, success=False)
+        self.check(repo, out, completed)
+        self.check(repo, out, completed.replace("**Cost:** unknown", "**Cost:** USD 37.50 per month"), success=False)
         # A free price for something else (inbound transfer) does not make the 75 extra write units free.
         quote = "Inbound data transfer: USD 0.00 per GB."
         (out / "pages" / "transfer.txt").write_text(quote)
@@ -542,6 +541,56 @@ class RelativeTargetCommandTests(unittest.TestCase):
         (out / "pages" / "table-pricing.html").write_text("pricing evidence no longer available")
         self.assertIn("- **Cost:** unknown", self.emit(out))
         self.check(repo, out, completed)
+
+    def test_write_capacity_cost_is_calculated_through_both_card_commands(self):
+        model = support.artifact("terraform_lambda", "model.json")
+        model["target"] = "10x"
+        model["baseline"].update(load=4, status="user-provided", source="user: peak of 4 rps")
+        artifacts = support.FIXTURES / "terraform_lambda" / "artifacts"
+        for filename in ("next.json", "plan.json"):
+            with self.subTest(filename=filename):
+                repo, out = self.run_directory("terraform_lambda", model)
+                shutil.copytree(artifacts / "pages", out / "pages")
+                shutil.copy(artifacts / "prices.json", out)
+                path = out / filename
+                shutil.copy(artifacts / "plan.json", path)
+                draft = self.emit(out)
+                self.assertIn("## Decision: change a setting", draft)
+                self.assertIn("- **Cost:** USD 37.50 per month", draft)
+                priced = fill(draft, change="`infra/main.tf:25` `write_capacity` from `25` to `100`",
+                              check="Table writes from the daily peak hour. Below 25 rps it holds.", after="unknown")
+                self.check(repo, out, priced)
+                forged = priced.replace("37.50", "9,999.00")
+                self.check(repo, out, forged, success=False)
+                support.edit_json(path, lambda p: p["steps"][0].update(monthly_cost_delta=9999))
+                self.assertIn("- **Cost:** USD 37.50 per month", self.emit(out))
+                for card in (priced, forged):
+                    failures = self.check(repo, out, card, success=False)
+                    self.assertTrue(any("9,999.00" in f and "37.50" in f for f in failures), failures)
+                support.edit_json(path, lambda p: p["steps"][0].update(monthly_cost_delta=0))
+                self.assertIn("- **Cost:** USD 37.50 per month", self.emit(out))
+                self.check(repo, out, priced.replace("37.50", "0.00"), success=False)
+                # Inconsistent counts cannot explain the configured increase from 25 to 100.
+                plan = json.loads(path.read_text())
+                plan["steps"][0]["provided_by"]["DynamoDB write capacity"]["existing_count"] = 50
+                path.write_text(json.dumps(plan))
+                self.assertIn("- **Cost:** unknown", self.emit(out))
+                self.check(repo, out, priced.replace("USD 37.50 per month", "unknown"))
+                self.check(repo, out, forged, success=False)
+
+    def test_setting_cost_uses_the_rates_billing_period_and_tiers(self):
+        plan = support.artifact("terraform_lambda", "plan.json")
+        del plan["steps"][0]["monthly_cost_delta"]
+        component = next(c for c in support.artifact("terraform_lambda", "model.json")["components"]
+                         if c["name"] == "DynamoDB write capacity")
+        tiers = [{"up_to": 50, "unit_price": 0.5}, {"up_to": None, "unit_price": 0.25}]
+        for rate, delta in (({"unit": "unit-hour", "unit_price": 0.5}, 75 * 0.5 * 730),
+                            ({"unit": "request", "unit_price": 0.5}, None),
+                            ({"unit": "unit-month", "tiers": tiers}, 25 * 0.5 + 50 * 0.25),
+                            ({"unit": "unit-month", "tiers": tiers[:1]}, None)):
+            with self.subTest(rate=rate):
+                verified = {"wcu-month": {**rate, "currency": "USD"}}
+                self.assertEqual(check_artifacts.setting_delta(plan, component, verified), delta)
 
     def test_zero_incremental_cost_on_existing_hosts(self):
         model = support.artifact("docker_postgres", "model.json")
