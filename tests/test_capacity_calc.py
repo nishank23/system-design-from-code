@@ -8,15 +8,17 @@ import unittest
 import support
 import capacity_calc
 
-# Hand-computed from each fixture's model.json and plan.json.
+# Hand-computed from each fixture's model.json and plan.json. "range" is the break point's low and high ends; they
+# differ, making the break point conditional, when an assumed input carries a range. Firebase: 20 messages/s over an assumed 10% to 50% of orders
+# asking for a text (functions/index.js:13-15 sends one when notify is set), so 200 rps down to 40 rps.
 WANT = {
     "firebase_functions": {"first": "sms provider rate limit", "break_load": 40, "multiplier": 8,
-                           "stop": "target_ready", "steps": 1, "delta": 25},
+                           "range": (40, 200), "stop": "target_ready", "steps": 1, "delta": 25},
     "docker_postgres": {"first": "app DB connection pool", "break_load": 1000, "multiplier": 50,
                         "stop": "steps_exhausted", "steps": 2, "delta": 40},
-    "terraform_lambda": {"first": "DynamoDB write capacity", "break_load": 25, "multiplier": 12.5,
+    "terraform_lambda": {"first": "DynamoDB write capacity", "break_load": 25, "multiplier": 12.5, "range": (25, 25),
                          "stop": "steps_exhausted", "steps": 1, "delta": 37.5},
-    "rails_sidekiq": {"first": "sidekiq job threads", "break_load": 40, "multiplier": 10,
+    "rails_sidekiq": {"first": "sidekiq job threads", "break_load": 40, "multiplier": 10, "range": (20, 80),
                       "stop": "steps_exhausted", "steps": 2, "delta": 75},
 }
 
@@ -39,6 +41,8 @@ class PassTests(unittest.TestCase):
                 self.assertAlmostEqual(failure["multiplier"], want["multiplier"])
                 self.assertAlmostEqual(failure["safe_multiplier"], want["multiplier"] * 0.7)
                 self.assertEqual(failure["status"], "modeled linear break point")
+                span = failure.get("break_load_range")
+                self.assertEqual((span["low"], span["high"]) if span else None, want.get("range"))
 
     def test_fixture_plan_makes_every_scenario_ready(self):
         for name, want in WANT.items():
@@ -61,6 +65,32 @@ class PassTests(unittest.TestCase):
         self.assertTrue(plan["target_ready"])
         self.assertEqual(plan["target"]["name"], "10x")
         self.assertAlmostEqual(component(plan["target"], "sms provider rate limit")["utilization"], 0.25)
+
+    def test_notification_uptake_moves_the_break_point_against_one_quota(self):
+        """One text per order that sets notify; the share that do is assumed, the 20 messages/s quota is not."""
+        for uptake, break_load, at_10x in ((0.1, 200, "ok"), (0.5, 40, "fail")):
+            with self.subTest(uptake=uptake):
+                model = support.artifact("firebase_functions", "model.json")
+                sms = next(c for c in model["components"] if c["name"] == "sms provider rate limit")
+                sms.update(per_request=uptake, ranges={"per_request": {"low": uptake, "high": uptake}})
+                result = capacity_calc.analyze(model)
+                self.assertEqual(sms["limit"], 20)
+                self.assertEqual(result["first_failure"]["component"], "sms provider rate limit")
+                self.assertAlmostEqual(result["first_failure"]["break_load"], break_load)
+                row = component(scenario(result, "10x"), "sms provider rate limit")
+                self.assertAlmostEqual(row["demand"], 50 * uptake)  # 10x of the assumed 5 rps
+                self.assertEqual(row["status"], at_10x)
+
+    def test_assumed_uptake_makes_the_target_conditional(self):
+        model = support.artifact("firebase_functions", "model.json")
+        model["target"] = "10x"
+        result = capacity_calc.analyze(model)
+        self.assertEqual(result["first_failure"]["assumed_inputs"], ["per_request"])
+        robust = result["robustness"]
+        self.assertTrue(robust["target_ready_changes"])
+        cases = {c["case"]: c["target_ready"] for c in robust["cases"]}
+        self.assertIs(cases["sms provider rate limit per_request 0.1"], True)
+        self.assertIs(cases["every assumed input at its earliest break"], False)
 
     def test_concurrency_demand_uses_hold_time(self):
         result = capacity_calc.analyze(support.artifact("docker_postgres", "model.json"))

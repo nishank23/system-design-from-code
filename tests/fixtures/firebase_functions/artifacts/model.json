@@ -59,10 +59,17 @@
     },
     {
      "cite": "functions/index.js:13-15",
-     "quote": "await sendSms(req.body.phone, order.id);"
+     "quote": "if (req.body.notify) {\n      await sendSms(req.body.phone, order.id);"
     }
    ],
-   "basis": "documented"
+   "basis": "assumed",
+   "ranges": {
+    "per_request": {
+     "low": 0.1,
+     "high": 0.5
+    }
+   },
+   "verify_with": "share of createOrder requests with notify set, from request logs at the daily peak"
   }
  ]
 }

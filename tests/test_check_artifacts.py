@@ -571,7 +571,9 @@ class ReportClaimTests(ArtifactCase):
                 self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_report_must_state_the_break_point_as_printed(self):
-        want = "REPORT.md does not state the first failure's break point as capacity_calc.py prints it: '40 rps'"
+        # The SMS share is assumed (10% to 50% of orders), so the break point is the conditional range.
+        want = ("REPORT.md does not state the first failure's break point as the range capacity_calc.py prints: "
+                "'40 rps to 200 rps'")
         for new in ("400 rps", "140 rps", "40.5 rps", "40 requests per second", "0.40 rps", "8x the baseline"):
             with self.subTest(new=new):
                 checks, _ = self.assert_fails_with("firebase_functions", replace_in_report("40 rps", new), want)
@@ -597,7 +599,7 @@ class ReportClaimTests(ArtifactCase):
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assert_fails_with("firebase_functions",
                                lambda repo, out: (zero(repo, out), replace_in_report("40 rps", "50 rps")(repo, out)),
-                               "as capacity_calc.py prints it: '40 rps'")
+                               "as the range capacity_calc.py prints: '40 rps to 200 rps'")
 
     def test_user_number_without_baseline_users_fails(self):
         claims = ("The system handles about 2,000,000 active users today.",
