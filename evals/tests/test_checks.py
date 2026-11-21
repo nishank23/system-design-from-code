@@ -153,8 +153,11 @@ class ArtifactChecks(unittest.TestCase):
         self.assertFails("REPORT.md:6 describes traffic as measured")
 
     def test_measured_input_allows_claim(self):
-        self.model["baseline"].update(status="measured", source="app.py:1")
-        self.ws.art["REPORT.md"] += "Current traffic peaks at 40 rps (app.py).\n"
+        quote = "API requests 2026-10-01 to 2026-10-02 observed peak 1 rps"
+        (self.ws.repo / "traffic.log").write_text(quote)
+        self.model["baseline"].update(status="measured", source="traffic.log:1", observation={
+            "workload": "API requests", "window_start": "2026-10-01", "window_end": "2026-10-02", "quote": quote})
+        self.ws.art["REPORT.md"] += "Current traffic peaks at 1 rps (traffic.log).\n"
         self.assertEqual(self.ws.run()[0], 0)
 
     def test_measured_claim_must_name_a_measured_source(self):

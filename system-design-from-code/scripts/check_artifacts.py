@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
 import check_prices  # noqa: E402
 import compare_runs  # noqa: E402
+import ingest_metrics  # noqa: E402
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".next",
              "target", ".terraform", ".tox", ".mypy_cache", ".pytest_cache", "vendor"}
@@ -416,6 +417,111 @@ def source_resolves(repo, source):
     return bool(re.match(r"https?://\S+$", str(source or ""))) or repo_file(repo, source)
 
 
+def summary_peak_error(path, value, unit):
+    """Check a saved peak-window JSON result, including rates split by endpoint."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return f"cannot read the saved traffic result: {error}"
+    if not isinstance(data, dict):
+        return "use ingest_metrics.py for a timestamped JSON series"
+    start, _, end = str(data.get("window", "")).partition("/")
+    begins, ends = ingest_metrics._time(start), ingest_metrics._time(end)
+    duration = re.fullmatch(r"PT(\d+(?:\.\d+)?)[HMS]", end)
+    if begins is None or not ((ends and ends > begins) or (duration and float(duration[1]) > 0)):
+        return "the saved peak result needs a dated window with an end or positive duration"
+    endpoints = data.get("endpoints")
+    if isinstance(endpoints, dict) and endpoints:
+        if not re.search(r"\b(?:peak|busiest)\b", str(data.get("source", "")), re.I):
+            return "the saved result must identify a peak window for its endpoints"
+        rates = [row.get("requests_per_second") for row in endpoints.values() if isinstance(row, dict)]
+        if (not all(name.strip() for name in endpoints) or len(rates) != len(endpoints)
+                or not all(number(rate) and rate >= 0 for rate in rates)):
+            return "every endpoint in the observed workload needs its request rate for the same window"
+        peak = sum(rates)
+    else:
+        workload, routes = data.get("workload"), data.get("routes")
+        named_routes = isinstance(routes, dict) and routes and all(name.strip() for name in routes)
+        if not (isinstance(workload, str) and workload.strip()) and not named_routes:
+            return "the saved peak result must identify the observed workload"
+        peak = data.get("peak_requests_per_second", data.get("peak_rps"))
+    if not number(peak) or peak < 0:
+        return "the saved result must identify the observed peak in requests per second"
+    if unit.lower() not in capacity_calc.SECOND_UNITS or not math.isclose(value, peak):
+        return f"the saved result shows {peak:g} rps, the model claims {value:g} {unit}"
+    return None
+
+
+def measured_baseline_error(repo, base):
+    """Replay the cited traffic series, or check an observed peak quoted from a saved result."""
+    source = base.get("source")
+    cite = CITATION.fullmatch(str(source or ""))
+    path = resolve(repo, cite[1] if cite else str(source or ""))
+    obs = base.get("observation")
+    if path is None:
+        return "source is not a repo path to a traffic export or saved observation"
+    value = base.get("load", base.get("rps"))
+    unit = base.get("load_unit", "rps")
+    if value is None and isinstance(base.get("users"), dict):
+        derived = {**base, "users": dict(base["users"])}
+        try:
+            capacity_calc._users(derived)
+        except ValueError as error:
+            return str(error)
+        value = derived.get("load")
+    if not number(value) or not isinstance(unit, str) or not unit.strip():
+        return "give the observed load and its unit"
+    if not cite and obs is None and path.suffix.lower() == ".json":
+        return summary_peak_error(path, value, unit)
+    if not cite or not isinstance(obs, dict):
+        return "cite the observed value, unit, workload and time window in a traffic export or saved measurement"
+    workload = obs.get("workload")
+    if not isinstance(workload, str) or not workload.strip():
+        return "identify the observed workload in the cited source"
+
+    if "timestamp" in obs or path.suffix.lower() == ".csv":
+        columns = {key: obs[key] for key in ("count", "rate") if key in obs}
+        if (len(columns) != 1 or not all(isinstance(col, str) and col.strip()
+                                         for col in (obs.get("timestamp"), *columns.values()))):
+            return "use ingest_metrics.py with the timestamp and one count or rate column"
+        try:
+            result = ingest_metrics.ingest(cite[1], obs["timestamp"], obs.get("bucket_seconds"),
+                                           workload=workload, root=repo, **columns)
+        except (ValueError, OverflowError) as error:
+            return str(error)
+        measured = result["baseline"]
+        if measured is None:
+            return result["peak_source"]["reason"]
+        if measured["source"] != source:
+            return "the cited rows differ from the export's observed rows"
+        for field in ("workload", "window_start", "window_end"):
+            if obs.get(field) != measured["observation"][field]:
+                return f"{field} differs from the export ({measured['observation'][field]})"
+        if unit.lower() not in capacity_calc.SECOND_UNITS or not math.isclose(value, measured["load"]):
+            return f"the export shows {measured['load']:g} rps, the model claims {value:g} {unit}"
+        return None
+
+    # A saved query or log summary can report a peak directly, including non-request workloads.
+    quote = obs.get("quote")
+    start, end = obs.get("window_start"), obs.get("window_end")
+    if not all(isinstance(field, str) and field.strip() for field in (quote, start, end)):
+        return "quote the observed peak with its unit, workload, window_start and window_end"
+    begins, ends = ingest_metrics._time(start), ingest_metrics._time(end)
+    if begins is None or ends is None or begins >= ends:
+        return "the observation needs a valid time window with its start before its end"
+    error = evidence_error(repo, {"cite": source, "quote": quote})
+    if error:
+        return error
+    if not all(field in quote for field in (workload, start, end)):
+        return "the cited quote must identify the workload and both ends of the time window"
+    amounts = re.findall(r"\b(?:observed|recorded|measured)\s+peak\b(?:\s+(?:traffic|load|rate))?"
+                         r"[\s:=]*(?:(?:of|was|at)\s+)?"
+                         r"(\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*" + re.escape(unit) + r"(?!\w)", quote, re.I)
+    if not any(math.isclose(value, float(amount.replace(",", ""))) for amount in amounts):
+        return f"the cited quote must show an observed peak of {value:g} {unit}"
+    return None
+
+
 def check_traffic(repo, model, docs):
     failures = []
     inputs = [("baseline", model.get("baseline", {}))]
@@ -426,7 +532,11 @@ def check_traffic(repo, model, docs):
         status = item.get("status")
         if status and status not in PROVENANCE:
             failures.append(f"model.json {label} status '{status}' is not one of {PROVENANCE}")
-        if status == "measured" and not source_resolves(repo, item.get("source")):
+        if label == "baseline" and status == "measured":
+            error = measured_baseline_error(repo, item)
+            if error:
+                failures.append(f"model.json measured baseline: {error}")
+        elif status == "measured" and not source_resolves(repo, item.get("source")):
             failures.append(f"model.json {label} is measured but source is not a repo path or http(s) URL")
     measured = [item for _, item in inputs if item.get("status") == "measured"]
     tokens = set()
@@ -902,6 +1012,35 @@ def traffic_check(limit, component):
     return f"{read} Today's threshold is {threshold}. At or above it, the target can reach the modeled limit."
 
 
+def proposed_capacity_fields(model, step, component, target):
+    """Finish a capacity card when a concrete proposal supplies the resource and new limit."""
+    if not step or not isinstance(step.get("changes"), dict) or not isinstance(step.get("title"), str):
+        return None
+    change = step["changes"].get(component["name"])
+    title = step["title"].strip()
+    if not isinstance(change, dict) or not number(change.get("limit")) or change["limit"] <= component["limit"]:
+        return None
+    # A title without the proposed quantity still needs its resource and size filled in.
+    if not stated(title, f"{change['limit']:g}"):
+        return None
+    try:
+        revised = capacity_calc.apply_step(model["components"], step, 1)
+        rows = target_rows({**model, "components": revised})
+    except (ValueError, KeyError, TypeError):
+        return None
+    failed = [row for row in rows.values() if row["status"] == "fail"]
+    after = "none at this target after the proposed change"
+    if failed:
+        next_row = max(failed, key=lambda row: row["utilization"])
+        following = next(c for c in revised if c["name"] == next_row["name"])
+        point, _ = conditional_points(capacity_calc.conditional_limit(following, model["baseline"], target))
+        after = f"{following.get('label') or following['name']} at {point}, not enough for the target"
+    check = traffic_check(capacity_calc.conditional_limit(component, model["baseline"], target), component)
+    if component["type"] == "cpu" and component.get("basis") != "measured":
+        check += " Measure CPU seconds per request at peak."
+    return title, check, after
+
+
 def mentioned(text, components):
     """(the first modelled component a card line names, problem with how it names it). A card uses a
     component's plain label; the name model.json gives it is for the model."""
@@ -1130,14 +1269,16 @@ def guessed_load(base, repo=None, out=None):
     return (base or {}).get("status", "unknown") in ("assumed", "unknown")
 
 
-def fails_today(block, base, component):
-    """(True, low) when the low end of the first failure's break range (or its break point) is at or below
-    today's load and the component's inputs are not measured: then the model cannot say the system works now.
-    With measured inputs a break below baseline.load is a finding about that load, not doubt about the model."""
-    low = (block.get("break_load_range") or {}).get("low", block.get("break_load"))
+def fails_today(base, component):
+    """Check the selected component's earliest break against today's data or traffic in the same units."""
     if not component or component.get("basis") == "measured" or guessed_load(base):
-        return False, low
-    return bool(number(low) and number(base.get("load")) and base["load"] > 0 and low <= base["load"]), low
+        return False, None
+    earliest = capacity_calc._variant(component, "low")
+    if component["type"] == "storage":
+        current, low = base.get("data_gb"), capacity_calc.break_point(earliest, base)
+    else:
+        current, low = base["load"], capacity_calc._rank(earliest, base)
+    return bool(number(low) and number(current) and 0 < current and low <= current), low
 
 
 GUESSED_INPUTS = ("hold_ms", "cpu_ms", "per_request", "hit_ratio")
@@ -1237,17 +1378,17 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
     rows = {end: target_rows(normal, end) for end in (None, "low", "high")}
     if rows[None] is None:
         raise ValueError("model.json has no target; set the load the decision is for")
-    block, base = result["first_failure"], normal["baseline"]
-    first = block.get("component")
+    target, base = result["target"], normal["baseline"]
+    first = capacity_calc.target_subject(target, result["first_failure"].get("component"))
     if not first:
         raise ValueError("no first failure is modelled; write the card by hand")
     component = next(c for c in normal["components"] if c["name"] == first)
     label = component.get("label")
     if not (isinstance(label, str) and label.strip()):
         raise ValueError(f"model.json component '{first}' has no label; a card names it by its label")
-    row = next(r for r in result["scenarios"][0]["components"] if r["name"] == first)
+    row = rows[None][first]
     counted = "users" in base
-    today, low = fails_today(block, base, component)
+    today, _ = fails_today(base, component)
     robust = result.get("robustness")
     flips = bool(robust and robust["action_changes"])
     guessed = guessed_load(base)
@@ -1277,10 +1418,12 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         else:
             raise ValueError(f"'{first}' {reason}, but another component is over the warn level at the target; "
                              "write the card by hand")
-    target = result["target"]
     # The break point exactly as check_card compares it.
     options = break_points(component, base)
-    if counted and row.get("break_users") is not None:
+    split = target["load_factor"] != target["data_factor"]
+    if split:
+        phrase, _ = conditional_points(row["conditional_limit"])
+    elif counted and row.get("break_users") is not None:
         phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
     elif component["type"] == "storage":
         phrase = " to ".join(options[1])
@@ -1291,6 +1434,8 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         peak = capacity_calc.fmt_point(base["load"], base["load_unit"])
         origin = f" from {base['source']}" if base["status"] == "measured" else ""
         goal += f" ({target['load_factor']:g}x the {base['status']} baseline of {peak}{origin})"
+    if split and target["data_gb"] is not None:
+        goal += f" and {capacity_calc.fmt_point(target['data_gb'], 'GB')} ({target['data_factor']:g}x data)"
     opening = f"{label} is the first limit, at {phrase}" if decision == "keep" else f"{label} breaks first at {phrase}"
     basis = component.get("limit_basis", "evidence")
     evidence = [e for e in component.get("evidence") or [] if isinstance(e, dict) and e.get("quote")]
@@ -1325,6 +1470,9 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
             factors += f" and {target['data_factor']:g}x data"
         limit = phrase if phrase == "no modeled limit" else f"a modeled limit of {phrase}"
         why = f"For the conditional {factors} target, {label} has {limit}. Today's peak traffic is unknown.{drives} {source}"
+    elif split:
+        why = (f"{label} reaches {row['utilization']:.0%} of its limit at the target of {goal}. "
+               f"Its modeled limit at that target is {phrase}.{drives}{decides} {source}")
     else:
         why = f"{opening}; the target is {goal}.{drives}{decides} {source}"
     if decision == "change a setting" or (decision in CHANGES and step):
@@ -1378,6 +1526,10 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         "<fill: the label and break point capacity_calc.py prints for the change written as a one-step plan in next.json>")
     if guessed:
         after = "unknown until today's load is known"
+    if decision == "add capacity":
+        proposal = proposed_capacity_fields(normal, step or first_step(read_next_plan(out)), component, target)
+        if proposal:
+            change, check, after = proposal
     lines = [f"## Decision: {decision}", f"- **Why:** {why}", f"- **Change:** {change}", f"- **Cost:** {cost}",
              f"- **Check first:** {check}", f"- **Next limit after this:** {after}"]
     text = "\n".join(lines) + "\n"
@@ -1413,16 +1565,12 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
         failures.append("model.json has no target; a decision card needs the load the decision is for")
     components = {c["name"]: c for c in normal["components"]} if normal else {}
     base = normal["baseline"] if normal else {}
-    first = fresh[0]["first_failure"].get("component") if fresh else None
-    saved = {row["name"]: row for row in fresh[0]["scenarios"][0]["components"]} if fresh else {}
+    target = fresh[0].get("target") if fresh else None
+    first = capacity_calc.target_subject(target, fresh[0]["first_failure"].get("component")) if target else None
     counted = "users" in base
-    # The low end of the first failure's range at or below today's load: the model cannot say the system works now.
-    block = fresh[0]["first_failure"] if fresh else {}
-    today, low = fails_today(block, base, components.get(first)) if first else (False, None)
     judged = bool(rows and rows[None])
     robust = fresh[0].get("robustness") if fresh else None
     guessed = bool(base) and guessed_load(base)
-    defaults = env_defaults(components[first]) if first in components else []
     urgent = {first} | ({n for n, row in rows["low"].items() if row["status"] == "fail"} if judged else set())
     subjects = []
     next_plan = read_next_plan(out) if cards[0]["decision"] in CHANGES else None
@@ -1438,7 +1586,10 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                 failures.append(f"{at} has no '{label}' line")
         why = re.sub(r"[*`]", "", fields.get("Why", ""))
         subject, naming = mentioned(why, components)
-        conditional = rows[None][subject].get("conditional_limit") if judged and subject else None
+        today, low = fails_today(base, components.get(subject))
+        defaults = env_defaults(components[subject]) if subject else []
+        row = rows[None][subject] if judged and subject else {}
+        target_limit = row.get("conditional_limit")
         computed["cards"].append({"decision": decision, "component": subject, "words": words})
         rate = RATE.search(re.sub(r"[*`]", "", card["text"])) if counted else None
         if rate:
@@ -1451,12 +1602,12 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
         if subject:
             # The number, as the calculator gives it: storage in GB; with baseline.users, active users to two
             # significant figures; otherwise the break point or both ends of its range.
-            options, row = break_points(components[subject], base), saved.get(subject, {})
-            if conditional:
-                phrase, _ = conditional_points(conditional)
+            options = break_points(components[subject], base)
+            if target_limit:
+                phrase, _ = conditional_points(target_limit)
                 if not stated(why, phrase):
                     failures.append(f"{at} Why must identify the target's modeled limit for '{subject}': {phrase}")
-                if decision == "measure first" and not re.search(
+                if guessed and decision == "measure first" and not re.search(
                         r"\b(?:if|conditional|hypothetical|assumed|assuming|unknown|unmeasured|would|depends)\b",
                         CODE_SPAN.sub("", fields.get("Why", "")), re.I):
                     failures.append(f"{at} Why must qualify the target as conditional on today's traffic")
@@ -1468,7 +1619,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                     and not any(option and all(stated(why, point) for point in option) for option in options):
                 failures.append(f"{at} Why does not state the break point of '{subject}' as capacity_calc.py prints "
                                 f"it: '{' to '.join(options[0] or options[1])}'")
-            if counted and not conditional and row.get("break_users") is not None:
+            if counted and not target_limit and row.get("break_users") is not None:
                 phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
                 if people(phrase) not in people(why):
                     failures.append(f"{at} Why does not state the break point of '{subject}' in active users as "
@@ -1480,12 +1631,15 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                 failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' "
                                 "or a component that can fail at the target")
         if n == 1 and today and decision in DECISIONS:
-            unit, check = base["load_unit"], fields.get("Check first", "")
+            storage = components[subject]["type"] == "storage"
+            unit = "GB" if storage else base["load_unit"]
+            current = base["data_gb"] if storage else base["load"]
+            check = fields.get("Check first", "")
             if decision != "measure first":
                 failures.append(
                     f"{at} decision '{decision}' does not match capacity.json: the low end of the first failure's range "
                     f"({capacity_calc.fmt_point(low, unit)}) is at or below today's load "
-                    f"({capacity_calc.fmt_point(base['load'], unit)}), so the model cannot say the system works now; "
+                    f"({capacity_calc.fmt_point(current, unit)}), so the model cannot say the system works now; "
                     "the decision is measure first")
             elif LOAD_TEST.search(check):
                 failures.append(f"{at} Check first must name a measurement from the running system, not a load test: "
@@ -1496,7 +1650,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                             "baseline establishes today's traffic")
         elif n == 1 and defaults and decision in DECISIONS:
             if decision != "measure first":
-                failures.append(f"{at} decision '{decision}' rests on the code's defaults: the limit of '{first}' is what "
+                failures.append(f"{at} decision '{decision}' rests on the code's defaults: the limit of '{subject}' is what "
                                 f"the code falls back to when {', '.join(defaults)} "
                                 f"{'is' if len(defaults) == 1 else 'are'} not set, and the deployment may set another; "
                                 "the decision is measure first, and Check first reads their deployed values")
@@ -1585,12 +1739,13 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                             "(for example container CPU seconds per request at peak)")
         if decision == "measure first":
             failures += measure_first_errors(at, fields.get("Check first", ""), repo, out,
-                                             robust if n == 1 and not guessed else None, components, conditional)
+                                             robust if n == 1 and not guessed else None, components,
+                                             target_limit if guessed else None)
             unread = [name for name in defaults if n == 1 and fields.get("Check first")
                       and not PLACEHOLDER.search(fields["Check first"]) and name not in fields["Check first"]]
             if unread:
                 failures.append(f"{at} Check first must read the deployed value of {', '.join(unread)}: the limit of "
-                                f"'{first}' is the code's default for it")
+                                f"'{subject}' is the code's default for it")
         if fields.get("Check first") and NOTHING.match(fields["Check first"]):
             failures.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
         after = re.sub(r"[*`]", "", fields.get("Next limit after this", ""))

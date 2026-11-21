@@ -483,20 +483,121 @@ class RelativeTargetCommandTests(unittest.TestCase):
                 failures = self.check(repo, out, draft.replace("2.5 rps", "25 rps"), success=False)
                 self.assertTrue(any("2.5 rps" in failure for failure in failures), failures)
 
+    def test_independent_traffic_and_data_targets_select_the_failing_resource(self):
+        traffic = {"name": "traffic surge", "load_factor": 10, "data_factor": 1}
+        data = {"name": "data growth", "load_factor": 1, "data_factor": 10}
+        model = {"name": "events", "scenarios": [1, traffic, data],
+                 "baseline": {"load": 10, "load_unit": "rps", "data_gb": 10, "status": "user-provided",
+                              "source": "user reported 10 rps and 10 GB"},
+                 "components": [
+                     {"name": "writes", "label": "table writes", "type": "throughput", "limit": 50, "per_request": 1,
+                      "limit_basis": "assumed", "evidence": [{"cite": "events.md:1", "quote": "one write per event"}]},
+                     {"name": "volume", "label": "database storage", "type": "storage", "limit": 25, "per_gb": 1,
+                      "limit_basis": "assumed", "evidence": [{"cite": "events.md:2", "quote": "one GB stored per GB ingested"}]}]}
+        cases = ((traffic, "writes", "table writes", "Add two provisioned write partitions for 150 rps total."),
+                 (data, "volume", "database storage", "Add 125 GB to the database volume for 150 GB total."))
+        cards = []
+        for target, subject, label, proposal in cases:
+            with self.subTest(target=target["name"]):
+                model["target"] = target["name"]
+                repo, out = self.run_directory("terraform_lambda", model)
+                (repo / "events.md").write_text("one write per event\none GB stored per GB ingested\n")
+                step = {"title": proposal, "changes": {subject: {"limit": 150}}, "monthly_cost_delta": None,
+                        "cost_status": "unknown"}
+                (out / "next.json").write_text(json.dumps({"steps": [step]}))
+                draft = self.emit(out)
+                capacity = json.loads((out / "capacity.json").read_text())
+                self.assertEqual(capacity["first_failure"]["component"], "volume")
+                self.assertEqual(capacity["target"]["failed_components"], [subject])
+                why = check_artifacts.parse_cards(draft)[0][0]["fields"]["Why"]
+                self.assertIn(label, why)
+                self.assertIn("100 rps" if subject == "writes" else "100 GB", why)
+                self.check(repo, out, draft)
+                checked = json.loads((out / "checks.json").read_text())
+                self.assertEqual(checked["computed"]["decision"]["cards"][0]["component"], subject)
+                cards.append((repo, out, draft))
+        for (repo, out, _), (_, _, other_card) in zip(cards, reversed(cards)):
+            failures = self.check(repo, out, other_card, success=False)
+            self.assertTrue(any("first card is about" in failure for failure in failures), failures)
+
+        model["baseline"].update(status="assumed", source="conditional traffic scenario")
+        for target, subject, label, _ in cases:
+            with self.subTest(conditional=target["name"]):
+                model["target"] = target["name"]
+                repo, out = self.run_directory("terraform_lambda", model)
+                (repo / "events.md").write_text("one write per event\none GB stored per GB ingested\n")
+                draft = self.emit(out)
+                self.assertIn("## Decision: measure first", draft)
+                self.assertIn(label, check_artifacts.parse_cards(draft)[0][0]["fields"]["Why"])
+                self.check(repo, out, draft)
+
     def test_relative_target_uses_the_peak_from_an_observed_window(self):
         model = support.artifact("docker_postgres", "model.json")
         model["target"] = "10x"
         repo, out = self.run_directory("docker_postgres", model)
-        shutil.copy(support.FIXTURES / "metrics" / "hourly_counts.csv", repo)
-        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "ingest_metrics.py", "hourly_counts.csv",
-                                 "--timestamp", "ts", "--count", "requests", "--bucket-seconds", "3600"],
+        shutil.copy(support.FIXTURES / "metrics" / "hourly_counts.csv", repo / "items-api.csv")
+        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "ingest_metrics.py", "items-api.csv",
+                                 "--workload", "items-api", "--timestamp", "ts", "--count", "requests",
+                                 "--bucket-seconds", "3600"],
                                 cwd=repo, check=True, capture_output=True, text=True)
         model["baseline"] = json.loads(result.stdout)["baseline"]
         (out / "model.json").write_text(json.dumps(model))
         draft = self.emit(out)
         self.assertIn("## Decision: keep", draft)
-        self.assertIn("400 rps (10x the measured baseline of 40 rps from hourly_counts.csv", draft)
+        self.assertIn("400 rps (10x the measured baseline of 40 rps from items-api.csv", draft)
         self.check(repo, out, fill(draft, check=LIVE_CHECK))
+
+    def test_dockerfile_cannot_establish_a_measured_peak_of_20_rps(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "10x"
+        model["baseline"].update(status="measured", source="Dockerfile:6")
+        repo, out = self.run_directory("docker_postgres", model)
+        failures = self.check(repo, out, fill(self.emit(out), check=LIVE_CHECK), success=False)
+        self.assertTrue(any("measured baseline" in failure for failure in failures), failures)
+        model["baseline"].update(status="user-provided", source="user: items-api peaks at 20 rps")
+        (out / "model.json").write_text(json.dumps(model))
+        self.check(repo, out, fill(self.emit(out), check=LIVE_CHECK))
+
+    def test_measured_20_rps_matches_the_exported_series_and_window(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "10x"
+        repo, out = self.run_directory("docker_postgres", model)
+        export = repo / "traffic.csv"
+        export.write_text("time,workload,rps\n" + "".join(
+            f"2026-10-01T{hour:02d}:00:00Z,items-api,{20 if hour == 18 else 8}\n" for hour in range(24)))
+        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "ingest_metrics.py", export.name,
+                                 "--timestamp", "time", "--rate", "rps", "--bucket-seconds", "3600"],
+                                cwd=repo, check=True, capture_output=True, text=True)
+        base = json.loads(result.stdout)["baseline"]
+        self.assertEqual(base["load"], 20)
+        model["baseline"] = base
+        (out / "model.json").write_text(json.dumps(model))
+        card = fill(self.emit(out), check=LIVE_CHECK)
+        self.check(repo, out, card)
+        for field, value in (("workload", "billing-jobs"), ("window_end", "2026-10-03T00:00:00Z")):
+            with self.subTest(field=field):
+                changed = {**base, "observation": {**base["observation"], field: value}}
+                (out / "model.json").write_text(json.dumps({**model, "baseline": changed}))
+                failures = self.check(repo, out, fill(self.emit(out), check=LIVE_CHECK), success=False)
+                self.assertTrue(any("measured baseline" in failure for failure in failures), failures)
+        (out / "model.json").write_text(json.dumps(model))
+        export.write_text(export.read_text().replace("items-api,20", "items-api,30"))
+        failures = self.check(repo, out, card, success=False)
+        self.assertTrue(any("measured baseline" in failure and "30" in failure for failure in failures), failures)
+
+    def test_saved_peak_observation_must_support_the_claimed_value_and_unit(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "10x"
+        repo, _ = self.run_directory("docker_postgres", model)
+        quote = "items-api 2026-10-01 to 2026-10-02 observed peak 20 rps, average 8 rps, target peak 50 rps"
+        (repo / "traffic.log").write_text(quote + "\n")
+        model["baseline"].update(status="measured", source="traffic.log:1", observation={
+            "workload": "items-api", "window_start": "2026-10-01", "window_end": "2026-10-02", "quote": quote})
+        self.assertEqual(check_artifacts.check_traffic(repo, model, {}), [])
+        for change in ({"load": 8}, {"load": 50}, {"load_unit": "jobs/hour"}):
+            with self.subTest(change=change):
+                altered = {**model, "baseline": {**model["baseline"], **change}}
+                self.assertTrue(check_artifacts.check_traffic(repo, altered, {}))
 
     def test_provisioned_write_capacity_uses_supplied_peak_and_unknown_cost(self):
         model = support.artifact("terraform_lambda", "model.json")

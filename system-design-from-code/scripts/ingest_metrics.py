@@ -11,12 +11,15 @@ a list of objects. ``--timestamp`` names the column with each bucket's start
 the traffic column with exactly one of ``--count`` (requests in the bucket) or
 ``--rate`` (requests per second over the bucket). ``--bucket-seconds`` is the
 bucket size. ``--users`` names a column of daily active users and adds
-``baseline.users``.
+``baseline.users``. For a checked baseline the export must identify the workload
+in a ``workload`` column or through ``--workload`` naming the scoped file,
+directory or traffic column.
 
 Prints JSON: ``peak_rps``, ``p95_rps``, ``p99_rps``, ``average_rps``,
 ``peak_to_average``, ``window_start``, ``window_end``, ``sample_count``, the ``gaps`` and
 ``rejected_rows`` it found, and a ``baseline`` block to paste into model.json
-with status ``measured`` and source ``<file>:<row range>``. Rows are CSV line
+with status ``measured``, source ``<file>:<row range>``, and the observed series,
+column mapping and window needed to replay the measurement. Rows are CSV line
 numbers (the header is line 1) or 1-based JSON list positions. Run it from the
 analysed repository with a repository-relative path so the source resolves.
 
@@ -100,7 +103,7 @@ def _percentile(ordered, share):
     return ordered[max(math.ceil(share * len(ordered)), 1) - 1]
 
 
-def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
+def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None, workload=None, *, root=None):
     """Summarise one export. Raises ValueError on input that cannot be summarised."""
     if (count is None) == (rate is None):
         fail("name the traffic column with exactly one of --count or --rate")
@@ -108,13 +111,15 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
             or not math.isfinite(bucket_seconds) or bucket_seconds <= 0:
         fail("--bucket-seconds must be a positive number")
     path = Path(path)
-    rows = _rows(path)
+    rows = _rows(root / path if root is not None else path)
     value_column = count if count is not None else rate
     for column in filter(None, (timestamp, value_column, users)):
         if not any(column in row for _, row in rows):
             fail(f"{path}: no column '{column}'")
 
     samples, rejected, user_values = [], [], []
+    labeled = any("workload" in row for _, row in rows)
+    workloads = set()
     for n, row in rows:
         moment, value = _time(row.get(timestamp)), _number(row.get(value_column))
         if moment is None:
@@ -123,6 +128,11 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
             rejected.append({"row": n, "column": value_column, "value": row.get(value_column),
                              "reason": "not a nonnegative number"})
         else:
+            if labeled:
+                label = row.get("workload")
+                if not isinstance(label, str) or not label.strip():
+                    fail(f"{path}: row {n} has no workload label")
+                workloads.add(label.strip())
             samples.append((moment, value / bucket_seconds if count is not None else value, n))
             if users is not None:
                 active = _number(row.get(users))
@@ -133,6 +143,15 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
                     user_values.append(active)
     if not samples:
         fail(f"{path}: no row has a readable timestamp and a numeric '{value_column}'")
+    if len(workloads) > 1:
+        fail(f"{path}: export one workload at a time; found {', '.join(sorted(workloads))}")
+    if workloads:
+        label = workloads.pop()
+        if workload is not None and workload != label:
+            fail(f"{path}: observed workload is '{label}', not '{workload}'")
+        workload = label
+    elif workload is not None and workload not in path.parts and workload != path.stem and workload != value_column:
+        fail(f"{path}: identify the workload by its export name, directory or traffic column, or export a workload label")
 
     samples.sort(key=lambda s: s[0])
     gaps = []
@@ -181,11 +200,16 @@ def ingest(path, timestamp, bucket_seconds, count=None, rate=None, users=None):
                   "Export at least 24 hours, or model a named scenario with status 'assumed'.")
     elif peak == 0:
         reason = "Every observed bucket is 0, so the export shows no traffic to take a peak from."
+    elif not workload:
+        reason = "Identify the observed workload with a workload column or --workload naming the scoped export or traffic series."
 
     baseline = None
     if reason is None:
+        observation = {"workload": workload,
+                       "window_start": _iso(start), "window_end": _iso(end), "timestamp": timestamp,
+                       "bucket_seconds": bucket_seconds, "count" if count is not None else "rate": value_column}
         baseline = {"load": peak, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
-                    "status": "measured", "source": source}
+                    "status": "measured", "source": source, "observation": observation}
         if users is not None:
             if not user_values or sum(user_values) == 0:
                 fail(f"{path}: column '{users}' has no positive number to take active users from")
@@ -213,9 +237,10 @@ def main(argv=None):
     traffic.add_argument("--rate", help="column holding requests per second")
     ap.add_argument("--bucket-seconds", type=float, required=True, help="bucket size in seconds")
     ap.add_argument("--users", help="column holding daily active users; adds baseline.users")
+    ap.add_argument("--workload", help="workload label, or the scoped export name, directory or traffic column")
     args = ap.parse_args(argv)
     try:
-        result = ingest(args.export, args.timestamp, args.bucket_seconds, args.count, args.rate, args.users)
+        result = ingest(args.export, args.timestamp, args.bucket_seconds, args.count, args.rate, args.users, args.workload)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

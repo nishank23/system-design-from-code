@@ -8,7 +8,7 @@ Read when writing `model.json` or `plan.json`.
 {
   "name": "shop-api",
   "baseline": { "load": 40, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
-                "data_gb": 25, "status": "measured", "source": "ops/metrics.csv:2" },
+                "data_gb": 25, "status": "user-provided", "source": "user reported a peak of 40 rps for shop-api" },
   "scenarios": [1, 10, 100],
   "components": [
     { "name": "gunicorn workers", "type": "concurrency", "per_request": 1, "hold_ms": 180, "limit": 8,
@@ -48,15 +48,17 @@ Read when writing `model.json` or `plan.json`.
 
 **Queueing.** Optional `"queueing": "mmc"` on a concurrency component treats its `limit` as servers in an M/M/c queue (Erlang C; Kingman's approximation is its heavy-traffic limit): latency rises before the pool is exhausted. Each row gains `latency` (`servers`, `wait_probability`, `mean_latency_multiplier`, `p95_latency_multiplier`: p95 of wait plus hold time over the unloaded p95); `capacity.json` gains `latency_by_utilization` (the p95 multiplier at 70%, 80%, 90% and 95% utilization) and, with a `target`, `p95_latency_multiplier_at_target`. A multiplier is `null` when demand reaches the limit: the queue never drains. It assumes random arrivals and exponential hold times; bursty traffic or long-tailed hold times wait longer, so treat it as a floor and confirm with pool wait time from the running system.
 
-**Baseline.** Set `status` and `source`. `status`: `measured`, `user-provided`, `documented`, `assumed` or `unknown` (missing: `unknown`); `measured` requires `source`. `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
+**Baseline.** Set `status` and `source`. A `measured` baseline requires a source-backed `observation` identifying the peak value, unit, workload and window. For a saved log or dashboard result, cite the lines in `source` and copy their `workload`, `window_start`, `window_end` and verbatim `quote` into `observation`. Use `user-provided` for a reported peak. Other statuses are `documented`, `assumed` and `unknown` (the default). `load` may be 0: multipliers become null; absolute break points are the result. `first_failure.multiplier_basis` names what the multiplier is relative to. Legacy `baseline.rps` means a positive per-second `load`.
 
 **Target.** Optional `target` gives the scenario name (`"10x"`), a multiplier (`50`) or independent factors (`{ "name": "launch", "load_factor": 50, "data_factor": 10 }`). Use the measured or user-provided baseline for the same workload. With an assumed or unknown baseline, each target component's `conditional_limit` gives its unit, its `at_target` range and the earliest value `today` that can reach that range after growth. A null threshold means the model gives no finite threshold for that driver.
 
 **Measured baseline from an export.** `python3 "<skill>/scripts/ingest_metrics.py" <export> --timestamp <col> (--count <col> | --rate <col>) --bucket-seconds <n> [--users <col>]` reads a CSV (header row) or a `.json` list of objects and prints JSON. Run it from the analysed repository with a repository-relative path, so `source` resolves.
 
+A saved JSON peak summary can serve directly as `source` when the file itself identifies the workload, rate and dated `window`. For example, a named workload can supply `peak_requests_per_second`. For endpoints sharing one explicitly identified peak window, the checker sums their `requests_per_second`.
+
 - Columns: `--timestamp` is each bucket's start (ISO 8601 or Unix seconds; no offset means UTC); `--count` is requests in the bucket, `--rate` is requests per second; `--bucket-seconds` is the bucket size.
 - Output: `peak_rps` (the busiest bucket's average rate, so bursts inside a bucket are higher), `average_rps` (over observed buckets only), `peak_to_average`, `window_start`, `window_end`, `sample_count`, `gaps`, `rejected_rows`, `warnings`, `peak_source` and `baseline`.
-- `baseline` is ready to paste: `{ "load": <peak_rps>, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second", "status": "measured", "source": "<file>:<first row>-<last row>" }`. Rows are CSV line numbers (header is line 1) or 1-based JSON list positions. Add `data_gb` yourself.
+- Give the single series a `workload` column, or pass `--workload shop-api` for a series scoped by its path (such as `ops/shop-api/requests.csv` or `ops/shop-api.csv`) or traffic column. Copy the complete `baseline`. Its `observation` retains the workload, window, columns and bucket size so the checker can reproduce the peak. Its `source` cites CSV line numbers (header is line 1) or 1-based JSON list positions. Add `data_gb` yourself.
 - Under 24 hours of observed buckets do not cover one daily cycle, so their maximum is not a peak: `baseline` is `null`, `peak_source.reason` says why, and the exit code is 1. Gaps do not count toward the 24 hours. Use a longer export, or a named scenario with status `assumed`.
 - Gaps and rows with an unreadable timestamp or a non-numeric, negative or blank value are listed and left out, never filled or interpolated. Report them with the baseline. Duplicate timestamps or rows closer together than the bucket size are an error (exit 2): export one series, one row per bucket.
 - `--users <col>` (daily active users on each row) adds `baseline.users` with `active_users` (the column's mean), `requests_per_user_per_day` and a measured `peak_to_average`, which together reproduce `peak_rps`.

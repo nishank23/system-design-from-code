@@ -839,18 +839,23 @@ def _factors(model):
     return None
 
 
+def target_subject(scenario, overall_first):
+    """The resource closest to or furthest over its limit at this target. Preserve the growth ranking on ties."""
+    row = max(scenario["components"], key=lambda r: (r["utilization"], r["name"] == overall_first))
+    return row["name"] if row["utilization"] else overall_first
+
+
 def _action(model, target):
     """What the target asks for with these inputs: keep when every component stays under the warn level there,
-    otherwise a change to the component that breaks first among those that do not, by cutting the demand of an
+    otherwise a change to the component at highest utilization there, by cutting the demand of an
     endpoint that drives at least DRIVER_SHARE of it, or by raising its limit."""
     base, comps = model["baseline"], {c["name"]: c for c in model["components"]}
     scenario = _scenario_result(model, target)
     first = min(model["components"], key=lambda c: _rank(c, base))["name"]
-    over = [r["name"] for r in scenario["components"] if r["status"] != "ok"]
-    if not over:
+    if all(r["status"] == "ok" for r in scenario["components"]):
         return {"first_failure": first, "target_ready": scenario["ready"], "action": "keep", "component": None,
                 "intervention": None}
-    hit = min(over, key=lambda name: _rank(comps[name], base))
+    hit = target_subject(scenario, first)
     drivers = comps[hit].get("drivers") or []
     cut = bool(drivers) and drivers[0].get("share_of_demand", 0) >= DRIVER_SHARE
     return {"first_failure": first, "target_ready": scenario["ready"], "action": "change", "component": hit,
@@ -1216,7 +1221,8 @@ def analyze(model, plan=None, prices=None):
               "warnings": warnings}
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
-    if target and model["baseline"]["status"] in ("assumed", "unknown"):
+    if target and (model["baseline"]["status"] in ("assumed", "unknown")
+                   or target["load_factor"] != target["data_factor"]):
         for component, row in zip(model["components"], result["target"]["components"]):
             row["conditional_limit"] = conditional_limit(component, model["baseline"], target)
     result["target_ready"] = result["target"]["ready"] if target else None

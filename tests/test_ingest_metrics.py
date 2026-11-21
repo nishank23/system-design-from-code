@@ -17,11 +17,11 @@ POOL = {"name": "pool", "type": "throughput", "per_request": 1, "limit": 400}
 
 
 def hourly(**kwargs):
-    return ingest_metrics.ingest(HOURLY, "ts", 3600, count="requests", **kwargs)
+    return ingest_metrics.ingest(HOURLY, "ts", 3600, count="requests", workload=HOURLY.stem, **kwargs)
 
 
 def gappy():
-    return ingest_metrics.ingest(GAPPY, "time", 3600, rate="rps")
+    return ingest_metrics.ingest(GAPPY, "time", 3600, rate="rps", workload=GAPPY.stem)
 
 
 def short():
@@ -58,7 +58,9 @@ class CleanExportTests(unittest.TestCase):
         self.assertEqual(result["peak_source"], {"accepted": True, "reason": None})
         self.assertEqual(result["baseline"], {
             "load": 40, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
-            "status": "measured", "source": f"{HOURLY.as_posix()}:2-27"})  # line 1 is the header
+            "status": "measured", "source": f"{HOURLY.as_posix()}:2-27",  # line 1 is the header
+            "observation": {"workload": HOURLY.stem, "window_start": result["window_start"], "window_end": result["window_end"],
+                            "timestamp": "ts", "count": "requests", "bucket_seconds": 3600}})
 
     def test_baseline_pastes_into_the_calculator(self):
         result = capacity_calc.analyze({"name": "api", "baseline": hourly()["baseline"], "components": [POOL]})
@@ -72,7 +74,8 @@ class CleanExportTests(unittest.TestCase):
 def minutes(case, spike_count):
     """A day of one-minute buckets at 600 requests (10 rps), with `spike_count` requests in line 702."""
     rows = [f"{1790000000 + 60 * i},{spike_count if i == 700 else 600}" for i in range(1440)]
-    return ingest_metrics.ingest(export(case, "epoch,count\n" + "\n".join(rows) + "\n"), "epoch", 60, count="count")
+    path = export(case, "epoch,count\n" + "\n".join(rows) + "\n", "items-api.csv")
+    return ingest_metrics.ingest(path, "epoch", 60, count="count", workload="items-api")
 
 
 class PercentileTests(unittest.TestCase):
@@ -125,7 +128,7 @@ class UsersTests(unittest.TestCase):
 
     def test_bad_users_values_are_reported_and_left_out(self):
         path = export(self, HOURLY.read_text().replace("36000,21600\n", "36000,?\n", 1))
-        result = ingest_metrics.ingest(path, "ts", 3600, count="requests", users="dau")
+        result = ingest_metrics.ingest(path, "ts", 3600, count="requests", users="dau", workload="requests")
         self.assertEqual(result["sample_count"], 26)  # the row still counts as traffic
         self.assertEqual([(r["row"], r["column"], r["value"]) for r in result["rejected_rows"]], [(2, "dau", "?")])
         self.assertEqual(result["baseline"]["users"]["active_users"], 21600)
@@ -133,7 +136,7 @@ class UsersTests(unittest.TestCase):
     def test_users_column_without_a_positive_number_is_an_error(self):
         path = export(self, HOURLY.read_text().replace(",21600\n", ",0\n"))
         with self.assertRaisesRegex(ValueError, "no positive number"):
-            ingest_metrics.ingest(path, "ts", 3600, count="requests", users="dau")
+            ingest_metrics.ingest(path, "ts", 3600, count="requests", users="dau", workload="requests")
 
 
 class GapTests(unittest.TestCase):
@@ -244,12 +247,13 @@ class CommandLineTests(unittest.TestCase):
 
     def test_accepted_export_exits_0_with_json(self):
         code, out, err = self.run_cli(HOURLY, "--timestamp", "ts", "--count", "requests", "--bucket-seconds", 3600,
-                                      "--users", "dau")
+                                      "--users", "dau", "--workload", HOURLY.stem)
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(json.loads(out), hourly(users="dau"))
 
     def test_rate_export_exits_0(self):
-        code, out, _ = self.run_cli(GAPPY, "--timestamp", "time", "--rate", "rps", "--bucket-seconds", 3600)
+        code, out, _ = self.run_cli(GAPPY, "--timestamp", "time", "--rate", "rps", "--bucket-seconds", 3600,
+                                    "--workload", GAPPY.stem)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["baseline"]["load"], 50)
 
@@ -257,6 +261,12 @@ class CommandLineTests(unittest.TestCase):
         code, out, _ = self.run_cli(SHORT, "--timestamp", "epoch", "--count", "count", "--bucket-seconds", 60)
         self.assertEqual(code, 1)
         self.assertIn("under 24 hours", json.loads(out)["peak_source"]["reason"])
+
+    def test_unscoped_export_reports_peak_without_a_measured_baseline(self):
+        code, out, _ = self.run_cli(HOURLY, "--timestamp", "ts", "--count", "requests", "--bucket-seconds", 3600)
+        result = json.loads(out)
+        self.assertEqual((code, result["peak_rps"], result["baseline"]), (1, 40, None))
+        self.assertIn("workload", result["peak_source"]["reason"])
 
     def test_unusable_export_exits_2(self):
         code, out, err = self.run_cli(SHORT, "--timestamp", "when", "--count", "count", "--bucket-seconds", 60)
