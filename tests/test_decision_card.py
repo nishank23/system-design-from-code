@@ -523,6 +523,21 @@ class RelativeTargetCommandTests(unittest.TestCase):
         support.edit_json(out / "next.json", lambda p: p["steps"][0].update(monthly_cost_delta=0))
         self.assertIn("- **Cost:** unknown", self.emit(out))
         self.check(repo, out, free, success=False)
+        # A free price for something else (inbound transfer) does not make the 75 extra write units free.
+        quote = "Inbound data transfer: USD 0.00 per GB."
+        (out / "pages" / "transfer.txt").write_text(quote)
+        transfer = {"id": "transfer-in", "sku": "data-transfer-in", "unit": "GB", "currency": "USD",
+                    "region": "us-east-1", "unit_price": 0, "price_excerpt": quote,
+                    "source_url": "https://cloud.example.com/transfer", "fetched_at": "2026-11-01T12:00:00Z",
+                    "page_path": "transfer.txt", "page_sha256": hashlib.sha256(quote.encode()).hexdigest()}
+        support.edit_json(out / "prices.json", lambda p: p["entries"].append(transfer))
+        support.edit_json(out / "next.json", lambda p: p["steps"][0].update(price_refs=["transfer-in"]))
+        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.check(repo, out, free, success=False)
+        support.edit_json(out / "next.json", lambda p: p["steps"][0].update(
+            provided_by={"units_per_host": 1, "count": 100, "existing_count": 25, "price_ref": "wcu-month"}))
+        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.check(repo, out, free, success=False)
         shutil.copy(artifacts / "plan.json", out / "next.json")
         (out / "pages" / "table-pricing.html").write_text("pricing evidence no longer available")
         self.assertIn("- **Cost:** unknown", self.emit(out))
@@ -562,14 +577,23 @@ class RelativeTargetCommandTests(unittest.TestCase):
                  "source_url": "https://billing.example.com/pool", "fetched_at": "2026-11-01T12:00:00Z",
                  "page_path": page.name, "page_sha256": hashlib.sha256(page.read_bytes()).hexdigest()}
         (out / "prices.json").write_text(json.dumps({"entries": [price]}))
+        billed = {"units_per_host": 1, "count": 100, "existing_count": 40, "price_ref": price["id"]}
         step = {"title": "Raise pool_size to 25", "changes": {POOL_NAME: {"limit": 100}},
                 "monthly_cost_delta": 0, "price_refs": [price["id"]]}
+        # Cited but not named as what bills the pool: the zero rate establishes nothing.
+        (out / "next.json").write_text(json.dumps({"steps": [step]}))
+        draft = self.emit(out)
+        self.assertIn("- **Cost:** unknown", draft)
+        completed = fill(draft, change="`app/db.py:6` `pool_size` from `10` to `25`", check=LIVE_CHECK,
+                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.check(repo, out, completed)
+        self.check(repo, out, completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month"), success=False)
+        step["provided_by"] = billed
         (out / "next.json").write_text(json.dumps({"steps": [step]}))
         draft = self.emit(out)
         self.assertIn("## Decision: change a setting", draft)
         self.assertIn("- **Cost:** USD 0.00 per month", draft)
-        completed = fill(draft, change="`app/db.py:6` `pool_size` from `10` to `25`", check=LIVE_CHECK,
-                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        completed = completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month")
         self.check(repo, out, completed)
         page.write_text("Additional database pool connections have a monthly charge.")
         self.assertIn("- **Cost:** unknown", self.emit(out))

@@ -940,6 +940,14 @@ def read_next_plan(out):
         return None  # An unavailable what-if plan supplies no billing or capacity evidence.
 
 
+def provider(step, name):
+    """The step's provided_by entry for one component (the inner object alone when exactly one is raised)."""
+    given = step.get("provided_by") or {}
+    if isinstance(given, dict):
+        given = given.get(name, given)
+    return given if isinstance(given, dict) else None
+
+
 def existing_capacity(step, component):
     """The setting's new limit is fully supplied by hosts already paid for in this step."""
     name = component["name"]
@@ -947,10 +955,8 @@ def existing_capacity(step, component):
     if (not isinstance(changes, dict) or component["type"] not in PAID_TYPES or set(changes) != {name}
             or step.get("add_components")):
         return False
-    given = step.get("provided_by") or {}
-    if isinstance(given, dict):
-        given = given.get(name, given)
-    if not isinstance(given, dict) or not isinstance(changes[name], dict):
+    given = provider(step, name)
+    if given is None or not isinstance(changes[name], dict):
         return False
     units, count, limit = given.get("units_per_host"), given.get("count"), changes[name].get("limit")
     return (number(units) and units > 0 and number(limit) and limit > 0 and number(count) and count > 0
@@ -974,8 +980,12 @@ def setting_delta(plan, component, verified):
     prices = [verified[ref] for ref in refs]
     if any(str(p.get("currency")).upper() != currency for p in prices):
         return None
-    if delta == 0 and any(t.get("unit_price") != 0 for p in prices for t in (p.get("tiers") or [p])):
-        return None
+    if delta == 0:
+        # A zero rate establishes nothing unless it is the price that bills this component's changed units: any
+        # free entry (inbound transfer, a free tier) could otherwise make a paid increase look free.
+        billed = (provider(step, component["name"]) or {}).get("price_ref")
+        if billed not in refs or any(t.get("unit_price") != 0 for p in prices for t in (p.get("tiers") or [p])):
+            return None
     return delta
 
 

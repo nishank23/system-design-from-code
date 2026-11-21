@@ -150,6 +150,7 @@ Steps accumulate in order: `changes` overrides fields, `add_components` adds, `r
 - Components served by the same hosts each declare them; the cost is compared for each on its own, not summed.
 - A setting raised on hosts that already run (`count` equal to `existing_count`) costs nothing, but `units_per_host` still has to be believable: [limits.md](limits.md) has assumed threads and workers per vCPU. More threads on the same host also need the database connections and memory those threads use.
 - When exactly one component is raised, `provided_by` may be the inner object alone.
+- A billed unit can provide a limit too, for any component type: provisioned write capacity is `units_per_host` 1, `count` the new units, `existing_count` the current ones, `price_ref` the per-unit price. A step whose `monthly_cost_delta` is 0 on a verified zero rate must name that rate here as `price_ref`; a zero-priced entry the step cites for something else establishes no cost, and the card says `unknown`.
 
 - `currency` (ISO code, default `USD`) is the currency of `monthly_cost_delta`, `baseline_monthly_cost` and `monthly_budget`, and must match every cited price; nothing is converted. Each `*_usd` name (`monthly_cost_delta_usd`, ...) is a legacy alias: a field given in both forms with different values is rejected, and USD results repeat each money key under its `*_usd` name.
 - Unknown cost: `null` with `"cost_status": "unknown"`; totals become unknown, never zero.
