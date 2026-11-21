@@ -4,10 +4,13 @@ The fixture: 20 rps today. The app DB connection pool (40 connections, held 40 m
 Postgres max_connections (50) at 1250 rps. The target decides which decision the calculator supports.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -33,7 +36,7 @@ def card(decision, why, change="none", cost="unknown", check=CHECK, after=f"{POS
 
 # Target 100x (2000 rps): the pool is at 200% of its limit.
 CHANGE = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-              "`app/db.py:6` `pool_size` from `10` to `25`", "USD 0.00 per month")
+              "`app/db.py:6` `pool_size` from `10` to `25`")
 # Target 10x (200 rps): the pool is at 20%, Postgres at 16%.
 KEEP = card("keep", f"{POOL} is the first limit, at 1000 rps; the target is 200 rps. {CITE}.",
             cost="USD 0.00 per month", check="peak requests per second from 24 hours of access logs. "
@@ -146,7 +149,7 @@ class DecisionTests(CardCase):
                 c["ranges"] = {"hold_ms": {"low": 35, "high": 45}, "per_request": {"low": 1, "high": 1}}
         text = card("measure first", f"{POOL} breaks first at 888.9 rps to 1143 rps; the target is 2000 rps, from an "
                     f"assumed 20 rps today. {CITE}.", check="peak requests per second from 24 hours of access logs. "
-                    "Under 10 rps today: keep.")
+                    "At or above 8.889 rps today, the target may reach the pool limit.")
         code, checks, _ = self.run_card("100x", text, model=guess)
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x",
@@ -282,21 +285,13 @@ class ShapeTests(CardCase):
                 self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_cost_is_unknown_without_a_verified_price(self):
-        want = "card 1 Cost states an amount but this run has no verified price in prices.json; write 'unknown'"
-        paid = CHANGE.replace("USD 0.00 per month", "USD 40.00 per month")
+        want = "card 1 Cost needs billing evidence for this setting change in its plan step; write 'unknown'"
+        paid = CHANGE.replace("**Cost:** unknown", "**Cost:** USD 40.00 per month")
         self.assert_card_fails(want, "100x", paid)
         self.assert_card_fails("card 1 Cost must be a monthly amount or 'unknown'", "100x",
-                               CHANGE.replace("USD 0.00 per month", "cheap"))
-        for fine in ("unknown", "USD 0.00 per month", "Unknown: no price fetched"):
-            code, checks, _ = self.run_card("100x", CHANGE.replace("USD 0.00 per month", fine))
-            self.assertEqual((code, checks["failures"]), (0, []), fine)
-        code, checks, _ = self.run_card("100x", paid, keep=("prices.json",))  # the fixture price verifies
-        self.assertEqual((code, checks["failures"]), (0, []))
-        stale = lambda repo, out: support.edit_json(out / "prices.json",  # noqa: E731
-                                                    lambda p: p["entries"][0].update(unit_price=41.0))
-        code, checks, _ = self.check("docker_postgres", lambda repo, out: (
-            card_run("100x", paid, keep=("prices.json",))(repo, out), stale(repo, out)), mode="card")
-        self.assertEqual(checks["failures"], [f"decision.md {want}"])
+                               CHANGE.replace("**Cost:** unknown", "**Cost:** cheap"))
+        self.assert_card_fails(want, "100x", paid.replace("40.00", "0.00"))
+        self.assert_card_fails(want, "100x", paid, keep=("prices.json",))  # a price for another change
 
     def test_user_numbers_and_traffic_claims_follow_the_report_rules(self):
         self.assert_card_fails("decision.md:3 states a number of users ('50,000 users') but model.json has no "
@@ -308,7 +303,7 @@ class ShapeTests(CardCase):
 class FurtherCardTests(CardCase):
     SECOND = card("change a setting", f"{POSTGRES} breaks at 1250 rps, under the 2000 rps target. "
                   "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
-                  "`docker-compose.yml:12` `max_connections` from `50` to `200`", "USD 0.00 per month",
+                  "`docker-compose.yml:12` `max_connections` from `50` to `200`", "unknown",
                   check="idle connections in pg_stat_activity at peak. Under 20 in use: leave it.", after="none modelled")
 
     def test_second_card_for_an_independent_decision(self):
@@ -383,8 +378,7 @@ class ModeTests(CardCase):
 
 
 class SinceLastRunTests(CardCase):
-    LINE = ("Since last run: first failure unchanged; break point unchanged; cost unknown -> USD 0.00 per month; "
-            "no cited source line or model input changed.")
+    LINE = "Since last run: no change in first failure, break point or cost."
 
     def with_previous(self, text, target="100x"):
         """A default run with an earlier run beside it: the same model, with no card."""
@@ -407,7 +401,7 @@ class SinceLastRunTests(CardCase):
         for since in (self.LINE.split(": ", 1)[1], self.LINE.split(": ", 1)[1].rstrip(".").upper()):
             with self.subTest(since=since):
                 text = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                            "`app/db.py:6` `pool_size` from `10` to `25`", "USD 0.00 per month", since=since)
+                            "`app/db.py:6` `pool_size` from `10` to `25`", since=since)
                 code, checks, _ = self.check("docker_postgres", self.with_previous(text), mode="card")
                 self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -442,6 +436,146 @@ def fill(text, **fields):
 LIVE_CHECK = "connections in use at the daily peak, from pg_stat_activity. Above 35 of 40 confirms it."
 
 
+class RelativeTargetCommandTests(unittest.TestCase):
+    """Exercise the installed card commands with the repository and artifacts in their normal locations."""
+
+    def run_directory(self, fixture, model):
+        repo, _ = support.workspace(self, fixture)
+        out = repo / ".scale-plan" / "20261121T090000Z"
+        out.mkdir(parents=True)
+        (out / "model.json").write_text(json.dumps(model))
+        return repo, out
+
+    def emit(self, out):
+        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "capacity_calc.py", out / "model.json",
+                                 "--format", "json", "--emit-card", out / "decision.draft.md"],
+                                cwd=out.parent.parent, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (out / "capacity.json").write_text(result.stdout)
+        return (out / "decision.draft.md").read_text()
+
+    def check(self, repo, out, card, success=True):
+        (out / "decision.md").write_text(card)
+        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "check_artifacts.py",
+                                 "--repo", repo, "--out", out, "--mode", "card"],
+                                cwd=repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
+        return json.loads((out / "checks.json").read_text())["failures"]
+
+    def test_unused_prometheus_dependency_does_not_establish_todays_traffic(self):
+        model = support.artifact("terraform_lambda", "model.json")
+        model["target"] = "10x"
+        repo, out = self.run_directory("terraform_lambda", model)
+        (repo / "requirements.txt").write_text("prometheus-client==0.20.0\n")
+        for status in ("unknown", "assumed"):
+            with self.subTest(status=status):
+                model["baseline"].update(status=status, source="illustrative scenario")
+                (out / "model.json").write_text(json.dumps(model))
+                draft = self.emit(out)
+                self.assertTrue(draft.startswith("## Decision: measure first\n"), draft)
+                fields = check_artifacts.parse_cards(draft)[0][0]["fields"]
+                self.assertIn("25 rps", fields["Why"])
+                self.assertIn("10x", fields["Why"])
+                self.assertIn("conditional", fields["Why"])
+                self.assertNotIn("the target is 20 rps", fields["Why"])
+                self.assertIn("Today's threshold is 2.5 rps", fields["Check first"])
+                self.check(repo, out, draft)
+                failures = self.check(repo, out, draft.replace("2.5 rps", "25 rps"), success=False)
+                self.assertTrue(any("2.5 rps" in failure for failure in failures), failures)
+
+    def test_relative_target_uses_the_peak_from_an_observed_window(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "10x"
+        repo, out = self.run_directory("docker_postgres", model)
+        shutil.copy(support.FIXTURES / "metrics" / "hourly_counts.csv", repo)
+        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "ingest_metrics.py", "hourly_counts.csv",
+                                 "--timestamp", "ts", "--count", "requests", "--bucket-seconds", "3600"],
+                                cwd=repo, check=True, capture_output=True, text=True)
+        model["baseline"] = json.loads(result.stdout)["baseline"]
+        (out / "model.json").write_text(json.dumps(model))
+        draft = self.emit(out)
+        self.assertIn("## Decision: keep", draft)
+        self.assertIn("400 rps (10x the measured baseline of 40 rps from hourly_counts.csv", draft)
+        self.check(repo, out, fill(draft, check=LIVE_CHECK))
+
+    def test_provisioned_write_capacity_uses_supplied_peak_and_unknown_cost(self):
+        model = support.artifact("terraform_lambda", "model.json")
+        model["target"] = "10x"
+        model["baseline"].update(load=4, status="user-provided", source="user: peak of 4 rps")
+        repo, out = self.run_directory("terraform_lambda", model)
+        change = "`infra/main.tf:25` `write_capacity` from `25` to `100`"
+        draft = self.emit(out)
+        self.assertTrue(draft.startswith("## Decision: change a setting\n"), draft)
+        self.assertIn("40 rps", draft)
+        self.assertIn("- **Cost:** unknown", draft)
+        completed = fill(draft, change=change, check="Table writes from the daily peak hour. Below 25 rps it holds.",
+                         after="unknown")
+        self.check(repo, out, completed)
+        free = completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month")
+        self.check(repo, out, free, success=False)
+        # A verified price for the proposed 75 extra units establishes a nonzero delta.
+        artifacts = support.FIXTURES / "terraform_lambda" / "artifacts"
+        shutil.copy(artifacts / "plan.json", out / "next.json")
+        shutil.copy(artifacts / "prices.json", out)
+        shutil.copytree(artifacts / "pages", out / "pages")
+        self.assertIn("- **Cost:** USD 37.50 per month", self.emit(out))
+        self.check(repo, out, completed.replace("**Cost:** unknown", "**Cost:** USD 37.50 per month"))
+        support.edit_json(out / "next.json", lambda p: p["steps"][0].update(monthly_cost_delta=0))
+        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.check(repo, out, free, success=False)
+        shutil.copy(artifacts / "plan.json", out / "next.json")
+        (out / "pages" / "table-pricing.html").write_text("pricing evidence no longer available")
+        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.check(repo, out, completed)
+
+    def test_zero_incremental_cost_on_existing_hosts(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        repo, out = self.run_directory("docker_postgres", model)
+        step = support.artifact("docker_postgres", "plan.json")["steps"][1]
+        (out / "next.json").write_text(json.dumps({"steps": [step]}))
+        draft = self.emit(out)
+        self.assertTrue(draft.startswith("## Decision: change a setting\n"), draft)
+        self.assertIn("- **Cost:** USD 0.00 per month", draft)
+        completed = fill(draft, change="`app/db.py:6` `pool_size` from `10` to `50`", check=LIVE_CHECK,
+                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.check(repo, out, completed)
+        # The paid host covers 200 connections in total, or 50 per worker across four workers.
+        larger = completed.replace("from `10` to `50`", "from `10` to `200`")
+        failures = self.check(repo, out, larger, success=False)
+        self.assertTrue(any("new limit next.json step 1 sets" in f for f in failures), failures)
+        del step["provided_by"]
+        (out / "next.json").write_text(json.dumps({"steps": [step]}))
+        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.check(repo, out, completed, success=False)
+
+    def test_a_verified_zero_rate_covers_a_setting_change(self):
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        repo, out = self.run_directory("docker_postgres", model)
+        quote = "Additional database pool connections cost USD 0.00 per connection-month."
+        (out / "pages").mkdir()
+        page = out / "pages" / "pool.txt"
+        page.write_text(quote)
+        price = {"id": "pool-connection", "sku": "additional-pool-connection", "unit": "connection-month",
+                 "currency": "USD", "region": "fixture", "unit_price": 0, "price_excerpt": quote,
+                 "source_url": "https://billing.example.com/pool", "fetched_at": "2026-11-01T12:00:00Z",
+                 "page_path": page.name, "page_sha256": hashlib.sha256(page.read_bytes()).hexdigest()}
+        (out / "prices.json").write_text(json.dumps({"entries": [price]}))
+        step = {"title": "Raise pool_size to 25", "changes": {POOL_NAME: {"limit": 100}},
+                "monthly_cost_delta": 0, "price_refs": [price["id"]]}
+        (out / "next.json").write_text(json.dumps({"steps": [step]}))
+        draft = self.emit(out)
+        self.assertIn("## Decision: change a setting", draft)
+        self.assertIn("- **Cost:** USD 0.00 per month", draft)
+        completed = fill(draft, change="`app/db.py:6` `pool_size` from `10` to `25`", check=LIVE_CHECK,
+                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.check(repo, out, completed)
+        page.write_text("Additional database pool connections have a monthly charge.")
+        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.check(repo, out, completed, success=False)
+
+
 class DraftCardTests(CardCase):
     """capacity_calc.py --emit-card: the parts the calculator decides are already right, so filling the three
     <fill: ...> fields gives a card that passes --mode card."""
@@ -471,8 +605,9 @@ class DraftCardTests(CardCase):
                                          check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertTrue(self.draft.startswith("## Decision: change a setting\n"))
-        self.assertIn(f"- **Why:** {POOL} breaks first at 1000 rps; the target is 2000 rps. `Dockerfile:6` sets", self.draft)
-        self.assertIn("- **Cost:** USD 0.00 per month", self.draft)
+        self.assertIn(f"- **Why:** {POOL} breaks first at 1000 rps; the target is 2000 rps "
+                      "(100x the user-provided baseline of 20 rps). `Dockerfile:6` sets", self.draft)
+        self.assertIn("- **Cost:** unknown", self.draft)
         self.assertEqual(len(self.draft.splitlines()), 6)
 
     def test_keep_draft_needs_only_check_first(self):
@@ -519,7 +654,7 @@ class DraftCardTests(CardCase):
         code, checks, _ = self.draft_run("100x", previous=True, change="`app/db.py:6` `pool_size` from `10` to `25`",
                                          check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
         self.assertEqual((code, checks["failures"]), (0, []))
-        self.assertIn("- **Since last run:** first failure unchanged; break point unchanged;", self.draft)
+        self.assertIn("- **Since last run:** no change in first failure, break point or cost.", self.draft)
 
     def test_an_unfilled_draft_fails_on_its_placeholders_only(self):
         code, checks, _ = self.draft_run("100x")
@@ -540,7 +675,7 @@ class DraftCardTests(CardCase):
 
 SETTING = "`app/db.py:6` `pool_size` from `10` to `25`"
 SHORT_CHANGE = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                    SETTING, "USD 0.00 per month", check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+                    SETTING, "unknown", check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
 
 
 def with_next(target, text, steps, model=None):
@@ -601,7 +736,7 @@ class EnvDefaultTests(CardCase):
 
     def test_a_change_on_a_default_fails(self):
         why = f"{POOL} breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `{POOL_FROM_ENV}`."
-        text = card("change a setting", why, "`app/db.py:6` `pool_size` from `10` to `25`", "USD 0.00 per month")
+        text = card("change a setting", why, "`app/db.py:6` `pool_size` from `10` to `25`")
 
         def apply(repo, out):
             pool_from_env(repo, out)
@@ -675,7 +810,8 @@ class DriverTests(CardCase):
         model["target"] = "100x"
         driven(model)
         draft = check_artifacts.card_draft(model, capacity_calc.analyze(model))
-        self.assertIn("the target is 2000 rps. POST /orders holds 55% of its demand.", draft)
+        self.assertIn("the target is 2000 rps", draft)
+        self.assertIn("POST /orders holds 55% of its demand.", draft)
 
     def test_without_endpoints_nothing_is_required(self):
         plain = SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target")
@@ -908,7 +1044,7 @@ class RobustnessTests(CardCase):
 
 GUESS = {"status": "assumed", "source": "scenario: launch day"}
 GUESS_CHECK = ("instrument request count and duration per route in the app log, then read the peak over 7 days. "
-               "Above 500 rps the pool fails first.")
+               "At or above 5 rps today, the target can reach the pool limit.")
 
 
 def guessed(m):
@@ -921,9 +1057,8 @@ def guessed(m):
 
 
 GUESS_CHANGE = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
-GUESS_MEASURE = card("measure first", f"{POOL} breaks first at 500 rps to 1143 rps; the target is 2000 rps, from an "
-                     f"assumed 20 rps today. {CITE}.", "none", "USD 0.00 per month", check=GUESS_CHECK,
-                     after=f"{POSTGRES} at 1250 rps, not enough for the target")
+GUESS_MEASURE = card("measure first", f"{POOL} has a modeled limit of 500 rps to 1143 rps for the conditional "
+                     f"100x scenario. Today's peak is unknown. {CITE}.", check=GUESS_CHECK, after="unknown")
 
 
 class GuessedLoadTests(CardCase):
@@ -940,20 +1075,21 @@ class GuessedLoadTests(CardCase):
                                ("keep", KEEP.replace("at 1000 rps; the", "at 500 rps to 1143 rps; the"))):
             with self.subTest(decision=decision):
                 self.assert_card_fails(f"card 1 decision '{decision}' rests on a guessed load: baseline.status is "
-                                       "assumed and the repository sends no telemetry", "100x" if decision != "keep"
+                                       "assumed", "100x" if decision != "keep"
                                        else "10x", text, model=guessed, only=False)
 
     def test_measure_first_with_instrumentation_passes(self):
         code, checks, _ = self.run_card("100x", GUESS_MEASURE, model=guessed)
         self.assertEqual((code, checks["failures"]), (0, []))
 
-    def test_telemetry_in_the_repository_lets_a_concrete_decision_stand(self):
+    def test_instrumentation_without_a_reading_leaves_traffic_unknown(self):
         def with_metrics(repo, out):
             (repo / "app" / "metrics.py").write_text("from prometheus_client import Counter\n"
                                                      "REQUESTS = Counter('requests_total', 'requests')\n")
             card_run("100x", GUESS_CHANGE, model=guessed)(repo, out)
         code, checks, _ = self.check("docker_postgres", with_metrics, mode="card")
-        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("rests on a guessed load" in f for f in checks["failures"]))
 
     def test_a_measured_load_is_unaffected(self):
         text = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
@@ -970,14 +1106,15 @@ class GuessedLoadTests(CardCase):
             with self.subTest(repo=where):
                 draft = check_artifacts.card_draft(model, result, repo=where)
                 self.assertTrue(draft.startswith("## Decision: measure first\n"))
-                self.assertIn("Today's load is assumed and nothing in the repository measures it.", draft)
+                self.assertIn("Today's peak traffic is unknown.", draft)
                 self.assertIn("instrument request count and duration per route", draft)
-                self.assertIn(f"above 500 rps to 1143 rps {POOL} fails at the target", draft)
+                self.assertIn("modeled limit of 500 rps to 1143 rps", draft)
+                self.assertIn("Today's threshold is 5 rps", draft)
         model["baseline"].update(status="user-provided", source="user: 20 rps at peak")
         self.assertTrue(check_artifacts.card_draft(model, capacity_calc.analyze(model), repo=repo).startswith(
             "## Decision: change a setting\n"))
 
-    def test_emit_card_finds_the_repository_above_the_run_directory(self):
+    def test_emit_card_keeps_an_import_from_becoming_a_traffic_measurement(self):
         import contextlib
         import io
         import tempfile
@@ -996,7 +1133,7 @@ class GuessedLoadTests(CardCase):
             (repo / "app" / "metrics.py").write_text("import prometheus_client\n")
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.md")])
-            self.assertTrue((out / "draft.md").read_text().startswith("## Decision: change a setting\n"))
+            self.assertTrue((out / "draft.md").read_text().startswith("## Decision: measure first\n"))
 
 
 class GuessedRangeTests(unittest.TestCase):
@@ -1034,13 +1171,13 @@ class GuessedRangeTests(unittest.TestCase):
         self.assertEqual(len(failures), 2)
         self.assertIn("the range of hold_ms has equal ends, which is a single guessed value", failures[0])
 
-    def test_measured_loads_and_repositories_with_telemetry_are_not_held_to_it(self):
+    def test_user_provided_loads_are_exempt_but_instrumentation_does_not_exempt_a_guess(self):
         measured = self.model(lambda m: m["baseline"].update(status="user-provided", source="user: 20 rps"))
         self.assertEqual(self.failures(measured), [])
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "metrics.py").write_text("import prometheus_client\n")
-            self.assertEqual(self.failures(self.model(), Path(tmp)), [])
+            self.assertEqual(self.failures(self.model(), Path(tmp)), self.failures(self.model()))
 
 
 class GuessedRangeCheckerTests(CardCase):
@@ -1141,13 +1278,16 @@ class MeasuredMixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ranges needs basis"):
             capacity_calc.analyze(model)
 
-    def test_a_metrics_export_measures_an_assumed_load(self):
-        model = mix_model(status="assumed", source="request: 300 rps at peak with 30% sales report")
+    def test_measured_export_replaces_the_assumed_load_before_modeling(self):
+        model = mix_model(load=100, status="assumed", source="scenario: 100 rps")
         self.assertTrue(self.draft(model).startswith("## Decision: measure first\n"))
         self.metrics()
-        self.assertEqual(check_artifacts.metrics_in(self.repo), ["ops/route-metrics.json"])
-        self.assertEqual(check_artifacts.telemetry_in(self.repo), [])
+        self.assertTrue(self.draft(model).startswith("## Decision: measure first\n"))
+        path = "ops/route-metrics.json"
+        peak = json.loads((self.repo / path).read_text())["peak_requests_per_second"]
+        model["baseline"].update(load=peak, status="measured", source=path)
         self.assertTrue(self.draft(model).startswith("## Decision: change the code\n"))
+        self.assertIn("the target is 300 rps", self.draft(model))
 
     def test_without_a_driving_endpoint_the_draft_raises_the_limit(self):
         model = mix_model()

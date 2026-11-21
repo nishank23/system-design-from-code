@@ -117,12 +117,9 @@ APP_TELEMETRY = re.compile(r"\b(prometheus|grafana|datadog|new ?relic|openteleme
 TELEMETRY_CODE = re.compile(r"prometheus_client|prom-client|prometheus|opentelemetry|@opentelemetry|ddtrace|datadog|"
                             r"newrelic|statsd|sentry_sdk|@sentry|honeycomb|micrometer|applicationinsights|"
                             r"aws-embedded-metrics|put_metric_data", re.I)
-# A recorded metrics export (APM, load balancer or trace numbers committed to the repository).
-METRICS_SUFFIXES = {".json", ".csv", ".tsv", ".yml", ".yaml", ".ndjson"}
 METRICS_PATH = re.compile(r"metric|telemetry|\bapm\b|trace|prometheus|grafana|datadog", re.I)
-METRICS_FIELD = re.compile(r"(?:requests?_per_second|\brps\b|qps|share|_ms\b|_ms_|p9\d|latenc|duration)", re.I)
 CODE_SUFFIXES = {".py", ".rb", ".js", ".ts", ".mjs", ".cjs", ".go", ".java", ".kt", ".cs", ".php", ".ex", ".exs",
-                 ".rs", ".toml", ".json", ".yml", ".yaml", ".txt", ".lock", ".gradle", ".xml", ".mod"}
+                 ".rs"}
 # Words a Check first uses for the input that decides it.
 METRIC_WORDS = {"hold_ms": (r"hold|checkout|check-out|wait|duration|time|latenc", "how long a request holds it"),
                 "cpu_ms": (r"\bcpu\b", "CPU seconds per request"),
@@ -730,6 +727,9 @@ def model_user_counts(results):
                 walk(item)
         elif isinstance(node, dict):
             factor, at_break = node.get("load_factor"), node.get("break_users")
+            conditional = node.get("conditional_limit")
+            if isinstance(conditional, dict) and conditional.get("unit") == "active users":
+                counts.extend(v for v in (*conditional["at_target"].values(), conditional["today"]) if v is not None)
             if isinstance(node.get("break_users_range"), dict):  # low and high from assumed inputs
                 counts.extend(v for v in node["break_users_range"].values() if v is not None)
             if isinstance(factor, (int, float)) and not isinstance(factor, bool):
@@ -835,6 +835,8 @@ def target_rows(model, end=None):
 
 def decision_for(name, rows, baseline_status):
     """(decision types the calculator supports for one component at the target, why)."""
+    if baseline_status in ("assumed", "unknown"):
+        return {"measure first"}, "depends on a baseline with no observed or user-provided traffic"
     at, low, high = rows[None][name], rows["low"][name], rows["high"][name]
     if high["status"] == "fail":
         allowed, why = set(CHANGES), f"is at {high['utilization']:.0%} of its limit at the " \
@@ -847,8 +849,6 @@ def decision_for(name, rows, baseline_status):
     else:
         allowed, why = set(CHANGES), \
             f"is at {at['utilization']:.0%} of its limit at the target, at or above the warn level"
-    if baseline_status in ("assumed", "unknown"):
-        allowed = allowed | {"measure first"}  # the load itself is a guess: measuring it first is always sound
     return allowed, why
 
 
@@ -868,6 +868,38 @@ def break_points(component, base):
     own = BREAK_UNIT.get(component["type"], base["load_unit"])
     return [ends(lambda c: capacity_calc._rank(c, base), base["load_unit"]),
             ends(lambda c: capacity_calc.break_point(c, base), own)]
+
+
+def conditional_points(limit):
+    """Card wording for the target limit and today's earliest peak that can reach it."""
+    span, unit, today = limit["at_target"], limit["unit"], limit["today"]
+    if unit == "active users" and span["value"] is not None:
+        point = capacity_calc.fmt_users(span["value"], span)
+        threshold = capacity_calc.fmt_users(today) if today is not None else None
+    else:
+        point = capacity_calc.fmt_range(span, unit) if span["low"] is not None else "no modeled limit"
+        threshold = capacity_calc.fmt_point(today, unit) if today is not None else None
+    return point, threshold
+
+
+def traffic_check(limit, component):
+    unit = limit["unit"]
+    if unit == "GB":
+        read = "Read stored GB from database metrics and peak traffic from access logs over the daily peak hour."
+    elif unit == "active users":
+        read = "Count distinct active users per day in the application logs over 7 days."
+    elif unit == "arrivals/s":
+        read = "Count arrivals per second in the job logs over the daily peak hour."
+    elif unit.lower() in capacity_calc.SECOND_UNITS:
+        metric = ("request count and duration per route" if component["type"] in capacity_calc.ARRIVAL_TYPES
+                  else "a request counter")
+        read = f"Measure peak requests per second from 7 days of access logs. If needed, instrument {metric}."
+    else:
+        read = f"Measure today's peak in {unit} from workload logs over 7 days."
+    _, threshold = conditional_points(limit)
+    if threshold is None:
+        return read + " Rerun the target with that baseline."
+    return f"{read} Today's threshold is {threshold}. At or above it, the target can reach the modeled limit."
 
 
 def mentioned(text, components):
@@ -896,37 +928,102 @@ def people(text):
     return re.sub(r"(?<=\d),(?=\d)", "", squash(text)).lower()
 
 
-def plan_match(at, subject, component, decision, fields, plan):
-    """Card 1 against plan.json step 1: the same component, the same new limit and the same monthly cost."""
+def first_step(plan):
     steps = plan.get("steps") if isinstance(plan, dict) else None
-    step = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
+    return steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
+
+
+def read_next_plan(out):
+    try:
+        return load(Path(out), "next.json") if out else None
+    except (OSError, ValueError):
+        return None  # An unavailable what-if plan supplies no billing or capacity evidence.
+
+
+def existing_capacity(step, component):
+    """The setting's new limit is fully supplied by hosts already paid for in this step."""
+    name = component["name"]
+    changes = step.get("changes") or {}
+    if (not isinstance(changes, dict) or component["type"] not in PAID_TYPES or set(changes) != {name}
+            or step.get("add_components")):
+        return False
+    given = step.get("provided_by") or {}
+    if isinstance(given, dict):
+        given = given.get(name, given)
+    if not isinstance(given, dict) or not isinstance(changes[name], dict):
+        return False
+    units, count, limit = given.get("units_per_host"), given.get("count"), changes[name].get("limit")
+    return (number(units) and units > 0 and number(limit) and limit > 0 and number(count) and count > 0
+            and number(given.get("existing_count")) and given["existing_count"] == count and units * count >= limit)
+
+
+def setting_delta(plan, component, verified):
+    """Return a step's incremental monthly cost only when its billing evidence covers the change."""
+    step = first_step(plan)
+    if not step or not isinstance(step.get("changes"), dict) or component["name"] not in step["changes"]:
+        return None
+    delta = money(step, "monthly_cost_delta")
+    if not number(delta) or step.get("cost_status") in ("unknown", "unverified"):
+        return None
+    if delta == 0 and not step.get("price_refs") and existing_capacity(step, component):
+        return 0
+    refs = step.get("price_refs")
+    if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) and ref in verified for ref in refs):
+        return None
+    currency = str(plan.get("currency") or "USD").upper()
+    prices = [verified[ref] for ref in refs]
+    if any(str(p.get("currency")).upper() != currency for p in prices):
+        return None
+    if delta == 0 and any(t.get("unit_price") != 0 for p in prices for t in (p.get("tiers") or [p])):
+        return None
+    return delta
+
+
+def monthly_amount(delta, currency):
+    """Show cents, retaining sub-cent precision when a nonzero bill would otherwise read as zero."""
+    places = max(2, -math.floor(math.log10(abs(delta)))) if delta else 2
+    return f"{currency} {delta:,.{places}f}"
+
+
+def plan_match(at, subject, component, decision, fields, plan, verified=None, filename="plan.json"):
+    """Card against the step that establishes its component, new limit and monthly cost."""
+    step = first_step(plan)
     if step is None or decision not in CHANGES:
         return []
     changes = step.get("changes") if isinstance(step.get("changes"), dict) else {}
     touched = list(changes) + [c.get("name") for c in step.get("add_components") or [] if isinstance(c, dict)]
     if subject not in touched:
-        return [f"{at} is about '{subject}' but plan.json step 1 changes "
+        return [f"{at} is about '{subject}' but {filename} step 1 changes "
                 + (", ".join(f"'{name}'" for name in touched) or "no component")
                 + "; the card and the plan must make the same first change"]
     failures, change = [], fields.get("Change", "")
     limit = (changes.get(subject) or {}).get("limit") if isinstance(changes.get(subject), dict) else None
     if number(limit):
-        parts = [span.strip() for _, span in CODE_SPAN.findall(change)]
-        rest = change.replace(parts[0], "", 1) if parts and CITATION.match(parts[0]) else change  # not the line number
-        given = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", rest)]
-        if decision == "change a setting" and len(parts) >= 4:  # a setting: the limit scales with its value
+        spans = list(CODE_SPAN.finditer(change))
+        rest = CODE_SPAN.sub("", change, count=1) if spans and CITATION.match(spans[0][2].strip()) else change
+        given = []
+        if decision == "change a setting" and len(spans) >= 4:
+            # The four fields describe the setting. Only its resulting capacity can establish a priced limit.
+            rest = change[spans[3].end():]
             try:
-                given.append(component["limit"] * float(parts[3]) / float(parts[2]))
+                old, new = (float(span[2].replace(",", "")) for span in spans[2:4])
+                given.append(component["limit"] * new / old)
+                if old == component["limit"] or old in (component.get("limit_factors") or []):
+                    rest = ""  # The model establishes the conversion from the setting to the total.
             except (ValueError, ZeroDivisionError):
                 pass
+        given.extend(float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", rest))
         if not any(math.isclose(limit, value, rel_tol=1e-9) for value in given):
-            failures.append(f"{at} Change does not give the new limit plan.json step 1 sets for '{subject}': {limit:g}")
+            failures.append(f"{at} Change does not give the new limit {filename} step 1 sets for '{subject}': {limit:g}")
     delta, cost = money(step, "monthly_cost_delta"), fields.get("Cost", "")
-    amounts = [float(a.replace(",", "")) for a in re.findall(r"\d[\d,]*(?:\.\d+)?", cost)]
-    if cost and (number(delta) != bool(amounts) or (amounts and not math.isclose(amounts[0], delta, abs_tol=0.005))):
-        cur = str(plan.get("currency") or "USD").upper()
-        failures.append(f"{at} Cost '{cost}' is not plan.json step 1's monthly cost: "
-                        + (f"{cur} {delta:,.2f}" if number(delta) else "unknown"))
+    if decision == "change a setting":
+        delta = setting_delta(plan, component, verified or {})
+    amounts = [float(a.replace(",", "")) for a in re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", cost)]
+    cur = str(plan.get("currency") or "USD").upper()
+    step_cost = monthly_amount(delta, cur) if number(delta) else "unknown"
+    card_cost = monthly_amount(amounts[0], cur) if amounts and number(amounts[0]) else "unknown"
+    if cost and (card_cost != step_cost or (amounts and not number(amounts[0]))):
+        failures.append(f"{at} Cost '{cost}' is not {filename} step 1's monthly cost: {step_cost}")
     return failures
 
 
@@ -937,12 +1034,11 @@ def top_driver(component):
     return (top["endpoint"], top["share_of_demand"]) if top and top.get("share_of_demand", 0) >= DRIVER_SHARE else None
 
 
-def still_failing(model, out, subject, following):
+def still_failing(model, next_plan, subject, following):
     """[(name, component)] that fail at the target once card 1's change is made: from out/next.json (the change
     as a one-step plan) when it applies, otherwise the Next limit component when it already fails there."""
     try:
-        steps = json.loads((Path(out) / "next.json").read_text()).get("steps")
-        after = capacity_calc.apply_step(model["components"], steps[0], 1)
+        after = capacity_calc.apply_step(model["components"], first_step(next_plan), 1)
         changed = {**model, "components": after}
         rows = target_rows(changed)
         comps = {c["name"]: c for c in changed["components"]}
@@ -980,25 +1076,9 @@ def telemetry_in(repo, out=None):
     return found
 
 
-def metrics_in(repo, out=None):
-    """Repository files that record measured traffic or timings (a metrics, APM or trace export), by path: a data
-    file whose path names metrics, telemetry, APM or traces and that holds a rate, a share or a time."""
-    repo = Path(repo)
-    found = []
-    for path, rel in walk_repo(repo, Path(out).resolve() if out else repo / ".scale-plan"):
-        if path.suffix.lower() in METRICS_SUFFIXES and METRICS_PATH.search(rel.as_posix()) \
-                and path.stat().st_size < 1_000_000 and METRICS_FIELD.search(path.read_text(errors="replace")):
-            found.append(rel.as_posix())
-    return found
-
-
-def guessed_load(base, repo, out=None):
-    """True when today's load is a guess (baseline status assumed or unknown) and nothing in the repository sends
-    telemetry or records metrics that would measure it: then no decision but measure first can be checked.
-    Without a repository to look in, the load counts as unmeasurable."""
-    if str((base or {}).get("status")) not in ("assumed", "unknown"):
-        return False
-    return repo is None or not (telemetry_in(repo, out) or metrics_in(repo, out))
+def guessed_load(base, repo=None, out=None):
+    """Judge the value used in the model independently of the repository's instrumentation."""
+    return (base or {}).get("status", "unknown") in ("assumed", "unknown")
 
 
 def fails_today(block, base, component):
@@ -1006,7 +1086,7 @@ def fails_today(block, base, component):
     today's load and the component's inputs are not measured: then the model cannot say the system works now.
     With measured inputs a break below baseline.load is a finding about that load, not doubt about the model."""
     low = (block.get("break_load_range") or {}).get("low", block.get("break_load"))
-    if not component or component.get("basis") == "measured":
+    if not component or component.get("basis") == "measured" or guessed_load(base):
         return False, low
     return bool(number(low) and number(base.get("load")) and base["load"] > 0 and low <= base["load"]), low
 
@@ -1017,7 +1097,7 @@ GUESSED_INPUTS = ("hold_ms", "cpu_ms", "per_request", "hit_ratio")
 def check_guessed_ranges(model, repo, out, where="model.json"):
     """On a guessed load (see guessed_load), every assumed or theoretical input that sets a break point carries a
     low and high: with the load itself a guess, a single value hides how far the answer can move."""
-    if not guessed_load(model.get("baseline") or {}, repo, out):
+    if not guessed_load(model.get("baseline") or {}):
         return []
     failures = []
     for c in model.get("components") or []:
@@ -1028,7 +1108,7 @@ def check_guessed_ranges(model, repo, out, where="model.json"):
         if bare:
             failures.append(f"{where} component '{c.get('name', '?')}': {', '.join(bare)} "
                             f"{'is' if len(bare) == 1 else 'are'} {c['basis']} with no low and high, and the load "
-                            "is a guess with no telemetry; give each a range")
+                            "is a guess; give each a range")
         # A count read from the code may be certain (equal ends); a time or a ratio that is guessed may not.
         flat = [k for k in GUESSED_INPUTS if k != "per_request" and isinstance(ranges.get(k), dict)
                 and ranges[k].get("low") == ranges[k].get("high")]
@@ -1056,14 +1136,19 @@ def flip_reason(robust, components):
     return " and ".join(what or ["the action"]) + " changes across the assumed ranges"
 
 
-def measure_first_errors(at, check, repo, out, robust, components):
+def measure_first_errors(at, check, repo, out, robust, components, conditional=None):
     """What a measure-first card's Check first is missing: a threshold, an observation window, where the metric
     is read (or, when the repository sends no telemetry to the tool it names, what to instrument), and for the
     first card, the input that decides it and the threshold the calculator finds for that input."""
     if not check or PLACEHOLDER.search(check):
         return []
     errors = []
-    if not THRESHOLD.search(check):
+    if conditional and conditional["today"] is not None:
+        _, threshold = conditional_points(conditional)
+        if not stated(check, threshold):
+            errors.append(f"{at} Check first must give today's measurement threshold of {threshold} for the "
+                          "relative target")
+    if not conditional and not THRESHOLD.search(check):
         errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number and "
                       "above, below, over, under, at least or at most")
     if not WINDOW.search(check):
@@ -1116,23 +1201,23 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
     today, low = fails_today(block, base, component)
     robust = result.get("robustness")
     flips = bool(robust and robust["action_changes"])
-    guessed = guessed_load(base, repo, out)
+    guessed = guessed_load(base)
     defaults = env_defaults(component)
+    step = first_step(plan)
     if today or flips or guessed or defaults:
         decision = "measure first"
     else:
         allowed, reason = decision_for(first, rows, base.get("status"))
         over = [n for n, r in rows[None].items() if r["status"] != "ok"]
         risky = [n for n, r in rows["low"].items() if r["status"] == "fail"]
-        steps = plan.get("steps") if isinstance(plan, dict) else None
-        step = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
         if "keep" in allowed and not over and not risky:
             decision = "keep"
         elif set(CHANGES) <= allowed and not step and rows[None][first]["status"] == "fail" \
                 and top_driver(component):
             decision = "change the code"  # one endpoint drives at least half its demand: cutting that is the fix
         elif {"change a setting", "add capacity"} <= allowed:
-            adds = bool(step and (step.get("add_components") or step.get("provided_by")))
+            adds = step and (step.get("add_components") or
+                             (step.get("provided_by") and not existing_capacity(step, component)))
             by_setting = component.get("limit_basis", "evidence") == "evidence"
             decision = "add capacity" if (adds if step else not by_setting) else "change a setting"
         elif allowed == {"measure first"} or (allowed - {"keep"} == {"measure first"}):
@@ -1140,7 +1225,7 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         else:
             raise ValueError(f"'{first}' {reason}, but another component is over the warn level at the target; "
                              "write the card by hand")
-    target = rows[None] and result["target"]
+    target = result["target"]
     # The break point exactly as check_card compares it.
     options = break_points(component, base)
     if counted and row.get("break_users") is not None:
@@ -1150,6 +1235,10 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
     else:
         phrase = " to ".join(options[0] or options[1])
     goal = target["name"] if counted else capacity_calc.fmt_point(target["load"], target["load_unit"])
+    if not counted and base["status"] in ("measured", "user-provided"):
+        peak = capacity_calc.fmt_point(base["load"], base["load_unit"])
+        origin = f" from {base['source']}" if base["status"] == "measured" else ""
+        goal += f" ({target['load_factor']:g}x the {base['status']} baseline of {peak}{origin})"
     opening = f"{label} is the first limit, at {phrase}" if decision == "keep" else f"{label} breaks first at {phrase}"
     basis = component.get("limit_basis", "evidence")
     evidence = [e for e in component.get("evidence") or [] if isinstance(e, dict) and e.get("quote")]
@@ -1173,23 +1262,41 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
                    f"{deciding['threshold']:.3g}{unit} the action changes.")
     elif flips:
         decides = " The assumed ranges change the action."
-    if guessed:
-        decides += f" Today's load is {base.get('status')} and nothing in the repository measures it."
     if defaults:
         source += (f" That is the code's default; the deployment's {_names(defaults)} may set another, so the limit "
                    "is not known.")
-    why = f"{opening}; the target is {goal}.{drives}{decides} {source}"
-    if decision in CHANGES and step:
-        delta = money(step, "monthly_cost_delta")
-        currency = str(plan.get("currency") or "USD").upper()
-        cost = f"{currency} {delta:,.2f} per month" if number(delta) else "unknown"
+    if guessed:
+        conditional = rows[None][first]["conditional_limit"]
+        phrase, _ = conditional_points(conditional)
+        factors = f"{target['load_factor']:g}x traffic"
+        if component["type"] == "storage" or target["data_factor"] != target["load_factor"]:
+            factors += f" and {target['data_factor']:g}x data"
+        limit = phrase if phrase == "no modeled limit" else f"a modeled limit of {phrase}"
+        why = f"For the conditional {factors} target, {label} has {limit}. Today's peak traffic is unknown.{drives} {source}"
+    else:
+        why = f"{opening}; the target is {goal}.{drives}{decides} {source}"
+    if decision == "change a setting" or (decision in CHANGES and step):
+        cost_plan = plan
+        if decision == "change a setting":
+            if not step:
+                cost_plan = read_next_plan(out)
+            checked = check_prices.verify_prices(prices, None, Path(out) / "pages")["entries"] if prices and out else []
+            delta = setting_delta(cost_plan, component, {e["id"]: e for e in checked if e["verified_live"]})
+        else:
+            delta = money(step, "monthly_cost_delta")
+        currency = str(cost_plan.get("currency") or "USD").upper() if isinstance(cost_plan, dict) else "USD"
+        cost = f"{monthly_amount(delta, currency)} per month" if number(delta) else "unknown"
     else:
         cost = "unknown" if decision == "add capacity" else "USD 0.00 per month"
     change = {"change a setting": "<fill: `path:line` `setting` from `old value` to `new value`>",
               "add capacity": "<fill: the exact resource to add: type, size, count>",
               "change the code": f"<fill: `path:line` of the code behind {driver[0] if driver else 'the top driver'} and "
                                  "what the change does to its demand>"}.get(decision, "none")
-    if deciding:
+    if guessed:
+        check_hint = traffic_check(conditional, component)
+        if component["type"] == "cpu" and component.get("basis") != "measured":
+            check_hint += " Measure CPU seconds per request at peak."
+    elif deciding:
         hint = METRIC_WORDS.get(deciding["input"], ("", deciding["input"]))[1]
         unit = f" {deciding['unit']}" if deciding["unit"] else ""
         owner = comps[deciding["component"]].get("label") or deciding["component"]
@@ -1202,13 +1309,12 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
     if defaults:
         deployed = (f"the deployed values of {_names(defaults)} (the running process's environment or its "
                     f"deployment config) and the limit of {label} they give")
-        check_hint = (check_hint[:-1] + f"; and {deployed}>" if check_hint else
-                      f"<fill: {deployed}, and the threshold: a limit under "
-                      f"{component['limit'] * rows[None][first]['utilization']:.3g} fails at the target>")
-    if guessed and not check_hint:
-        check_hint = (f"<fill: the traffic to measure (instrument request count and duration per route if nothing "
-                      f"records them), where to read it, over what window, and the threshold: above {phrase} "
-                      f"{label} fails at the target>")
+        if guessed:
+            check_hint += f" Check {deployed}."
+        else:
+            check_hint = (check_hint[:-1] + f"; and {deployed}>" if check_hint else
+                          f"<fill: {deployed}, and the threshold: a limit under "
+                          f"{component['limit'] * rows[None][first]['utilization']:.3g} fails at the target>")
     check = check_hint or ("<fill: the CPU measurement that replaces the assumed CPU time (container CPU seconds per request at "
              "peak), and the number above which the decision reverses>"
              if component["type"] == "cpu" and component.get("basis") != "measured" else
@@ -1218,6 +1324,8 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
              "<fill: one measurement, how to get it, and the result that would reverse this decision>")
     after = f"{label} at {phrase}" if decision == "keep" else (
         "<fill: the label and break point capacity_calc.py prints for the change written as a one-step plan in next.json>")
+    if guessed:
+        after = "unknown until today's load is known"
     lines = [f"## Decision: {decision}", f"- **Why:** {why}", f"- **Change:** {change}", f"- **Cost:** {cost}",
              f"- **Check first:** {check}", f"- **Next limit after this:** {after}"]
     text = "\n".join(lines) + "\n"
@@ -1261,10 +1369,11 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
     today, low = fails_today(block, base, components.get(first)) if first else (False, None)
     judged = bool(rows and rows[None])
     robust = fresh[0].get("robustness") if fresh else None
-    guessed = bool(base) and guessed_load(base, repo, out)
+    guessed = bool(base) and guessed_load(base)
     defaults = env_defaults(components[first]) if first in components else []
     urgent = {first} | ({n for n, row in rows["low"].items() if row["status"] == "fail"} if judged else set())
     subjects = []
+    next_plan = read_next_plan(out) if cards[0]["decision"] in CHANGES else None
     for n, card in enumerate(cards[:MAX_CARDS], 1):
         at, fields, decision = f"{where} card {n}", card["fields"], card["decision"]
         words = sum(1 for word in card["text"].split() if re.search(r"\w", word))
@@ -1277,6 +1386,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                 failures.append(f"{at} has no '{label}' line")
         why = re.sub(r"[*`]", "", fields.get("Why", ""))
         subject, naming = mentioned(why, components)
+        conditional = rows[None][subject].get("conditional_limit") if judged and subject else None
         computed["cards"].append({"decision": decision, "component": subject, "words": words})
         rate = RATE.search(re.sub(r"[*`]", "", card["text"])) if counted else None
         if rate:
@@ -1290,7 +1400,15 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
             # The number, as the calculator gives it: storage in GB; with baseline.users, active users to two
             # significant figures; otherwise the break point or both ends of its range.
             options, row = break_points(components[subject], base), saved.get(subject, {})
-            if components[subject]["type"] == "storage":
+            if conditional:
+                phrase, _ = conditional_points(conditional)
+                if not stated(why, phrase):
+                    failures.append(f"{at} Why must identify the target's modeled limit for '{subject}': {phrase}")
+                if decision == "measure first" and not re.search(
+                        r"\b(?:if|conditional|hypothetical|assumed|assuming|unknown|unmeasured|would|depends)\b",
+                        CODE_SPAN.sub("", fields.get("Why", "")), re.I):
+                    failures.append(f"{at} Why must qualify the target as conditional on today's traffic")
+            elif components[subject]["type"] == "storage":
                 if options[1] and not all(stated(why, point) for point in options[1]):
                     failures.append(f"{at} Why does not state the break point of '{subject}' in GB as capacity_calc.py "
                                     f"prints it: '{' to '.join(options[1])}'")
@@ -1298,7 +1416,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                     and not any(option and all(stated(why, point) for point in option) for option in options):
                 failures.append(f"{at} Why does not state the break point of '{subject}' as capacity_calc.py prints "
                                 f"it: '{' to '.join(options[0] or options[1])}'")
-            if counted and row.get("break_users") is not None:
+            if counted and not conditional and row.get("break_users") is not None:
                 phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
                 if people(phrase) not in people(why):
                     failures.append(f"{at} Why does not state the break point of '{subject}' in active users as "
@@ -1322,8 +1440,8 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                                 "the model cannot say the system works at today's load")
         elif guessed and decision in DECISIONS and decision != "measure first":
             failures.append(f"{at} decision '{decision}' rests on a guessed load: baseline.status is "
-                            f"{base.get('status')} and the repository sends no telemetry that would measure it; the "
-                            "decision is measure first, with what to instrument")
+                            f"{base.get('status')}; the decision is measure first until a measured or user-provided "
+                            "baseline establishes today's traffic")
         elif n == 1 and defaults and decision in DECISIONS:
             if decision != "measure first":
                 failures.append(f"{at} decision '{decision}' rests on the code's defaults: the limit of '{first}' is what "
@@ -1400,9 +1518,12 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
         elif decision == "keep" and change and not NOTHING.match(change):
             failures.append(f"{at} decision 'keep' changes nothing; Change must be 'none'")
         cost = fields.get("Cost", "")
-        amounts = [float(a.replace(",", "")) for a in re.findall(r"\d[\d,]*(?:\.\d+)?", cost)]
+        amounts = [float(a.replace(",", "")) for a in re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", cost)]
         if cost and not amounts and "unknown" not in cost.lower():
             failures.append(f"{at} Cost must be a monthly amount or 'unknown'")
+        elif decision == "change a setting" and amounts and not (
+                n == 1 and (first_step(plan) or first_step(next_plan))):
+            failures.append(f"{at} Cost needs billing evidence for this setting change in its plan step; write 'unknown'")
         elif any(amounts) and not priced:
             failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; "
                             "write 'unknown'")
@@ -1412,7 +1533,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
                             "(for example container CPU seconds per request at peak)")
         if decision == "measure first":
             failures += measure_first_errors(at, fields.get("Check first", ""), repo, out,
-                                             robust if n == 1 else None, components)
+                                             robust if n == 1 and not guessed else None, components, conditional)
             unread = [name for name in defaults if n == 1 and fields.get("Check first")
                       and not PLACEHOLDER.search(fields["Check first"]) and name not in fields["Check first"]]
             if unread:
@@ -1428,7 +1549,13 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
             failures.append(f"{at} Next limit after this must name a modelled component by its label, or say none "
                             "or unknown")
         if n == 1 and subject:
-            failures += plan_match(at, subject, components[subject], decision, fields, plan)
+            verified = priced if isinstance(priced, dict) else {}
+            if decision == "change a setting" and not first_step(plan):
+                if amounts or setting_delta(next_plan, components[subject], verified) is not None:
+                    failures += plan_match(at, subject, components[subject], decision, fields, next_plan,
+                                           verified, "next.json")
+            else:
+                failures += plan_match(at, subject, components[subject], decision, fields, plan, verified)
         # One endpoint driving most of the demand: the card weighs cutting that demand against raising the limit.
         driver = top_driver(components[subject]) if subject and decision in CHANGES else None
         if driver and squash(driver[0]).lower() not in squash(card["text"]).lower():
@@ -1436,7 +1563,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
             failures.append(f"{at} '{driver[0]}' holds {driver[1]:.0%} of the demand on '{label}'; name it, and say "
                             "whether cutting its demand (hold time, calls per request) beats raising the limit")
         if n == 1 and subject and judged and decision in CHANGES:
-            first_card = (at, card["text"], still_failing(normal, out, subject, following))
+            first_card = (at, card["text"], still_failing(normal, next_plan, subject, following))
     # Card 1's change alone may leave the target unmet: the card says so, or a further card takes it on.
     if "first_card" in locals():
         at, text, failing = first_card
@@ -1744,7 +1871,8 @@ def main(argv=None):
     computed = {"coverage": computed_coverage, "plan": computed_plan, "prices": computed_prices}
     if art["decision.md"]:
         entries = art["prices.json"].get("entries") if isinstance(art["prices.json"], dict) else None
-        priced = isinstance(entries, list) and len(entries) > len(computed_prices.get("unverified", entries))
+        priced = {e["id"]: e for e in entries or [] if isinstance(e, dict) and e.get("id")
+                  and e["id"] not in computed_prices.get("unverified", [])}
         card_failures, computed["decision"] = check_card(repo, out, model, art["decision.md"], fresh, priced, plan)
         failures += card_failures + check_report(model, plan, art["decision.md"], fresh, "decision.md", headline=False)
     return report_failures(out, args.mode, failures, computed)

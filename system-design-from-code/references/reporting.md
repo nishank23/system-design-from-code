@@ -17,7 +17,7 @@ Use the skill's scripts for every calculation, check and rendering step (`stage.
 
 - **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
-- **Cost:** USD 0.00 per month
+- **Cost:** unknown
 - **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
 - **Next limit after this:** database connection limit at 1250 rps, not enough for the 2000 rps target
 ```
@@ -29,8 +29,7 @@ Use the skill's scripts for every calculation, check and rendering step (`stage.
 | Every modelled component stays under the warn level, at the low end of every assumed range too | `keep` |
 | It is at or above the warn level, or fails | `change a setting`, `add capacity` or `change the code` |
 | It has an assumed input whose range spans the target: it fails at the low end and holds at the high end | `measure first`, and nothing else |
-| The baseline load is `assumed` or `unknown` | `measure first` is also allowed |
-| The baseline load is `assumed` or `unknown`, and nothing in the repository sends telemetry (no metrics, tracing or APM client) or records it (no metrics export with rates or timings) | `measure first` on every card, and nothing else: say what to instrument |
+| The baseline load is `assumed` or `unknown` | `measure first` on every card. State the conditional target's modeled limit in **Why** and today's threshold in **Check first**. For a 10× target and a 25 rps limit, measure whether today's peak reaches 2.5 rps. |
 | The low end of the first failure's range is at or below today's load, and its inputs are not `measured` | `measure first` on the first card, and nothing else |
 | An assumed range changes what the target asks for: which component fails first, whether the target is met, or the best fix (`capacity.json` `robustness.action_changes`) | `measure first` on the first card, and nothing else |
 
@@ -43,7 +42,7 @@ The last two rows mean the model cannot choose the fix: the system may not work 
   - A storage limit is given in GB (`100 GB`) and, with `baseline.users`, the people that fill it.
   - Where the limit comes from: for a limit read from the code, one citation, the `path:line` and the quoted text there, each in backticks. For a `documented` limit, its `source_url` and no file. For an `assumed` limit, the word "assumed" and no file.
 - **Change:** for `change a setting`, the `path:line`, the `setting`, its `old value` and the `new value`, each in backticks; the old value must be on that line. For `add capacity`, the exact resource to add (type, size, count). For `change the code`, the `path:line` of the code to change, in backticks, and what changes there ("move the payment call out of the transaction"). For `keep`, `none`.
-- **Cost:** per month. Write `unknown` unless it is 0 for a setting change, or an amount from a price in `prices.json` that `check_prices.py` verified; fetch that one price (stage 4) only when the user wants the cost.
+- **Cost:** report a setting change's incremental monthly cost from its step in `plan.json` or `next.json`. Use `unknown` until verified prices cited by the step establish the cost. Zero also applies when `provided_by` shows the new limit fits within the existing paid host count. Fetch a price only when the user wants the cost.
 - **With a plan:** when `plan.json` exists, the first card and step 1 are the same change: the same component, the new limit step 1 sets (for a setting, the limit its new value gives), and step 1's monthly cost. A card that says "free" beside a plan that buys a host fails.
 - **Check first:** one measurement, how to get it, and the result that would reverse the decision. For `measure first`, all of: the single most useful metric (the input `robustness.deciding_input` names: hold time, CPU per request, calls per request, hit ratio); where to read it, or, when nothing records it, what to instrument (a timer, counter or log line around the code that decides it); the observation window ("over the daily peak hour", "over 7 days"); and the threshold that flips the decision, `deciding_input.threshold` ("below 32 ms the database connection limit fails first"). Naming an application metrics tool (Prometheus, Datadog, OpenTelemetry) that the repository sends nothing to fails unless the card says what to instrument. For a `cpu` component whose CPU time is assumed, the CPU measurement that replaces it (container CPU seconds per request at peak).
 - **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`. For `keep`, the first failure itself. When a component still fails at the target after the change, the card says so ("not enough for the target") or a further card takes it on; the checker applies `next.json`, or reads the component named here, to tell.

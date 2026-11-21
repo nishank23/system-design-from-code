@@ -20,14 +20,14 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
 ### Default card fast-path
 
 1. `python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap --brief`. It writes starter `run.json`, `deployment.json` and `infra-coverage.json` (never write those yourself) and prints one line per candidate setting: `path:line setting=value | quote`. Candidates are places to look, not findings: read the code around the ones on the request path, and any metrics, logs or exports in the repository.
-2. Write `<out>/model.json`. `target` is the load the decision is for (the user's scenario or multiplier; without one, `"10x"`, and say so).
+2. Write `<out>/model.json`. For a relative target, multiply the measured peak for the same workload and window, or the peak the user supplied. Read the actual value from access logs or a metrics export. For timestamped counts, run `python3 "<skill>/scripts/ingest_metrics.py" <export> --timestamp <col> --count <col> --bucket-seconds <n>` and copy its accepted `baseline`. Use `--rate` for a rate column. A telemetry dependency, instrumentation or a latency chart alone supplies no traffic rate. If the peak is missing, ask for it when possible. Otherwise label any numeric input as a hypothetical scenario with status `assumed` or `unknown`. Keep the target conditional. Use the user's scenario or multiplier, defaulting to `"10x"` and saying so. This example assumes the user supplied 20 rps.
 
 ```json
 {
   "name": "items-api",
   "target": "10x",
   "baseline": {"load": 20, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
-               "status": "assumed", "source": "scenario: 20 requests per second at peak"},
+               "status": "user-provided", "source": "user reported 20 requests per second at peak"},
   "components": [
     {"name": "app db pool", "label": "database connection pool", "type": "concurrency",
      "limit": 40, "limit_basis": "evidence", "limit_factors": [4, 10],
@@ -49,12 +49,13 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
 3. `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --format json --emit-card <out>/decision.draft.md > <out>/capacity.json`. Rerun it after any model change; never edit `capacity.json`.
 4. Copy the draft to `<out>/decision.md`. It already holds the decision, the Why line and the Cost: leave them. Replace only the `<fill: ...>` fields:
    - **Change:** `change a setting`: `path:line`, `setting`, old value, new value, each in backticks. `add capacity`: the exact resource. `change the code`: the `path:line` of the code and what changes there.
-   - **Check first:** one measurement the running system gives (never a load test), where to read it or what to instrument, over what window, and the number that reverses the decision; for `measure first`, the deciding metric and the threshold the draft prints.
-   - **Next limit after this:** write the change as a one-step plan in `<out>/next.json` (`{"steps": [{"step": 1, "title": "...", "changes": {"<component name>": {"limit": 100}}, "monthly_cost_delta": 0}]}`; for a change that costs money, `"monthly_cost_delta": null, "cost_status": "unknown"`), run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`, and copy the label and break point of its new first failure; if that still fails at the target, add "not enough for the target".
+   - **Check first:** give the live measurement, its source or instrumentation, observation window and threshold. For unknown traffic, keep the modeled limit at the target in **Why** and today's measurement threshold in **Check first**. With a 25 rps limit and 10× traffic growth, a peak of 2.5 rps today reaches that limit at the target.
+   - **Next limit after this:** write the change as a one-step plan in `<out>/next.json` (`{"steps": [{"step": 1, "title": "...", "changes": {"<component name>": {"limit": 100}}, "monthly_cost_delta": null, "cost_status": "unknown"}]}`), run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`, and copy the label and break point of its new first failure. If that still fails at the target, add "not enough for the target".
+   - **Cost:** a setting change has unknown monthly impact until its step establishes the incremental cost. For provisioned capacity, use the change in billed units and a verified price in the step's `price_refs`. Use zero only for an applicable verified zero rate or when `provided_by` shows the new limit fits entirely on already-paid hosts (`units_per_host`, `count`, `existing_count`). Rerun `--emit-card` after recording this evidence in `next.json` or step 1 of `plan.json`.
 5. If an earlier run sits next to `<out>`, run `python3 "<skill>/scripts/compare_runs.py" <out>` and add its "Since last run:" line as a 7th line.
 6. `python3 "<skill>/scripts/check_artifacts.py" --repo <target> --out <out> --mode card`. It reports every failure in one pass, each saying what to change: fix them all, then run it once more.
 
-How the draft decides: `keep` when every component stays under the warn level at the target, at the low end of every range too. `measure first` when an assumed range changes the first failure, whether the target is met or the fix (`capacity.json` `robustness`); when the load is assumed or unknown and the repository neither sends telemetry nor holds a metrics export; or when the first failure's low end is at or below today's load and its inputs are not measured; or when the first failure's limit is an environment variable's default in the code. Otherwise `change the code` when one endpoint holds at least half the failing component's demand, else `change a setting` or `add capacity`. Measured inputs never force `measure first`.
+Choose `measure first` whenever today's load is assumed or unknown. Also measure first when an assumed range changes the first failure, target readiness or fix (`capacity.json` `robustness`), when an unmeasured first failure's low end is at or below today's load, or when its limit comes from an environment variable's fallback. Choose `keep` when every component stays under the warn level at the target, including the low end of every range. Otherwise choose `change the code` when one endpoint holds at least half the failing component's demand, or `change a setting` or `add capacity` as applicable.
 
 If `--emit-card` prints `error: no card draft`, write the card by hand, at most 150 words; an `assumed` limit cites no file and says "assumed", a `documented` one gives its `source_url`:
 
@@ -62,7 +63,7 @@ If `--emit-card` prints `error: no card draft`, write the card by hand, at most 
 ## Decision: <keep | change a setting | add capacity | change the code | measure first>
 - **Why:** <label> breaks first at <break point as capacity_calc.py prints it>; the target is <target load>. `<path:line>` sets `<quoted text>`.
 - **Change:** `<path:line>` `<setting>` from `<old value>` to `<new value>` (for keep: none)
-- **Cost:** <USD 0.00 per month for a setting change | unknown>
+- **Cost:** <verified monthly delta | unknown>
 - **Check first:** <one measurement the running system already gives, and how to read it>. <Above or below a number> means <the decision reverses>.
 - **Next limit after this:** <label> at <break point>
 ```

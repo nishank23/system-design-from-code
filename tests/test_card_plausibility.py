@@ -35,7 +35,7 @@ def both(*changes):
 class CardLanguageTests(CardCase):
     """1. The card said "sidekiq default queue (5x25) breaks at 12.5 rps" to an owner who counts people."""
     PEOPLE = card("change a setting", f"{POOL_LABEL} runs out at about 1,100,000 active users; the target is "
-                  f"2,200,000 active users. {CITE}.", SET_POOL, "USD 0.00 per month",
+                  f"2,200,000 active users. {CITE}.", SET_POOL, "unknown",
                   after=f"{POSTGRES_LABEL}, at about 1,400,000 active users, not enough for the target")
 
     def test_calculator_words_a_break_point_in_people(self):
@@ -345,7 +345,7 @@ class LimitEvidenceTests(CardCase):
     def test_card_may_not_cite_a_file_for_an_assumed_limit(self):
         guessed = lambda m: m["components"][0].update(limit_basis="assumed")  # noqa: E731
         cited = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                     "`app/db.py:6` `pool_size` from `10` to `25`", "USD 0.00 per month",
+                     "`app/db.py:6` `pool_size` from `10` to `25`", "unknown",
                      after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
         self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is assumed; say it is assumed "
                                "and cite no file", "100x", cited, model=guessed)

@@ -632,6 +632,38 @@ def _users_at(c, base):
     return None if m is None or math.isinf(m) else _break_users(base, m)
 
 
+def curve_factor(component, scenario):
+    curve = component.get("curve")
+    if not curve:
+        return 1
+    factor = scenario["load_factor" if curve["by"] == "load" else "data_factor"]
+    return _power(factor, curve["exponent"], f"curve factor for '{component['name']}'")
+
+
+def conditional_limit(component, base, target):
+    """At fixed target factors, solve for the input at capacity, then for today's input that grows to it."""
+    storage = component["type"] == "storage"
+    growth = target["data_factor" if storage else "load_factor"]
+    unit = "GB" if storage else base["load_unit"]
+    scale = curve_factor(component, target)
+    if component["type"] in RATE_TYPES and not _load_is_arrival(base):
+        unit = "arrivals/s"
+    if "users" in base and not storage:
+        users = base["users"]
+        scale *= users["requests_per_user_per_day"] * users["peak_to_average"] / 86400
+        unit = "active users"
+    def scaled(value, factor):
+        if value is None or not factor:
+            return None
+        point = value / factor
+        return point if math.isfinite(point) else None
+
+    # The target curve changes work per unit. Convert the resulting capacity before applying growth.
+    span = _spread(component, break_point)
+    at_target = {end: scaled(value, scale) for end, value in span.items()}
+    return {"unit": unit, "at_target": at_target, "today": scaled(at_target["low"], growth)}
+
+
 def fmt_range(span, unit):
     """A low/value/high break point as printed: 'LOW to HIGH', or the single point when they are equal."""
     if span["low"] == span["high"]:
@@ -909,9 +941,7 @@ def _scenario_result(model, scenario, prices=None):
     for c in model["components"]:
         rate = (_number(_arrival_rate(base) * scenario["load_factor"], "scenario arrival rate")
                 if c["type"] in RATE_TYPES else None)
-        curve = c.get("curve")
-        factor = (_power(scenario["load_factor" if curve["by"] == "load" else "data_factor"], curve["exponent"],
-                         f"curve factor for '{c['name']}'") if curve else 1)
+        factor = curve_factor(c, scenario)
         d = demand(c, load, data if data is not None else 0, rate, factor)
         u = _number(d / c["limit"], f"utilization for '{c['name']}'")
         m = break_multiplier(c, base)
@@ -1186,6 +1216,9 @@ def analyze(model, plan=None, prices=None):
               "warnings": warnings}
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
+    if target and model["baseline"]["status"] in ("assumed", "unknown"):
+        for component, row in zip(model["components"], result["target"]["components"]):
+            row["conditional_limit"] = conditional_limit(component, model["baseline"], target)
     result["target_ready"] = result["target"]["ready"] if target else None
     robust = robustness(model, target)
     if robust:
@@ -1371,9 +1404,7 @@ def emit_card(model, result, path):
     out = path.parent
     side = {name: json.loads((out / name).read_text()) if (out / name).is_file() else None
             for name in ("plan.json", "prices.json")}
-    # <out> is <target>/.scale-plan/<run>: the repository is two levels up. Elsewhere it is unknown.
-    repo = out.parent.parent if out.parent.name == ".scale-plan" else None
-    text = check_artifacts.card_draft(model, result, out, side["plan.json"], side["prices.json"], repo)
+    text = check_artifacts.card_draft(model, result, out, side["plan.json"], side["prices.json"])
     path.write_text(text)
 
 

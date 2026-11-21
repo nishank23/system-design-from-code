@@ -431,6 +431,17 @@ class CurveTests(unittest.TestCase):
         at_break["scenarios"] = [table["break_multiplier"]]
         self.assertAlmostEqual(capacity_calc.analyze(at_break)["scenarios"][0]["components"][1]["utilization"], 1)
 
+    def test_conditional_thresholds_use_each_driver_at_the_target(self):
+        model = self.model({"by": "data_gb", "exponent": 1})
+        model["target"] = {"name": "launch", "load_factor": 10, "data_factor": 2}
+        model["components"].append({"name": "disk", "type": "storage", "per_gb": 1, "limit": 100})
+        target = capacity_calc.analyze(model)["target"]
+        table, disk = (row["conditional_limit"] for row in target["components"][1:])
+        self.assertEqual((table["unit"], table["at_target"]["value"], table["today"]), ("rps", 12.5, 1.25))
+        self.assertEqual((disk["unit"], disk["at_target"]["value"], disk["today"]), ("GB", 100, 50))
+        model["target"]["load_factor"] = 0
+        self.assertIsNone(capacity_calc.analyze(model)["target"]["components"][1]["conditional_limit"]["today"])
+
     def test_curve_on_concurrency_and_storage(self):
         model = self.model({"by": "load", "exponent": 0.5}, "Lambda reserved concurrency")
         model["components"].append({"name": "disk", "type": "storage", "per_gb": 1, "limit": 1000,

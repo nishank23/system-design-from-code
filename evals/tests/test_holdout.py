@@ -328,10 +328,8 @@ class SparseTelemetryDraftTests(unittest.TestCase):
 
 
 class WorkloadMixDraftTests(unittest.TestCase):
-    """Both skilled workload-mix runs in held-out run 2 drafted measure first with every input measured: the pool's
-    268.5 rps break sat below the 300 rps baseline (the new mix at today's peak), and the rule for a break at or
-    below today's load fired; the run with an assumed baseline also counted no telemetry, missing the repository's
-    metrics export. The reference model, with the citation a run reads from src/db.js, must draft the key's fix."""
+    """The new mix saturates the pool at 268.5 rps. An observed or user-provided 300 rps peak establishes
+    that the limit is already exceeded. The reference model must draft the key's fix."""
 
     def model(self, **baseline):
         model = json.loads((HOLDOUT / "workload-mix" / "reference-model.json").read_text())
@@ -349,6 +347,12 @@ class WorkloadMixDraftTests(unittest.TestCase):
         for baseline in ({}, {"status": "assumed", "source": "scenario: 300 requests per second at peak"}):
             with self.subTest(baseline=baseline.get("status", "measured")):
                 model = self.model(**baseline)
+                if baseline:
+                    draft = check_artifacts.card_draft(model, capacity_calc.analyze(model), repo=repo)
+                    self.assertTrue(draft.startswith("## Decision: measure first\n"), draft)
+                    source = "ops/endpoint-metrics.json"
+                    peak = json.loads((repo / source).read_text())["peak_requests_per_second"]
+                    model["baseline"].update(load=peak, status="measured", source=source)
                 result = capacity_calc.analyze(json.loads(json.dumps(model)))
                 self.assertIsNone(result.get("robustness"))
                 self.assertFalse(result["target_ready"])

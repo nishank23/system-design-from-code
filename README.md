@@ -13,7 +13,7 @@ One of the test projects in this repo is a small API. Its `Dockerfile` starts 4 
 
 - **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
-- **Cost:** USD 0.00 per month
+- **Cost:** unknown
 - **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
 - **Next limit after this:** database connection limit at 1250 rps, not enough for the 2000 rps target
 ```
@@ -143,7 +143,7 @@ python3 system-design-from-code/scripts/check_artifacts.py --repo <repo> --out <
 This is a calculation, not a load test.
 
 - The break points assume load grows in a straight line unless the model says otherwise. Real systems usually slow down before they reach the calculated limit.
-- Without metrics, today's load is a guess, and "10x" means ten times that guess. In that case, read the absolute figure ("breaks at 1000 requests per second") and ignore the multiplier.
+- A relative target uses the measured peak or the peak you supply. With unknown traffic the card says `measure first`. For a 10× target and a modeled limit of 25 requests per second, measure whether today's peak reaches 2.5 requests per second.
 - Config files show what was intended, not what is deployed. Current spend stays unknown unless you supply it.
 - Prices are public list prices. Negotiated rates are not applied, free units and volume tiers only when the run recorded them, and currencies are never converted.
 - The checker confirms a quoted line exists where the agent says it does. It cannot confirm the agent understood that line.
