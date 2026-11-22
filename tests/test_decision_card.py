@@ -8,7 +8,9 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 import support
@@ -395,6 +397,13 @@ class CardCommands:
         (out / "model.json").write_text(json.dumps(model))
         return repo, out
 
+    def begin_read(self, out):
+        """Record the '1 read' stage start in run.json, as stage.py does, at the next whole second, so every file
+        already written predates it."""
+        start = datetime.fromtimestamp(int(time.time()) + 1, timezone.utc)
+        (out / "run.json").write_text(json.dumps({"stages": [{"stage": "1 read",
+                                                              "start": f"{start:%Y-%m-%dT%H:%M:%SZ}"}]}))
+
     def emit(self, out):
         result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "capacity_calc.py", out / "model.json",
                                  "--format", "json", "--emit-card", out / "decision.draft.json"],
@@ -495,6 +504,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
                                 cwd=repo, check=True, capture_output=True, text=True)
         model["baseline"] = json.loads(result.stdout)["baseline"]
         (out / "model.json").write_text(json.dumps(model))
+        self.begin_read(out)
         draft = self.emit(out)
         self.assertEqual(draft["decision"], "keep")
         self.assertIn("400 rps (10x the measured baseline of 40 rps from items-api.csv", draft["context"])
@@ -523,6 +533,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
                                 cwd=repo, check=True, capture_output=True, text=True)
         base = json.loads(result.stdout)["baseline"]
         self.assertEqual(base["load"], 20)
+        self.begin_read(out)
         model["baseline"] = base
         (out / "model.json").write_text(json.dumps(model))
         card = fill(self.emit(out), check=LIVE_CHECK)
@@ -568,6 +579,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
         (repo / "ops" / "peak.json").write_text(json.dumps(peak))
         model["baseline"]["source"] = "ops/peak.json"
         (out / "model.json").write_text(json.dumps(model))
+        self.begin_read(out)
         self.check(repo, out, fill(self.emit(out), check=LIVE_CHECK))
 
     def test_provisioned_write_capacity_uses_supplied_peak_and_unknown_cost(self):
@@ -734,6 +746,7 @@ class MeasuredRoutesCommandTests(CardCommands, unittest.TestCase):
     def setUp(self):
         self.model = support.artifact("measured_routes", "model.json")
         self.repo, self.out = self.run_directory("measured_routes", self.model)
+        self.begin_read(self.out)
 
     def assume_hold(self, low, high):
         """The same model with the connection hold times assumed, not measured, within low and high."""
@@ -784,6 +797,70 @@ class MeasuredRoutesCommandTests(CardCommands, unittest.TestCase):
     def test_an_assumed_hold_whose_range_cannot_flip_it_is_still_a_code_change(self):
         self.assume_hold(60, 200)
         self.assertEqual(self.emit(self.out)["decision"], "change the code")
+
+
+class MeasuredSourceCommandTests(CardCommands, unittest.TestCase):
+    """A measured input read from a repository file holds only when that file predates the analysis: committed and
+    unchanged in a git work tree, otherwise modified before the '1 read' stage. Limit evidence is not restricted."""
+    UNCOMMITTED = "An uncommitted file is not a measurement: make the input user-provided"
+
+    def setUp(self):
+        model = support.artifact("measured_routes", "model.json")
+        self.repo, self.out = self.run_directory("measured_routes", model)
+        self.card = fill(self.emit(self.out), change=MeasuredRoutesCommandTests.CODE_CHANGE,
+                         check=MeasuredRoutesCommandTests.HOLD_CHECK, after=UNKNOWN_NEXT)
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                        *args], cwd=self.repo, check=True, capture_output=True)
+
+    def commit(self, *paths):
+        self.git("init", "-q")
+        self.git("add", "--", *paths)
+        self.git("commit", "-q", "--no-verify", "-m", "fixture")
+
+    def test_a_committed_export_is_a_measurement(self):
+        self.commit("app", "metrics", "requirements.txt")
+        self.assertEqual(self.check(self.repo, self.out, self.card), [])
+
+    def test_an_untracked_export_is_not(self):
+        self.commit("metrics/route_peak.json")  # app/ stays untracked: its limit quote still counts
+        failures = self.check(self.repo, self.out, self.card, success=False)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("model.json baseline is measured from metrics/requests.csv, but it is not tracked by git",
+                      failures[0])
+        self.assertIn(self.UNCOMMITTED, failures[0])
+
+    def test_a_tracked_export_changed_since_head_is_not(self):
+        self.commit("app", "metrics", "requirements.txt")
+        export = self.repo / "metrics" / "requests.csv"
+        export.write_text(export.read_text().replace("shop-api,21600", "shop-api,21601"))  # the peak is unchanged
+        failures = self.check(self.repo, self.out, self.card, success=False)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("baseline is measured from metrics/requests.csv, but it differs from HEAD", failures[0])
+        self.assertIn(self.UNCOMMITTED, failures[0])
+
+    def test_outside_git_the_export_must_predate_the_read_stage(self):
+        failures = self.check(self.repo, self.out, self.card, success=False)
+        self.assertTrue(all("no '1 read' stage start" in f and self.UNCOMMITTED in f for f in failures), failures)
+        self.assertEqual(len(failures), 2, failures)  # the baseline export and the route breakdown
+        self.begin_read(self.out)
+        self.check(self.repo, self.out, self.card)
+        later = time.time() + 5
+        os.utime(self.repo / "metrics" / "route_peak.json", (later, later))
+        failures = self.check(self.repo, self.out, self.card, success=False)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("input 'per-route request rates and connection hold times' is measured from "
+                      "metrics/route_peak.json, but this is not a git work tree and the file was modified at", failures[0])
+
+    def test_a_measured_cpu_source_and_spend_source_are_held_to_the_same_rule(self):
+        model = {"baseline": {"status": "assumed"}, "components": [
+            {"name": "api cpu", "type": "cpu", "basis": "measured", "cpu_source": "metrics/route_peak.json:2"},
+            {"name": "api cpu guess", "type": "cpu", "basis": "assumed", "cpu_source": "metrics/requests.csv"}]}
+        deployment = {"spend_status": "measured", "spend_source": "metrics/requests.csv"}
+        failures = check_artifacts.check_measured_sources(self.repo, self.out, model, deployment)
+        self.assertEqual([f.split(" is measured")[0] for f in failures],
+                         ["model.json component 'api cpu' cpu_source", "deployment.json spend_source"])
 
 
 class DraftCardTests(CardCase):

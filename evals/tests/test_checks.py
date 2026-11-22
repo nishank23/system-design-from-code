@@ -158,6 +158,9 @@ class ArtifactChecks(unittest.TestCase):
         self.model["baseline"].update(status="measured", source="traffic.log:1", observation={
             "workload": "API requests", "window_start": "2026-10-01", "window_end": "2026-10-02", "quote": quote})
         self.ws.art["REPORT.md"] += "Current traffic peaks at 1 rps (traffic.log).\n"
+        # Outside git, the log must predate the '1 read' stage; it starts at the next whole second.
+        start = (datetime.now(timezone.utc) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.ws.art["run.json"] = {"stages": [{"stage": "1 read", "start": start}]}
         self.assertEqual(self.ws.run()[0], 0)
 
     def test_measured_claim_must_name_a_measured_source(self):

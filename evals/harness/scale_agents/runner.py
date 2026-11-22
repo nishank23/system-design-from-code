@@ -841,9 +841,10 @@ def checker_runs(raw_streams: list[tuple[str, str]]) -> int:
     return sum(1 for _, raw in raw_streams for call in tool_invocations(raw) if "check_artifacts.py" in call)
 
 
-def card_checks(plan_dir: Path, source_root: Path, scripts: Path = SCRIPTS) -> dict:
+def card_checks(plan_dir: Path, source_root: Path, scripts: Path = SCRIPTS, stages: Path | None = None) -> dict:
     """The harness's own run of check_artifacts.py --mode card on a card deliverable, in a copy of it so the
-    checker's own output files stay out of the deliverable. Writes harness/card-checks.json."""
+    checker's own output files stay out of the deliverable. ``stages`` is the author's run.json: outside git the
+    checker accepts a measured source only if it predates the '1 read' stage. Writes harness/card-checks.json."""
     harness = plan_dir / "harness"
     run = harness / "card-run"
     shutil.rmtree(run, ignore_errors=True)
@@ -851,6 +852,8 @@ def card_checks(plan_dir: Path, source_root: Path, scripts: Path = SCRIPTS) -> d
     for name in scoring.CARD_ARTIFACTS:
         if (plan_dir / name).is_file():
             shutil.copy2(plan_dir / name, run / name)
+    if stages is not None and stages.is_file():
+        shutil.copy2(stages, run / "run.json")
     done = subprocess.run([sys.executable, "-B", str(scripts / "check_artifacts.py"), "--repo", str(source_root),
                            "--out", str(run), "--mode", "card"], capture_output=True, text=True, timeout=300)
     try:
@@ -1216,7 +1219,8 @@ class Runner:
                 raise ValueError("held-out answer key changed after freeze")
             evidence.write_json(run_dir / "substantive.json", scoring.substantive(json.loads(key), plan_dir))
         if self.output == "card":
-            card_checks(plan_dir, self.campaign.root / "inputs/source", frozen if frozen.exists() else SCRIPTS)
+            card_checks(plan_dir, self.campaign.root / "inputs/source", frozen if frozen.exists() else SCRIPTS,
+                        out / "run.json")
             # Only a complete total is judged against the budget; a known subtotal could hide spend.
             total = (usage or {}).get("total_tokens") if (usage or {}).get("completeness") == "complete_total" else None
             evidence.write_json(run_dir / "score.json", scoring.card_score(

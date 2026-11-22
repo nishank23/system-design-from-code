@@ -11,7 +11,9 @@ capacity calculation, structured cards and their rendered Markdown. Full mode ch
 Quick mode checks the older short report. The checker validates the decision, evidence, change, measurement
 and next limit directly from JSON and checks that the rendered text matches decision.md.
 When OUTPUT_DIR has a run.json with a UTC start and end per stage, checks.json reports
-each stage's duration under computed.timings.
+each stage's duration under computed.timings. A measured input read from a repository file needs that file
+committed and unchanged from HEAD (git ls-files, git diff HEAD) or, outside git, last modified before the
+'1 read' stage started in run.json.
 OUTPUT_DIR is one run directory (.scale-plan/<UTC timestamp>/). Given a folder that holds
 no artifacts but whose subfolders do, it exits 2 and names the newest run.
 Exit 0 pass, 1 fail, 2 unreadable input. Standard library only.
@@ -21,8 +23,9 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -884,6 +887,77 @@ def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
     if at_break is not None and not named and headline:
         failures.append(f"{where} does not state the first modeled failure in active users: about {at_break:,.0f} "
                         "(first_failure.break_users)")
+    return failures
+
+
+def measured_sources(model, deployment):
+    """(label, source) for every input that claims status or basis measured, in model.json and deployment.json."""
+    base = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
+    users = base.get("users") if isinstance(base.get("users"), dict) else {}
+    found = [("baseline", base), ("baseline.users", users)]
+    found += [(f"input '{i.get('name', '?')}'", i) for i in model.get("inputs") or [] if isinstance(i, dict)]
+    rows = [(label, item.get("source")) for label, item in found if item.get("status") == "measured"]
+    rows += [(f"component '{c.get('name', '?')}' cpu_source", c.get("cpu_source"))
+             for c in model.get("components") or [] if isinstance(c, dict) and c.get("basis") == "measured"]
+    if isinstance(deployment, dict) and deployment.get("spend_status") == "measured":
+        rows.append(("deployment.json spend_source", deployment.get("spend_source")))
+    return rows
+
+
+def git_state(repo, rel):
+    """None outside a git work tree (or without git); else "tracked", "untracked" or "modified" against HEAD."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        if git("rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+            return None
+        if git("ls-files", "--error-unmatch", "--", rel).returncode:
+            return "untracked"
+        return "modified" if git("diff", "--quiet", "HEAD", "--", rel).returncode else "tracked"
+    except OSError:
+        return None
+
+
+def read_started(out):
+    """When the '1 read' stage started, from out/run.json, as an aware datetime; None when not recorded."""
+    try:
+        run = json.loads((Path(out) / "run.json").read_text())
+        stage = next(s for s in run["stages"] if isinstance(s, dict) and s.get("stage") == "1 read")
+        start = check_prices._time(stage.get("start"))
+    except (OSError, ValueError, TypeError, KeyError, StopIteration):
+        return None
+    return start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+
+
+def check_measured_sources(repo, out, model, deployment):
+    """A measured value read from a repository file holds only if that file predates the analysis: committed and
+    unchanged from HEAD in a git work tree, otherwise last modified before the '1 read' stage began. A file the
+    analysis could have written or edited measures nothing. Evidence quotes for limits are not affected."""
+    failures, started = [], None
+    for label, source in measured_sources(model, deployment):
+        cite = CITATION.fullmatch(str(source or ""))
+        path = resolve(repo, cite[1] if cite else str(source or ""))
+        if path is None:
+            continue  # a URL, the user's words or a missing file: the source checks report those
+        rel = path.relative_to(repo).as_posix()
+        state = git_state(repo, rel)
+        if state is None:
+            started = started or read_started(out)
+            modified = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            if started is None:
+                why = "this is not a git work tree and run.json has no '1 read' stage start to show the file is older"
+            elif modified >= started:
+                why = (f"this is not a git work tree and the file was modified at {modified:%Y-%m-%dT%H:%M:%SZ}, "
+                       f"not before the '1 read' stage started ({started:%Y-%m-%dT%H:%M:%SZ})")
+            else:
+                continue
+        elif state == "tracked":
+            continue
+        else:
+            why = "it is not tracked by git" if state == "untracked" else "it differs from HEAD"
+        failures.append(f"{'' if label.startswith('deployment.json') else 'model.json '}{label} is measured from "
+                        f"{rel}, but {why}. An uncommitted file is not a measurement: make the input user-provided, "
+                        "with the user's words as its source")
     return failures
 
 
@@ -2026,6 +2100,7 @@ def main(argv=None):
         failures += check_outbound_holds(repo, out, model)
         failures += check_guessed_ranges(model, repo, out)
         failures += check_traffic(repo, model, docs)
+        failures += check_measured_sources(repo, out, model, art["deployment.json"])
     failures += check_steps(repo, plan)
     if not (light and art["deployment.json"] is None):
         failures += check_deployment(repo, out, art["deployment.json"], plan, model)

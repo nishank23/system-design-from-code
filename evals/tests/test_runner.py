@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1050,6 +1051,9 @@ class CardExecutor:
         prompt = command[-1]
         self.prompts.append(prompt)
         out = Path(cwd) / "out"
+        # As stage.py would: the read starts after the copied source, so its measured export predates it.
+        start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time()) + 1))
+        (out / "run.json").write_text(json.dumps({"stages": [{"stage": "1 read", "start": start}]}))
         (out / "model.json").write_text(json.dumps(CARD_MODEL))
         (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(CARD_MODEL)))
         (out / "decision.json").write_text(json.dumps({"cards": [self.card]}))
