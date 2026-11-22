@@ -1,0 +1,10 @@
+{
+  "source": "APM route breakdown for the peak hour of metrics/requests.csv; hold is the mean time a request keeps its pooled database connection",
+  "window": "2026-10-01T18:00:00Z/2026-10-01T19:00:00Z",
+  "workload": "shop-api",
+  "routes": {
+    "GET /catalog/search": {"requests_per_second": 30, "db_connection_hold_ms_mean": 120},
+    "GET /orders/{id}": {"requests_per_second": 15, "db_connection_hold_ms_mean": 10},
+    "POST /orders": {"requests_per_second": 5, "db_connection_hold_ms_mean": 40}
+  }
+}

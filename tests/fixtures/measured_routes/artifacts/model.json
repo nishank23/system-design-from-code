@@ -1,0 +1,51 @@
+{
+ "name": "shop-api (fixture)",
+ "baseline": {
+  "load": 50.0,
+  "load_unit": "rps",
+  "load_kind": "rate",
+  "rate_basis": "second",
+  "status": "measured",
+  "source": "metrics/requests.csv:2-25",
+  "observation": {
+   "workload": "shop-api",
+   "window_start": "2026-10-01T00:00:00Z",
+   "window_end": "2026-10-02T00:00:00Z",
+   "timestamp": "ts",
+   "bucket_seconds": 3600.0,
+   "count": "requests"
+  }
+ },
+ "inputs": [
+  {
+   "name": "per-route request rates and connection hold times",
+   "status": "measured",
+   "source": "metrics/route_peak.json"
+  }
+ ],
+ "scenarios": [1, 10],
+ "target": "10x",
+ "warn_at": 0.7,
+ "endpoints": [
+  {"name": "GET /catalog/search", "share": 0.6, "components": {"db connection pool": {"hold_ms": 120}}},
+  {"name": "GET /orders/{id}", "share": 0.3, "components": {"db connection pool": {"hold_ms": 10}}},
+  {"name": "POST /orders", "share": 0.1, "components": {"db connection pool": {"hold_ms": 40}}}
+ ],
+ "components": [
+  {
+   "name": "db connection pool",
+   "label": "database connection pool",
+   "type": "concurrency",
+   "limit": 20,
+   "limit_factors": [20],
+   "limit_source": "pool_size=20, max_overflow=0 (app/db.py:7)",
+   "basis": "measured",
+   "evidence": [
+    {"cite": "app/db.py:7", "quote": "pool_size=20, max_overflow=0"},
+    {"cite": "metrics/route_peak.json:6", "quote": "\"GET /catalog/search\": {\"requests_per_second\": 30, \"db_connection_hold_ms_mean\": 120}"},
+    {"cite": "metrics/route_peak.json:7", "quote": "\"GET /orders/{id}\": {\"requests_per_second\": 15, \"db_connection_hold_ms_mean\": 10}"},
+    {"cite": "metrics/route_peak.json:8", "quote": "\"POST /orders\": {\"requests_per_second\": 5, \"db_connection_hold_ms_mean\": 40}"}
+   ]
+  }
+ ]
+}

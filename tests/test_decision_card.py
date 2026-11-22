@@ -385,8 +385,8 @@ def priced_card(c, amount):
     return {**c, "cost": {"amount": amount, "currency": "USD"}}
 
 
-class RelativeTargetCommandTests(unittest.TestCase):
-    """Exercise the installed card commands with the repository and artifacts in their normal locations."""
+class CardCommands:
+    """Run the installed card commands with the repository and artifacts in their normal locations."""
 
     def run_directory(self, fixture, model):
         repo, _ = support.workspace(self, fixture)
@@ -410,6 +410,10 @@ class RelativeTargetCommandTests(unittest.TestCase):
                                 cwd=repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return json.loads((out / "checks.json").read_text())["failures"]
+
+
+class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
+    """Exercise the installed card commands with the repository and artifacts in their normal locations."""
 
     def test_unused_prometheus_dependency_does_not_establish_todays_traffic(self):
         model = support.artifact("terraform_lambda", "model.json")
@@ -715,6 +719,71 @@ class RelativeTargetCommandTests(unittest.TestCase):
         page.write_text("Additional database pool connections have a monthly charge.")
         self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, completed, success=False)
+
+
+class MeasuredRoutesCommandTests(CardCommands, unittest.TestCase):
+    """measured_routes: today's peak comes from ingest_metrics.py over a committed export, and each route's rate and
+    connection hold time from a committed route breakdown. GET /catalog/search holds most of the pool's demand."""
+    SEARCH = "GET /catalog/search"
+    CODE_CHANGE = {"path": "app/routes.py:19", "endpoint": SEARCH, "description": "serve catalog search from a "
+                   "precomputed product rating column instead of joining reviews per request"}
+    HOLD_CHECK = measurement(f"mean connection hold time of {SEARCH}", "the route breakdown exported to "
+                             "metrics/route_peak.json", "the daily peak hour", value=120, outcome="the code change "
+                             "alone may not reach the target")
+
+    def setUp(self):
+        self.model = support.artifact("measured_routes", "model.json")
+        self.repo, self.out = self.run_directory("measured_routes", self.model)
+
+    def assume_hold(self, low, high):
+        """The same model with the connection hold times assumed, not measured, within low and high."""
+        pool = self.model["components"][0]
+        pool.update(basis="assumed", ranges={"hold_ms": {"low": low, "high": high}},
+                    verify_with="mean connection hold time per route at the daily peak hour")
+        pool["evidence"] = pool["evidence"][:1]
+        self.model["inputs"] = [{"name": "per-route request rates", "status": "measured",
+                                 "source": "metrics/route_peak.json"}]
+        (self.out / "model.json").write_text(json.dumps(self.model))
+
+    def test_the_baseline_is_the_peak_ingest_metrics_reads_from_the_export(self):
+        result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "ingest_metrics.py", "metrics/requests.csv",
+                                 "--timestamp", "ts", "--count", "requests", "--bucket-seconds", "3600"],
+                                cwd=self.repo, check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(result.stdout)["baseline"], self.model["baseline"])
+
+    def test_measured_holds_make_it_a_code_change_on_the_search_route(self):
+        draft = self.emit(self.out)
+        capacity = json.loads((self.out / "capacity.json").read_text())
+        self.assertNotIn("robustness", capacity)  # nothing is assumed, so no range can move the answer
+        self.assertEqual(capacity["first_failure"]["top_driver"]["endpoint"], self.SEARCH)
+        self.assertEqual(draft["decision"], "change the code")
+        self.assertEqual(draft["break_point"], "253.2 rps")
+        self.assertEqual(draft["change"]["endpoint"], self.SEARCH)
+        self.assertIn(f"{self.SEARCH} holds 91% of its demand", draft["context"])
+        self.assertIn("10x the measured baseline of 50 rps from metrics/requests.csv:2-25", draft["context"])
+        self.check(self.repo, self.out, fill(draft, change=self.CODE_CHANGE, check=self.HOLD_CHECK, after=UNKNOWN_NEXT))
+        failures = self.check(self.repo, self.out, fill(draft, check=self.HOLD_CHECK, after=UNKNOWN_NEXT,
+                                                        change=None) | {"decision": "measure first"}, success=False)
+        self.assertTrue(any("decision 'measure first' does not match capacity.json" in f for f in failures), failures)
+
+    def test_an_assumed_hold_whose_range_flips_the_action_stays_measure_first(self):
+        self.assume_hold(20, 200)
+        draft = self.emit(self.out)
+        self.assertEqual(draft["decision"], "measure first")
+        self.assertEqual(draft["check_first"]["input"], "hold_ms")
+        self.assertEqual(draft["check_first"]["threshold"], {"operator": "below", "value": 28.0, "unit": "ms"})
+        self.assertIn("below 28 ms the action changes", draft["context"])
+        check = {**draft["check_first"], "source": "the route breakdown exported to metrics/route_peak.json",
+                 "window": "the daily peak hour"}
+        self.check(self.repo, self.out, fill(draft, check=check, after=UNKNOWN_NEXT))
+        failures = self.check(self.repo, self.out, fill(draft, check=self.HOLD_CHECK, after=UNKNOWN_NEXT,
+                                                        change=self.CODE_CHANGE) | {"decision": "change the code"},
+                              success=False)
+        self.assertTrue(any("does not hold across the assumed ranges" in f for f in failures), failures)
+
+    def test_an_assumed_hold_whose_range_cannot_flip_it_is_still_a_code_change(self):
+        self.assume_hold(60, 200)
+        self.assertEqual(self.emit(self.out)["decision"], "change the code")
 
 
 class DraftCardTests(CardCase):
