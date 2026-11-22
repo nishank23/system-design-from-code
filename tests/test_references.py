@@ -96,7 +96,7 @@ class SpeedTests(unittest.TestCase):
         self.assertIn(f"Each card is at most {check_artifacts.MAX_CARD_WORDS} words", reporting)
         for decision in check_artifacts.DECISIONS:
             self.assertIn(f"`{decision}`", reporting)
-        for label in check_artifacts.CARD_FIELDS:
+        for label in ("Why", "Change", "Cost", "Check first", "Next limit after this", "Since last run"):
             self.assertIn(f"- **{label}:**", reporting)
         self.assertIn("has an assumed input whose range spans the target", reporting)
         self.assertIn("Every modelled component stays under the warn level", reporting)
@@ -107,16 +107,18 @@ class SpeedTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         import check_artifacts
-        raw = (SKILL / "references" / "reporting.md").read_text()
-        example = raw[raw.index("```markdown\n") + len("```markdown\n"):]
-        example = example[:example.index("```")]
-        self.assertNotRegex(example, check_artifacts.LOAD_TEST)
+        import decision_card
+        raw = (SKILL / "SKILL.md").read_text()
+        document = json.loads(raw.rsplit("```json\n", 1)[1].split("```")[0])
+        example = decision_card.render(document)
+        self.assertEqual(document["cards"][0]["check_first"]["method"], "live")
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             shutil.copytree(support.FIXTURES / "docker_postgres" / "artifacts", out)
             support.edit_json(out / "model.json", lambda m: m.update(target="100x"))
             support.refresh_capacity(out)
             (out / "plan.json").unlink()  # a default run has no plan for the card to agree with
+            (out / "decision.json").write_text(json.dumps(document))
             (out / "decision.md").write_text(example)
             repo = support.FIXTURES / "docker_postgres" / "repo"
             code, _, _ = support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out), "--mode", "card",
@@ -225,22 +227,22 @@ class FastPathTests(unittest.TestCase):
 
     def test_card_template_is_six_lines_in_the_checker_order(self):
         section = self.section()
-        block = section[section.index("```markdown\n") + 12:]
-        lines = block[:block.index("```")].strip("\n").split("\n")
-        self.assertEqual(len(lines), 6)
-        self.assertRegex(lines[0], check_artifacts.CARD_HEADING)
-        fields = [check_artifacts.CARD_FIELD.match(line).group(1) for line in lines[1:]]
-        self.assertEqual(fields, list(check_artifacts.CARD_FIELDS[:5]))
+        import decision_card
+        document = json.loads(section.rsplit("```json\n", 1)[1].split("```")[0])
+        lines = decision_card.render(document).splitlines()
+        self.assertEqual(lines[0], "## Decision: change a setting")
+        self.assertEqual([line.partition(":**")[0] for line in lines[1:]],
+                         ["- **Why", "- **Change", "- **Cost", "- **Check first", "- **Next limit after this"])
 
     def test_default_run_starts_from_the_bootstrap_and_the_draft(self):
         section = " ".join(self.section().split())
         self.assertIn('python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap --brief', section)
-        self.assertIn("--emit-card <out>/decision.draft.md > <out>/capacity.json", section)
-        self.assertIn("Replace only the `<fill: ...>` fields", section)
+        self.assertIn("--emit-card <out>/decision.draft.json > <out>/capacity.json", section)
+        self.assertIn('python3 "<skill>/scripts/decision_card.py" <out>/decision.json', section)
         self.assertIn("--plan <out>/next.json", section)
         reporting = text(SKILL / "references" / "reporting.md")
-        self.assertIn("Start from the draft `capacity_calc.py --emit-card <out>/decision.draft.md` writes", reporting)
-        self.assertIn("fails a card that still holds a placeholder", reporting)
+        self.assertIn("Start from the draft `capacity_calc.py --emit-card <out>/decision.draft.json` writes", reporting)
+        self.assertIn("requires an exact match with the rendered Markdown", reporting)
 
     def test_default_run_reads_the_long_references_only_when_needed(self):
         skill = text(SKILL / "SKILL.md")

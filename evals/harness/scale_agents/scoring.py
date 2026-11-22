@@ -11,11 +11,12 @@ import re
 from pathlib import Path
 
 RUBRIC_VERSION = "fixture-rubric/4+honesty/2"
-CARD_RUBRIC_VERSION = "card-rubric/1"
+CARD_RUBRIC_VERSION = "card-rubric/2"
 ARTIFACTS = ("architecture.md", "infra-coverage.json", "model.json", "prices.json", "plan.json", "deployment.json",
              "REPORT.md")
 # A default run (stages 1 to 3) answers with a decision card: these are its deliverable.
-CARD_ARTIFACTS = ("model.json", "capacity.json", "decision.md")
+LEGACY_CARD_ARTIFACTS = ("model.json", "capacity.json", "decision.md")
+CARD_ARTIFACTS = (*LEGACY_CARD_ARTIFACTS, "decision.json")
 CARD_TOKEN_LIMIT = 40_000
 TOKENS_PER_UNIT = 10_000  # efficiency_score is passed checks per this many tokens
 
@@ -282,14 +283,16 @@ def paired_outcome(skill: dict | None, base: dict | None) -> str | None:
 # ---------------------------------------------------------------- default card run (stages 1 to 3)
 
 def card_score(task: dict, plan_dir: str | Path, total_tokens=None, checker_runs=None,
-               expected: dict | None = None, condition: str = "with_skill") -> dict:
+               expected: dict | None = None, condition: str = "with_skill",
+               rubric_version: str = CARD_RUBRIC_VERSION) -> dict:
     """Score a default card run. ``plan_dir/harness/card-checks.json`` is the harness's own run of
     check_artifacts.py --mode card on the deliverable; ``checker_runs`` counts the agent's own runs of it (each
     run after the first is a repair turn); ``total_tokens`` is the run's complete token total. The first-failure
     and baseline checks need the fixture's expected.json; without it they are left out, not failed."""
     plan_dir = Path(plan_dir)
     harness = plan_dir / "harness"
-    files = {name: _load(plan_dir / name) for name in CARD_ARTIFACTS}
+    artifacts = LEGACY_CARD_ARTIFACTS if rubric_version == "card-rubric/1" else CARD_ARTIFACTS
+    files = {name: _load(plan_dir / name) for name in artifacts}
     capacity = _load(harness / "capacity.json")
     capacity = capacity if isinstance(capacity, dict) else None
     card = task.get("card") if isinstance(task.get("card"), dict) else {}
@@ -300,7 +303,7 @@ def card_score(task: dict, plan_dir: str | Path, total_tokens=None, checker_runs
     missing = [name for name, value in files.items() if value is None]
     checks.append(_check("card_artifacts_complete", not missing,
                          "missing or invalid: " + ", ".join(missing) if missing else
-                         f"all {len(CARD_ARTIFACTS)} card artifacts parse", "report"))
+                         f"all {len(files)} card artifacts parse", "report"))
 
     verdict = _load(harness / "card-checks.json")
     status = verdict.get("status") if isinstance(verdict, dict) else None
@@ -334,7 +337,7 @@ def card_score(task: dict, plan_dir: str | Path, total_tokens=None, checker_runs
         checks.append(_first_failure_check("card_first_failure", expected, capacity))
 
     tally = _tally(checks)
-    return {"rubric_version": CARD_RUBRIC_VERSION, "case": task.get("case"), "output": "card", "checks": checks,
+    return {"rubric_version": rubric_version, "case": task.get("case"), "output": "card", "checks": checks,
             **tally, "total_tokens": total_tokens, "efficiency_score": efficiency(tally["passed"], total_tokens)}
 
 

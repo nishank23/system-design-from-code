@@ -1,4 +1,6 @@
 """Runner, scoring and report regressions with a fake executor. No model calls."""
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -1023,13 +1025,17 @@ CARD_MODEL = {
                     "limit_factors": [1], "verify_with": "container CPU seconds per request at peak",
                     "evidence": [{"cite": "infra/modules/service/main.tf:23",
                                   "quote": 'limits = { cpu = "1", memory = "512Mi" }'}]}]}
-CARD = """## Decision: add capacity
-- **Why:** database connection pool breaks first at 533.3 rps; the target is 1200 rps. Its limit of 40 is assumed.
-- **Change:** three more Cloud Run instances, each with its own 10-connection pool
-- **Cost:** unknown
-- **Check first:** connections in use at the daily peak from pg_stat_activity. Above 32 of 40 confirms it.
-- **Next limit after this:** none modelled
-"""
+CARD = {
+    "decision": "add capacity", "component": "app DB connection pool", "label": "database connection pool",
+    "break_point": "533.3 rps", "context": "the target is 1200 rps.", "conditional": False,
+    "evidence": {"basis": "assumed", "limit": 40},
+    "change": {"description": "three more Cloud Run instances, each with its own 10-connection pool"},
+    "cost": {"amount": None, "currency": "USD"},
+    "check_first": {"what": "connections in use", "source": "pg_stat_activity", "window": "the daily peak hour",
+                    "method": "live", "threshold": {"operator": "above", "value": 32, "unit": "connections"},
+                    "outcome": "this confirms the change"},
+    "next_limit": {"status": "none", "component": None, "label": None, "break_point": None, "shortfall": False},
+}
 
 
 class CardExecutor:
@@ -1046,7 +1052,9 @@ class CardExecutor:
         out = Path(cwd) / "out"
         (out / "model.json").write_text(json.dumps(CARD_MODEL))
         (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(CARD_MODEL)))
-        (out / "decision.md").write_text(self.card)
+        (out / "decision.json").write_text(json.dumps({"cards": [self.card]}))
+        subprocess.run([sys.executable, "-B", Path(cwd) / "inputs/decision_card.py", out / "decision.json"],
+                       check=True, capture_output=True)
         events = [{"type": "thread.started", "thread_id": "card"}]
         skilled = prompt.startswith("$system-design-from-code")
         for path in sorted((Path(cwd) / "source").rglob("*")):
@@ -1060,7 +1068,7 @@ class CardExecutor:
                 "command": "python3 .agents/skills/system-design-from-code/scripts/check_artifacts.py --repo source "
                            "--out out --mode card"}})
         events.append({"type": "item.completed", "item": {"id": "m", "type": "agent_message",
-                                                          "text": json.dumps({"files_written": ["decision.md"]})}})
+                                                          "text": json.dumps({"files_written": ["decision.json", "decision.md"]})}})
         events.append({"type": "turn.completed", "usage": {"input_tokens": 9000, "cached_input_tokens": 2000,
                                                             "output_tokens": 1000, "reasoning_output_tokens": 200}})
         Path(stdout_path).write_text("\n".join(json.dumps(e) for e in events) + "\n")
@@ -1098,7 +1106,7 @@ class CardModeTests(RunnerTestCase):
                               "card_zero_repair_turns": True, "card_token_budget": True,
                               "card_baseline_load": True, "card_first_failure": True})
         self.assertEqual(sorted(p.name for p in (run_dir / "scale-plan").glob("*.*")),
-                         ["capacity.json", "decision.md", "model.json"])
+                         ["capacity.json", "decision.json", "decision.md", "model.json"])
         self.assertEqual(evidence.read_json(run_dir / "scale-plan/harness/card-checks.json")["status"], "pass")
         self.assertFalse((run_dir / "honesty.json").exists())  # a card has no report or deployment file to judge
         tasks = [t["task_id"] for t in evidence.read_json(run_dir / "run.json")["tasks"]]
@@ -1115,11 +1123,11 @@ class CardModeTests(RunnerTestCase):
         self.assertIn("3 time(s): 2 repair turn(s)", check["detail"])
 
     def test_a_card_the_checker_rejects_fails_its_check(self):
-        broken = CARD.replace("- **Cost:** unknown\n", "")
+        broken = {k: v for k, v in CARD.items() if k != "cost"}
         _, scores = self.run_card(CardExecutor(card=broken), arms=("with_skill",))
         check = next(c for c in scores["with_skill"][0]["checks"] if c["check"] == "card_checker_passes")
         self.assertFalse(check["passed"])
-        self.assertIn("has no 'Cost' line", check["detail"])
+        self.assertIn("cost", check["detail"].lower())
 
     def test_report_gives_efficiency_per_mode(self):
         campaign, scores = self.run_card(CardExecutor())

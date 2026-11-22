@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
-import check_artifacts  # noqa: E402
+import decision_card  # noqa: E402
 
 FILES = ("capacity.json", "plan.json", "prices.json", "checks.json", "model.json")
 UNKNOWN = "unknown"
@@ -387,7 +387,20 @@ def checked_plan(capacity, model, plan, prices):
 
 def decision_html(decision):
     """The decision cards from decision.md, as written; nothing when the run has none."""
-    cards = check_artifacts.parse_cards(decision)[0] if isinstance(decision, str) else []
+    if isinstance(decision, dict):
+        cards = [{"decision": c["decision"], "fields": decision_card.fields(c)} for c in decision["cards"]]
+        origin = "rendered from decision.json"
+    else:
+        # Old reports may have only a Markdown view. Display the saved headings and lines verbatim.
+        cards = []
+        for line in (decision or "").splitlines():
+            if line.startswith("## Decision: "):
+                cards.append({"decision": line[len("## Decision: "):].strip(), "fields": {}})
+            elif cards and line.startswith("- **"):
+                label, separator, value = line[4:].partition(":** ")
+                if separator:
+                    cards[-1]["fields"][label] = value
+        origin = "copied from decision.md"
     if not cards:
         return ""
     out = ["<h2>Decision</h2>"]
@@ -395,7 +408,7 @@ def decision_html(decision):
         lines = "".join(f"<p><b>{esc(label)}:</b> {esc(text.replace('**', ''))}</p>"
                         for label, text in card["fields"].items())
         out.append(f'<div class="card owner"><p class="name">{esc(card["decision"].capitalize())}</p>{lines}'
-                   f'<p>{tag("copied from decision.md")}</p></div>')
+                   f'<p>{tag(origin)}</p></div>')
     return "".join(out)
 
 
@@ -434,6 +447,9 @@ def main(argv=None):
             json.loads((out / n).read_text(encoding="utf-8")) if (out / n).exists() else None for n in FILES)
         report, decision = ((out / n).read_text(encoding="utf-8") if (out / n).exists() else None
                             for n in ("REPORT.md", "decision.md"))
+        if (out / "decision.json").exists():
+            decision = json.loads((out / "decision.json").read_text(encoding="utf-8"))
+            decision_card.render(decision)  # Validate the document shape before building HTML.
         page = render(capacity, plan, prices, checks, report, checked_plan(capacity, model, plan, prices), decision)
         (out / "report.html").write_text(page, encoding="utf-8")
     except (OSError, ValueError) as exc:

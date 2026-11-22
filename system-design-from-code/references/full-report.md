@@ -32,6 +32,6 @@ Read [pricing.md](pricing.md). Fetch official prices during this run, save each 
 
 ## Report (full report only)
 
-Read [reporting.md](reporting.md) and write `<out>/REPORT.md` and `<out>/decision.md`. Coverage status is the checker's computed value, never declared.
+Read [reporting.md](reporting.md) and write `<out>/REPORT.md` and `<out>/decision.json`, then render `<out>/decision.md` with `decision_card.py`. Coverage status is the checker's computed value, never declared.
 
 After the checks, run `python3 "<skill>/scripts/render_report.py" <out>` to write `report.html`, then end with the "Closing reply" in reporting.md and nothing else.

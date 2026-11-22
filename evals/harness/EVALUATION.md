@@ -37,9 +37,9 @@ Apply the same review protocol to both arms. Save draft quality and draft tokens
 
 ## Default card runs
 
-A task with `"output": "card"` (`evals/tasks/*-card.json`: request-api, batch-sync, no-metrics, host-conflict) runs the skill's default stages 1 to 3. The agent writes `model.json`, `capacity.json` and `decision.md`; the campaign schedules no reviewer, because the reviewer judges a full report's seven files. `score.json` uses the card rubric (`card-rubric/1`):
+A task with `"output": "card"` runs the skill's default stages 1 to 3. Both arms write `model.json`, `capacity.json` and `decision.json`, then render `decision.md` with the same standalone script in `inputs/decision_card.py`. The campaign schedules no reviewer for cards. New campaigns use `card-rubric/2`. Resuming a campaign frozen under `card-rubric/1` preserves its original three-file contract and rubric.
 
-- `card_artifacts_complete`: the three files exist and parse.
+- `card_artifacts_complete`: the files required by the frozen rubric exist and parse.
 - `card_checker_passes`: the harness's own run of `check_artifacts.py --mode card` on the deliverable passes (`scale-plan/harness/card-checks.json`).
 - `card_zero_repair_turns`: the agent ran the checker once and it was enough; each further run is a repair turn. Judged for the skilled arm only.
 - `card_token_budget`: the run's complete token total is under the task's `card.max_total_tokens` (40,000). A known subtotal is not judged.

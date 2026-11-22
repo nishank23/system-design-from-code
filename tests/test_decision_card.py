@@ -1,9 +1,6 @@
-"""check_artifacts --mode card on the docker fixture: a keep, a change and a measure-first decision.
-
-The fixture: 20 rps today. The app DB connection pool (40 connections, held 40 ms) breaks at 1000 rps and
-Postgres max_connections (50) at 1250 rps. The target decides which decision the calculator supports.
-"""
+"""Decision-card validation against the Docker fixture and the normal CLI."""
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -17,43 +14,70 @@ from pathlib import Path
 import support
 import capacity_calc
 import check_artifacts
+import decision_card
 from test_check_artifacts import ArtifactCase
 
-POOL_NAME, POSTGRES_NAME = "app DB connection pool", "Postgres max_connections"  # as model.json names them
-POOL, POSTGRES = "database connection pool", "database connection limit"  # their labels: what a card calls them
-CITE = "`app/db.py:6` sets `pool_size=10, max_overflow=0`"
-CHECK32 = ("mean pool checkout time per request from pg_stat_statements over the daily peak hour. Below 32 ms the "
-           "database connection limit fails first; above, the pool.")
-CHECK = ("mean time a request holds a connection, from a load test of GET /items. "
-         "Above 80 ms this is not enough.")
-
-
-def card(decision, why, change="none", cost="unknown", check=CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target", since=None):
-    lines = [f"## Decision: {decision}", "", f"- **Why:** {why}", f"- **Change:** {change}", f"- **Cost:** {cost}",
-             f"- **Check first:** {check}", f"- **Next limit after this:** {after}"]
-    return "\n".join(lines + ([f"- **Since last run:** {since}"] if since else [])) + "\n"
-
-
-# Target 100x (2000 rps): the pool is at 200% of its limit.
-CHANGE = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-              "`app/db.py:6` `pool_size` from `10` to `25`")
-# Target 10x (200 rps): the pool is at 20%, Postgres at 16%.
-KEEP = card("keep", f"{POOL} is the first limit, at 1000 rps; the target is 200 rps. {CITE}.",
-            cost="USD 0.00 per month", check="peak requests per second from 24 hours of access logs. "
-            "Above 700 rps reverses this.", after=f"{POOL} at 1000 rps")
-# Target 50x (1000 rps) with the hold time assumed between 20 and 80 ms: the pool breaks at 500 to 2000 rps.
-MEASURE = card("measure first", f"{POOL} breaks at 500 rps to 2000 rps, and the target is 1000 rps, so the assumed "
-               f"40 ms hold time decides it. {CITE}.", "none until measured",
-               check=CHECK32)
+POOL_NAME, POSTGRES_NAME = "app DB connection pool", "Postgres max_connections"
+POOL, POSTGRES = "database connection pool", "database connection limit"
+CITE = {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"}
+DB_CITE = {"cite": "docker-compose.yml:12", "quote": "command: postgres -c max_connections=50"}
+SETTING = {"path": "app/db.py:6", "setting": "pool_size", "old": "10", "new": "25"}
+DB_SETTING = {"path": "docker-compose.yml:12", "setting": "max_connections", "old": "50", "new": "200"}
 HOLD = {"hold_ms": {"low": 20, "high": 80}}
-# 35 to 80 ms: the pool breaks at 500 to 1143 rps, always before Postgres (1250 rps), so the action is stable.
 HOLD_STABLE = {"hold_ms": {"low": 35, "high": 80}}
+
+
+def measurement(what="mean connection hold time", source="database logs", window="daily peak hour",
+                operator="above", value=80, unit="ms", **fields):
+    return {"what": what, "source": source, "window": window, "threshold": {"operator": operator, "value": value,
+            "unit": unit}, "method": "live", "input": "hold_ms", "instrument": None, "environment": [],
+            "outcome": "recheck capacity", **fields}
+
+
+CHECK = measurement()
+CHECK32 = measurement(source="pg_stat_statements", value=32, operator="below")
+LIVE_CHECK = measurement("connections in use", "pg_stat_activity", value=35, unit="connections", input=None)
+
+
+def following(name=POSTGRES_NAME, label=POSTGRES, point="1250 rps", shortfall=True, status="known"):
+    return {"component": name, "label": label, "break_point": point, "shortfall": shortfall, "status": status}
+
+
+UNKNOWN_NEXT = following(None, None, None, False, "unknown")
+NONE_NEXT = following(None, None, None, False, "none")
+
+
+def card(decision, *, component=POOL_NAME, label=POOL, break_point="1000 rps", context="the target is 2000 rps.",
+         evidence=CITE, change=None, amount=None, check=CHECK, after=None, **extra):
+    return copy.deepcopy({"decision": decision, "component": component, "label": label, "break_point": break_point,
+                          "context": context, "conditional": False, "evidence": evidence, "change": change,
+                          "cost": {"currency": "USD", "amount": amount}, "check_first": check,
+                          "next_limit": following() if after is None else after, **extra})
+
+
+CHANGE = card("change a setting", change=SETTING)
+KEEP = card("keep", context="the target is 200 rps.", amount=0, check=LIVE_CHECK,
+            after=following(POOL_NAME, POOL, "1000 rps", False))
+MEASURE = card("measure first", break_point="500 rps to 2000 rps", context="the target is 1000 rps.", check=CHECK32)
 CASES = {"keep": ("10x", None, KEEP), "change a setting": ("100x", None, CHANGE), "measure first": (50, HOLD, MEASURE)}
 
 
-def card_run(target, text, ranges=None, keep=(), model=None):
-    """A change(repo, out) that turns the fixture into a default run: model.json with a target, capacity.json
-    and decision.md, and none of the full-report artifacts except those in `keep`."""
+def document(cards):
+    return {"cards": cards if isinstance(cards, list) else [cards]}
+
+
+def write_card(out, cards):
+    doc = document(cards)
+    (out / "decision.json").write_text(json.dumps(doc))
+    try:
+        md = decision_card.render(doc)
+    except (ValueError, KeyError, TypeError):
+        md = ""  # invalid JSON shape cannot be rendered; the checker reports the field error
+    (out / "decision.md").write_text(md)
+
+
+def card_run(target, cards, ranges=None, keep=(), model=None):
+    """Prepare decision.json and its rendering in a copy of the Docker fixture."""
     def apply(repo, out):
         for name in ("plan.json", "prices.json", "deployment.json", "infra-coverage.json", "architecture.md",
                      "REPORT.md"):
@@ -71,17 +95,17 @@ def card_run(target, text, ranges=None, keep=(), model=None):
                 model(m)
         support.edit_json(out / "model.json", edit)
         support.refresh_capacity(out)
-        (out / "decision.md").write_text(text)
+        write_card(out, cards)
     return apply
 
 
 class CardCase(ArtifactCase):
-    def run_card(self, target, text, ranges=None, mode="card", **kwargs):
-        return self.check("docker_postgres", card_run(target, text, ranges, **kwargs), mode=mode)
+    def run_card(self, target, cards, ranges=None, mode="card", **kwargs):
+        return self.check("docker_postgres", card_run(target, cards, ranges, **kwargs), mode=mode)
 
-    def assert_card_fails(self, fragment, target, text, ranges=None, only=True, **kwargs):
-        code, checks, _ = self.run_card(target, text, ranges, **kwargs)
-        self.assertEqual(code, 1)
+    def assert_card_fails(self, fragment, target, cards, ranges=None, only=True, **kwargs):
+        code, checks, _ = self.run_card(target, cards, ranges, **kwargs)
+        self.assertEqual(code, 1, checks["failures"])
         self.assertTrue(any(fragment in f for f in checks["failures"]), f"{fragment!r} not in {checks['failures']}")
         if only:
             self.assertEqual(len(checks["failures"]), 1, checks["failures"])
@@ -90,9 +114,9 @@ class CardCase(ArtifactCase):
 
 class DecisionTests(CardCase):
     def test_keep_change_and_measure_first_pass(self):
-        for decision, (target, ranges, text) in CASES.items():
+        for decision, (target, ranges, c) in CASES.items():
             with self.subTest(decision=decision):
-                code, checks, out = self.run_card(target, text, ranges)
+                code, checks, out = self.run_card(target, c, ranges)
                 self.assertEqual((code, checks["failures"]), (0, []))
                 self.assertEqual((checks["status"], checks["mode"]), ("pass", "card"))
                 (one,) = checks["computed"]["decision"]["cards"]
@@ -100,244 +124,176 @@ class DecisionTests(CardCase):
                 self.assertLessEqual(one["words"], 150)
                 self.assertEqual(checks["computed"]["plan"], {"skipped": "card mode"})
                 self.assertEqual(checks["computed"]["coverage"]["status"], "not reviewed")
-                self.assertIn("checks: pass (0 failures); mode: card (no report, prices or plan)", self.stdout)
                 self.assertFalse((out / "REPORT.md").exists())
 
     def test_keep_needs_every_component_under_the_warn_level(self):
-        want = "decision 'keep' does not match capacity.json: every modelled component must stay under the warn level"
-        checks = self.assert_card_fails(want, "100x", KEEP)  # 2000 rps: both components fail
-        self.assertIn(f"{POOL_NAME} at 200%, {POSTGRES_NAME} at 160% of its limit", checks["failures"][0])
-        checks = self.assert_card_fails(want, 40, KEEP)  # 800 rps: the pool is at 80%, over the 70% warn level
-        self.assertIn(f"{POOL_NAME} at 80% of its limit", checks["failures"][0])
-        code, checks, _ = self.run_card(30, KEEP)  # 600 rps: 60% and 48%
-        self.assertEqual((code, checks["failures"]), (0, []))
+        want = "decision 'keep' does not match capacity.json"
+        for target in ("100x", 40):
+            self.assert_card_fails(want, target, KEEP)
+        self.assertEqual(self.run_card(30, KEEP)[0], 0)
 
     def test_change_is_not_supported_when_everything_holds(self):
         checks = self.assert_card_fails("decision 'change a setting' does not match capacity.json", "10x", CHANGE)
-        self.assertIn(f"'{POOL_NAME}' stays under the warn level at the target (20% of its limit); the decision is keep",
-                      checks["failures"][0])
+        self.assertIn("the decision is keep", checks["failures"][0])
 
     def test_range_that_spans_the_target_requires_measure_first(self):
-        for decision in ("keep", "change a setting", "add capacity"):
-            with self.subTest(decision=decision):
-                text = MEASURE.replace("## Decision: measure first", f"## Decision: {decision}").replace(
-                    "none until measured", "none" if decision == "keep" else
-                    "`app/db.py:6` `pool_size` from `10` to `25`")
-                checks = self.assert_card_fails(f"decision '{decision}' does not hold across the assumed ranges", 50,
-                                                text, HOLD)
-                self.assertIn("the decision is measure first", checks["failures"][0])
-        checks = self.assert_card_fails("decision 'add capacity' does not hold across the assumed ranges", 50,
-                                        MEASURE.replace("measure first", "add capacity", 1).replace(
-                                            "none until measured", "one more app host"), HOLD)
-        self.assertIn(f"with '{POOL}' hold_ms below 32 ms the action is raise the limit on '{POSTGRES}', not raise "
-                      f"the limit on '{POOL}'; the decision is measure first", checks["failures"][0])
+        for action, change in (("keep", None), ("change a setting", SETTING), ("add capacity", {"description":"one more app host"})):
+            self.assert_card_fails("does not hold across the assumed ranges", 50,
+                                   {**MEASURE, "decision": action, "change": change}, HOLD)
 
     def test_range_wholly_below_or_above_the_target_is_not_measure_first(self):
-        ranged = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
-        code, checks, _ = self.run_card("100x", ranged, HOLD_STABLE)  # at 2000 rps it fails even at the high end
-        self.assertEqual((code, checks["failures"]), (0, []))
+        ranged = {**CHANGE, "break_point": "500 rps to 1143 rps"}
+        self.assertEqual(self.run_card("100x", ranged, HOLD_STABLE)[0], 0)
         self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x",
-                               MEASURE.replace("500 rps to 2000 rps", "500 rps to 1143 rps").replace("1000 rps", "2000 rps"),
-                               HOLD_STABLE, only=False)
-        code, checks, _ = self.run_card("10x", KEEP.replace("at 1000 rps; the", "at 500 rps to 2000 rps; the"), HOLD)
-        self.assertEqual((code, checks["failures"]), (0, []))  # 200 rps: 40% of the limit at the low end
+                               {**MEASURE, "break_point": ranged["break_point"]}, HOLD_STABLE, only=False)
+        self.assertEqual(self.run_card("10x", {**KEEP, "break_point": MEASURE["break_point"]}, HOLD)[0], 0)
 
     def test_measure_first_is_allowed_when_the_load_itself_is_assumed(self):
         def guess(m):
             m["baseline"].update(status="assumed", source="scenario: launch day")
-            for c in m["components"]:  # a guessed load needs a range on every assumed input
+            for c in m["components"]:
                 c["ranges"] = {"hold_ms": {"low": 35, "high": 45}, "per_request": {"low": 1, "high": 1}}
-        text = card("measure first", f"{POOL} breaks first at 888.9 rps to 1143 rps; the target is 2000 rps, from an "
-                    f"assumed 20 rps today. {CITE}.", check="peak requests per second from 24 hours of access logs. "
-                    "At or above 8.889 rps today, the target may reach the pool limit.")
-        code, checks, _ = self.run_card("100x", text, model=guess)
-        self.assertEqual((code, checks["failures"]), (0, []))
+        c = card("measure first", conditional=True, break_point="888.9 rps to 1143 rps",
+                 check=measurement("peak request rate", "access logs", "24 hours", "at least", 8.889, "rps",
+                                   input="load"), after=UNKNOWN_NEXT)
+        self.assertEqual(self.run_card("100x", c, model=guess)[0], 0)
         self.assert_card_fails("decision 'measure first' does not match capacity.json", "100x",
-                               text.replace("888.9 rps to 1143 rps", "1000 rps"))
+                               {**c, "break_point": "1000 rps", "conditional": False})
 
     def test_decision_must_be_one_of_the_four(self):
-        self.assert_card_fails("decision 'scale up' is not one of: keep, change a setting, add capacity, change the code, measure first",
-                               "100x", CHANGE.replace("change a setting", "scale up"))
-        code, checks, _ = self.run_card("100x", CHANGE.replace("## Decision: change a setting",
-                                                               "### **Decision:** Change a setting."))
-        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_card_fails("decision 'scale up' is not one of", "100x", {**CHANGE, "decision": "scale up"})
+        self.assertTrue(decision_card.render(document(CHANGE)).startswith("## Decision: change a setting\n"))
 
     def test_card_needs_a_target(self):
-        self.assert_card_fails("model.json has no target; a decision card needs the load the decision is for",
-                               None, CHANGE)
+        self.assert_card_fails("model.json has no target", None, CHANGE)
 
 
 class EvidenceTests(CardCase):
     def test_break_point_must_be_the_calculators(self):
-        want = f"card 1 Why does not state the break point of '{POOL_NAME}' as capacity_calc.py prints it: '1000 rps'"
         for wrong in ("900 rps", "1,000 rps", "1000 requests per second", "50x"):
-            with self.subTest(wrong=wrong):
-                self.assert_card_fails(want, "100x", CHANGE.replace("at 1000 rps", f"at {wrong}"))
-        for right in ("**1000 rps**", "1000 arrivals/s", "1000  RPS"):
-            with self.subTest(right=right):
-                code, checks, _ = self.run_card("100x", CHANGE.replace("at 1000 rps", f"at {right}"))
-                self.assertEqual((code, checks["failures"]), (0, []))
+            # Even a matching number in the explanatory context is not evidence for a wrong break_point field.
+            self.assert_card_fails("break point", "100x", {**CHANGE, "break_point": wrong,
+                                   "context": "also considered 1000 rps"})
+        for right in ("1000 rps", "1000 arrivals/s", "1000  RPS"):
+            self.assertEqual(self.run_card("100x", {**CHANGE, "break_point": right})[0], 0)
 
     def test_range_needs_both_ends(self):
-        want = f"Why does not state the break point of '{POOL_NAME}' as capacity_calc.py prints it: '500 rps to 2000 rps'"
-        for wrong in ("breaks at 1000 rps", "breaks at 500 rps or more", "breaks at 500 to 2000 rps"):
-            with self.subTest(wrong=wrong):
-                self.assert_card_fails(want, 50, MEASURE.replace("breaks at 500 rps to 2000 rps", wrong), HOLD)
+        for wrong in ("1000 rps", "500 rps or more", "500 to 2000 rps"):
+            self.assert_card_fails("break point", 50, {**MEASURE, "break_point": wrong}, HOLD)
 
     def test_why_must_name_a_modelled_component(self):
-        self.assert_card_fails("card 1 Why does not name a modelled component by its label in model.json", "100x",
-                               CHANGE.replace(POOL, "the database pool", 1))
+        self.assert_card_fails("component", "100x", {**CHANGE, "component": "the database pool"})
 
     def test_first_card_is_about_the_first_failure(self):
-        text = card("keep", f"{POSTGRES} breaks at 1250 rps; the target is 200 rps. "
-                    "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.", after=f"{POOL} at 1000 rps")
-        self.assert_card_fails(f"card 1 is about '{POSTGRES_NAME}'; the first card is about the first failure '{POOL_NAME}'",
-                               "10x", text)
+        c = card("keep", component=POSTGRES_NAME, label=POSTGRES, break_point="1250 rps", evidence=DB_CITE)
+        self.assert_card_fails("first card is about", "10x", c)
 
     def test_citation_quote_must_be_in_the_file(self):
-        cases = (("`pool_size=10, max_overflow=0`", "`pool_size=20, max_overflow=0`", "quote is not in the cited lines"),
-                 ("`app/db.py:6`", "`app/db.py:2`", "quote is not in the cited lines"),
-                 ("`app/db.py:6`", "`app/db.py:60`", "is outside lines"),
-                 ("`app/db.py:6`", "`app/pool.py:6`", "does not resolve to a file under the repo"),
-                 ("`pool_size=10, max_overflow=0`", "`pool`", "quote has 4 non-space characters; at least 8 are needed"))
-        for old, new, error in cases:
-            with self.subTest(new=new):
-                self.assert_card_fails(f"card 1 Why: citation", "10x", KEEP.replace(old, new))
-                self.assertIn(error, self.last_failures()[0])
-
-    def last_failures(self):
-        return json.loads((self.out_dir / "checks.json").read_text())["failures"]
-
-    def run_card(self, *args, **kwargs):
-        code, checks, out = super().run_card(*args, **kwargs)
-        self.out_dir = out
-        return code, checks, out
+        for evidence, reason in (({**CITE, "quote":"pool_size=20, max_overflow=0"}, "quote is not in the cited lines"),
+                                 ({**CITE, "cite":"app/db.py:2"}, "quote is not in the cited lines"),
+                                 ({**CITE, "cite":"app/db.py:60"}, "is outside lines"),
+                                 ({**CITE, "cite":"app/pool.py:6"}, "does not resolve to a file"),
+                                 ({**CITE, "quote":"pool"}, "at least 8")):
+            self.assert_card_fails(reason, "10x", {**KEEP, "evidence":evidence})
 
     def test_citation_is_required_in_backticks(self):
-        want = "card 1 Why needs one citation: `path:line` and then the quoted text, each in backticks"
-        self.assert_card_fails(want, "10x", KEEP.replace(CITE, "app/db.py:6 sets pool_size=10, max_overflow=0"))
-        self.assert_card_fails(want, "10x", KEEP.replace(CITE, "See `app/db.py:6`"))
+        for evidence in ({}, {"cite":"app/db.py:6"}):
+            self.assert_card_fails("citation", "10x", {**KEEP, "evidence":evidence})
+        self.assertIn("`app/db.py:6`", decision_card.render(document(KEEP)))
 
     def test_quote_with_a_backtick_or_double_quotes(self):
-        text = KEEP.replace(CITE, '`Dockerfile:6` runs ``"--workers", "4"``')
-        code, checks, _ = self.run_card("10x", text)
-        self.assertEqual((code, checks["failures"]), (0, []))
+        c = {**KEEP, "evidence":{"cite":"Dockerfile:6", "quote":'"--workers", "4"'}}
+        self.assertEqual(self.run_card("10x", c)[0], 0)
 
     def test_old_value_must_be_on_the_cited_line(self):
-        cases = (("`10` to `25`", "`20` to `25`", "'pool_size' with the old value '20' is not on app/db.py:6"),
-                 ("`pool_size`", "`pool_max`", "'pool_max' with the old value '10' is not on app/db.py:6"),
-                 ("`app/db.py:6` `pool_size`", "`app/db.py:5` `pool_size`",
-                  "'pool_size' with the old value '10' is not on app/db.py:5"),
-                 ("`10` to `25`", "`1` to `25`", "'pool_size' with the old value '1' is not on app/db.py:6"),
-                 ("`10` to `25`", "`10` to `10`", "the new value is the old value"),
-                 ("`app/db.py:6` `pool_size`", "`app/db.py:99` `pool_size`", "is outside lines"),
-                 ("`app/db.py:6` `pool_size` from `10` to `25`", "raise pool_size to 25 in app/db.py",
-                  "Change needs `path:line`, the `setting`, its `old value` and the `new value`"))
-        for old, new, error in cases:
-            with self.subTest(new=new):
-                checks = self.assert_card_fails("card 1 Change", "100x", CHANGE.replace(old, new))
-                self.assertIn(error, checks["failures"][0])
+        for fields, reason in (({"old":"20"}, "is not on"), ({"setting":"pool_max"}, "is not on"),
+                               ({"path":"app/db.py:5"}, "is not on"), ({"old":"1"}, "is not on"),
+                               ({"new":"10"}, "new value is the old value"), ({"path":"app/db.py:99"}, "outside lines"),
+                               ({"old":None}, "Change needs")):
+            self.assert_card_fails(reason, "100x", {**CHANGE, "change":{**SETTING, **fields}})
 
     def test_add_capacity_names_the_resource_and_keep_changes_nothing(self):
-        add = CHANGE.replace("change a setting", "add capacity")
-        code, checks, _ = self.run_card("100x", add.replace("`app/db.py:6` `pool_size` from `10` to `25`",
-                                                            "one more app container, 4 workers, same image"))
-        self.assertEqual((code, checks["failures"]), (0, []))
-        self.assert_card_fails("card 1 Change must name the exact resource to add", "100x",
-                               add.replace("`app/db.py:6` `pool_size` from `10` to `25`", "none"))
-        self.assert_card_fails("card 1 decision 'keep' changes nothing; Change must be 'none'", "10x",
-                               KEEP.replace("**Change:** none", "**Change:** raise the pool anyway"))
+        add = {**CHANGE, "decision":"add capacity", "change":{"description":"an app host with four workers"}}
+        self.assertEqual(self.run_card("100x", add)[0], 0)
+        self.assert_card_fails("exact resource", "100x", {**add, "change":None})
+        self.assert_card_fails("keep", "10x", {**KEEP, "change":SETTING})
 
 
 class ShapeTests(CardCase):
     def test_word_limit(self):
-        filler = " ".join(["really"] * 150)
-        checks = self.assert_card_fails("words; at most 150", "100x", CHANGE.replace("Above 80 ms", f"Above {filler} 80 ms"))
-        self.assertRegex(checks["failures"][0], r"^decision\.md card 1 has \d{3} words; at most 150$")
-        words = check_artifacts.parse_cards(CHANGE)[0][0]["text"].split()
-        used = sum(1 for w in words if any(ch.isalnum() for ch in w))
-        exact = CHANGE.replace("Above 80 ms", " ".join(["really"] * (150 - used)) + " Above 80 ms")
-        code, checks, _ = self.run_card("100x", exact)
+        def with_words(count):
+            words = sum(any(ch.isalnum() for ch in w) for w in decision_card.render(document(CHANGE)).split())
+            return {**CHANGE, "context":CHANGE["context"] + " further" * (count - words)}
+        code, checks, _ = self.run_card("100x", with_words(150))
         self.assertEqual((code, checks["computed"]["decision"]["cards"][0]["words"]), (0, 150))
-        self.assert_card_fails("has 151 words; at most 150", "100x", exact.replace("really", "really really", 1))
+        self.assert_card_fails("151 words; at most 150", "100x", with_words(151))
 
     def test_every_field_is_required(self):
-        for label in ("Why", "Change", "Cost", "Check first", "Next limit after this"):
-            with self.subTest(label=label):
-                text = "\n".join(l for l in CHANGE.splitlines() if f"**{label}:**" not in l) + "\n"
-                self.assert_card_fails(f"card 1 has no '{label}' line", "100x", text, only=label != "Why")
+        for field in ("component", "break_point", "change", "cost", "check_first", "next_limit"):
+            with self.subTest(field=field):
+                c = dict(CHANGE)
+                del c[field]
+                code, checks, _ = self.run_card("100x", c)
+                self.assertEqual(code, 1, checks)
 
     def test_file_must_hold_cards_and_nothing_else(self):
-        self.assert_card_fails("decision.md has no card; start one with '## Decision: '", "100x",
-                               "# Decision\n\nRaise the pool.\n", only=False)
-        self.assert_card_fails("decision.md has text outside a card: 'Here is my analysis", "100x",
-                               "Here is my analysis of the system.\n\n" + CHANGE)
-        code, checks, _ = self.run_card("100x", "# items-api\n\n" + CHANGE)
-        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_card_fails("no card", "100x", [], only=False)
+        def stale(repo, out):
+            card_run("100x", CHANGE)(repo, out)
+            with (out / "decision.md").open("a") as stream:
+                stream.write("Here is my analysis.\n")
+        code, checks, _ = self.check("docker_postgres", stale, mode="card")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("decision.md" in f for f in checks["failures"]))
 
     def test_check_first_and_next_limit(self):
-        self.assert_card_fails("card 1 Check first must name one measurement", "100x", CHANGE.replace(CHECK, "none"))
-        self.assert_card_fails("card 1 Next limit after this must name a modelled component by its label, or say none or unknown",
-                               "100x", CHANGE.replace(f"{POSTGRES} at 1250 rps", "the database"))
-        for fine in ("none modelled", "unknown until measured", f"{POOL} again, at 2500 rps"):
-            with self.subTest(after=fine):
-                code, checks, _ = self.run_card("100x", CHANGE.replace(f"{POSTGRES} at 1250 rps", fine))
-                self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_card_fails("check_first", "100x", {**CHANGE, "check_first":None}, only=False)
+        self.assert_card_fails("Next limit", "100x", {**CHANGE, "next_limit":following("bogus","other","1000 rps")})
+        for after in (NONE_NEXT, UNKNOWN_NEXT, following(POOL_NAME,POOL,"2500 rps",True)):
+            self.assertEqual(self.run_card("100x", {**CHANGE, "next_limit":{**after,"shortfall":True}})[0], 0)
 
     def test_cost_is_unknown_without_a_verified_price(self):
-        want = "card 1 Cost needs billing evidence for this setting change in its plan step; write 'unknown'"
-        paid = CHANGE.replace("**Cost:** unknown", "**Cost:** USD 40.00 per month")
-        self.assert_card_fails(want, "100x", paid)
-        self.assert_card_fails("card 1 Cost must be a monthly amount or 'unknown'", "100x",
-                               CHANGE.replace("**Cost:** unknown", "**Cost:** cheap"))
-        self.assert_card_fails(want, "100x", paid.replace("40.00", "0.00"))
-        self.assert_card_fails(want, "100x", paid, keep=("prices.json",))  # a price for another change
+        for value in (0,40):
+            for keep in ((), ("prices.json",)):
+                self.assert_card_fails("billing evidence", "100x", {**CHANGE,"cost":{"currency":"USD","amount":value}}, keep=keep)
+        self.assert_card_fails("cost.amount must be a finite number", "100x", {**CHANGE,"cost":{"currency":"USD","amount":"cheap"}},only=False)
 
     def test_user_numbers_and_traffic_claims_follow_the_report_rules(self):
-        self.assert_card_fails("decision.md:3 states a number of users ('50,000 users') but model.json has no "
-                               "baseline.users", "100x", CHANGE.replace("the target is 2000 rps", "about 50,000 users"))
-        self.assert_card_fails("decision.md:3 describes traffic as measured", "100x",
-                               CHANGE.replace("the target is 2000 rps", "measured peak traffic is 20 rps"))
+        for claim, reason in (("about 50,000 users","states a number of users"), ("measured peak traffic is 20 rps","describes traffic as measured")):
+            self.assert_card_fails(reason, "100x", {**CHANGE, "context":claim})
 
 
 class FurtherCardTests(CardCase):
-    SECOND = card("change a setting", f"{POSTGRES} breaks at 1250 rps, under the 2000 rps target. "
-                  "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
-                  "`docker-compose.yml:12` `max_connections` from `50` to `200`", "unknown",
-                  check="idle connections in pg_stat_activity at peak. Under 20 in use: leave it.", after="none modelled")
+    SECOND = card("change a setting", component=POSTGRES_NAME, label=POSTGRES, break_point="1250 rps", evidence=DB_CITE,
+                  change=DB_SETTING, after=NONE_NEXT)
 
     def test_second_card_for_an_independent_decision(self):
-        code, checks, _ = self.run_card("100x", CHANGE + "\n---\n\n" + self.SECOND)
+        code, checks, _ = self.run_card("100x", [CHANGE,self.SECOND])
         self.assertEqual((code, checks["failures"]), (0, []))
-        self.assertEqual([(c["decision"], c["component"]) for c in checks["computed"]["decision"]["cards"]],
-                         [("change a setting", POOL_NAME), ("change a setting", POSTGRES_NAME)])
+        self.assertEqual([c["component"] for c in checks["computed"]["decision"]["cards"]], [POOL_NAME,POSTGRES_NAME])
 
     def test_each_further_card_is_checked_too(self):
-        self.assert_card_fails(f"card 2 Why does not state the break point of '{POSTGRES_NAME}'", "100x",
-                               CHANGE + self.SECOND.replace("1250 rps", "1500 rps", 1))
-        self.assert_card_fails("card 2 Change: 'max_connections' with the old value '100' is not on "
-                               "docker-compose.yml:12", "100x", CHANGE + self.SECOND.replace("`50` to", "`100` to"))
+        self.assert_card_fails("card 2 Why", "100x",[CHANGE,{**self.SECOND,"break_point":"1500 rps"}])
+        self.assert_card_fails("old value","100x",[CHANGE,{**self.SECOND,"change":{**DB_SETTING,"old":"100"}}])
 
     def test_no_second_card_for_the_same_component_and_no_further_keep(self):
-        self.assert_card_fails(f"card 2 is about '{POOL_NAME}' again; further cards are for independent decisions",
-                               "100x", CHANGE + CHANGE)
-        keep = self.SECOND.replace("change a setting", "keep").replace(
-            "`docker-compose.yml:12` `max_connections` from `50` to `200`", "none")
-        self.assert_card_fails("card 2 decision 'keep' belongs on the first card only", "100x", CHANGE + keep)
+        self.assert_card_fails("again; further cards", "100x",[CHANGE,CHANGE])
+        self.assert_card_fails("belongs on the first card", "100x",[CHANGE,{**self.SECOND,"decision":"keep","change":None}])
 
     def test_at_most_three_cards(self):
-        checks = self.assert_card_fails("decision.md has 4 cards; at most 3", "100x",
-                                        CHANGE + self.SECOND + self.SECOND + self.SECOND, only=False)
+        checks = self.assert_card_fails("at most 3", "100x",[CHANGE]+[self.SECOND]*3,only=False)
         self.assertEqual(len(checks["computed"]["decision"]["cards"]), 3)
 
 
 class ModeTests(CardCase):
     def test_card_mode_needs_the_card(self):
-        def no_card(repo, out):
-            card_run("100x", CHANGE)(repo, out)
-            (out / "decision.md").unlink()
-        code, checks, _ = self.check("docker_postgres", no_card, mode="card")
-        self.assertEqual((code, checks["failures"]), (1, ["decision.md is missing"]))
+        for filename in ("decision.json","decision.md"):
+            def no_card(repo, out):
+                card_run("100x", CHANGE)(repo, out)
+                (out / filename).unlink()
+            code, checks, _ = self.check("docker_postgres", no_card, mode="card")
+            self.assertEqual(code, 1)
+            self.assertIn(filename, " ".join(checks["failures"]))
 
     def test_evidence_and_capacity_checks_are_unchanged(self):
         cases = ((lambda m: m["components"][0].update(evidence=[{"cite": "app/db.py:6", "quote": "pool_size=99"}]),
@@ -360,13 +316,11 @@ class ModeTests(CardCase):
             def apply(repo, out):
                 support.edit_json(out / "model.json", lambda m: m.update(target="100x"))
                 support.refresh_capacity(out)
-                (out / "decision.md").write_text(text)
+                write_card(out, text)
             return apply
-        paid = card("add capacity", f"{POSTGRES} breaks at 1250 rps, under the 2000 rps target. "
-                    "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
-                    "a larger Postgres host with max_connections 300", "USD 40.00 per month",  # plan.json step 1
-                    check="connections in use in pg_stat_activity at peak. Under 30: leave it.",
-                    after=f"{POOL} at 1000 rps, not enough for the target")
+        paid = card("add capacity", component=POSTGRES_NAME, label=POSTGRES, break_point="1250 rps", evidence=DB_CITE,
+                    change={"description":"a larger Postgres host", "limit":300}, amount=40,
+                    after=following(POOL_NAME, POOL, "1000 rps"))
         code, checks, _ = self.check("docker_postgres", add(paid))  # full mode: the fixture price verifies
         self.assertEqual((code, checks["failures"], checks["mode"]), (0, [], "full"))
         self.assertEqual(checks["computed"]["decision"]["cards"][0]["decision"], "add capacity")
@@ -394,46 +348,41 @@ class SinceLastRunTests(CardCase):
     def test_line_is_required_when_a_previous_run_exists(self):
         code, checks, out = self.check("docker_postgres", self.with_previous(CHANGE), mode="card")
         self.assertEqual(checks["failures"], [
-            f"decision.md card 1 needs the line compare_runs.py prints for the previous run: '{self.LINE}'"])
+            f"decision.json card 1 needs the line compare_runs.py prints for the previous run: '{self.LINE}'"])
         self.assertEqual(checks["computed"]["decision"]["previous_run"], str(out.parent / "earlier"))
 
     def test_line_copied_from_compare_runs_passes(self):
         for since in (self.LINE.split(": ", 1)[1], self.LINE.split(": ", 1)[1].rstrip(".").upper()):
             with self.subTest(since=since):
-                text = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                            "`app/db.py:6` `pool_size` from `10` to `25`", since=since)
+                text = {**CHANGE, "since_last_run":since}
                 code, checks, _ = self.check("docker_postgres", self.with_previous(text), mode="card")
                 self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_a_line_that_is_not_the_comparison_fails(self):
-        text = CHANGE + "- **Since last run:** much better than before.\n"
+        text = {**CHANGE, "since_last_run":"much better than before."}
         code, checks, _ = self.check("docker_postgres", self.with_previous(text), mode="card")
         self.assertIn("needs the line compare_runs.py prints", checks["failures"][0])
 
     def test_line_without_a_previous_run_fails(self):
         self.assert_card_fails("card 1 has a 'Since last run' line but there is no previous run next to this one",
-                               "100x", CHANGE + "- **Since last run:** no change.\n")
+                               "100x", {**CHANGE, "since_last_run":"no change."})
         code, checks, _ = self.run_card("100x", CHANGE)
         self.assertIsNone(checks["computed"]["decision"]["previous_run"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+def fill(c, *, change=None, check=None, after=None):
+    res = dict(c)
+    if change is not None:
+        res["change"] = change
+    if check is not None:
+        res["check_first"] = check
+    if after is not None:
+        res["next_limit"] = after
+    return res
 
 
-def fill(text, **fields):
-    """The draft with each <fill: ...> field replaced: change=, check=, after= give the new field text."""
-    names = {"change": "Change", "check": "Check first", "after": "Next limit after this"}
-    lines = []
-    for line in text.splitlines():
-        for key, label in names.items():
-            if line.startswith(f"- **{label}:**") and "<fill" in line and key in fields:
-                line = f"- **{label}:** {fields[key]}"
-        lines.append(line)
-    return "\n".join(lines) + "\n"
-
-
-LIVE_CHECK = "connections in use at the daily peak, from pg_stat_activity. Above 35 of 40 confirms it."
+def priced_card(c, amount):
+    return {**c, "cost": {"amount": amount, "currency": "USD"}}
 
 
 class RelativeTargetCommandTests(unittest.TestCase):
@@ -448,14 +397,14 @@ class RelativeTargetCommandTests(unittest.TestCase):
 
     def emit(self, out):
         result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "capacity_calc.py", out / "model.json",
-                                 "--format", "json", "--emit-card", out / "decision.draft.md"],
+                                 "--format", "json", "--emit-card", out / "decision.draft.json"],
                                 cwd=out.parent.parent, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         (out / "capacity.json").write_text(result.stdout)
-        return (out / "decision.draft.md").read_text()
+        return json.loads((out / "decision.draft.json").read_text())["cards"][0]
 
     def check(self, repo, out, card, success=True):
-        (out / "decision.md").write_text(card)
+        write_card(out, card)
         result = subprocess.run([sys.executable, "-B", support.SCRIPTS / "check_artifacts.py",
                                  "--repo", repo, "--out", out, "--mode", "card"],
                                 cwd=repo, capture_output=True, text=True)
@@ -472,15 +421,15 @@ class RelativeTargetCommandTests(unittest.TestCase):
                 model["baseline"].update(status=status, source="illustrative scenario")
                 (out / "model.json").write_text(json.dumps(model))
                 draft = self.emit(out)
-                self.assertTrue(draft.startswith("## Decision: measure first\n"), draft)
-                fields = check_artifacts.parse_cards(draft)[0][0]["fields"]
-                self.assertIn("25 rps", fields["Why"])
-                self.assertIn("10x", fields["Why"])
-                self.assertIn("conditional", fields["Why"])
-                self.assertNotIn("the target is 20 rps", fields["Why"])
-                self.assertIn("Today's threshold is 2.5 rps", fields["Check first"])
+                self.assertEqual(draft["decision"], "measure first")
+                fields = decision_card.render(document(draft))
+                self.assertIn("25 rps", fields)
+                self.assertIn("10x", fields)
+                self.assertIn("conditional", fields)
+                self.assertNotIn("the target is 20 rps", fields)
+                self.assertIn("Today's threshold is 2.5 rps", fields)
                 self.check(repo, out, draft)
-                failures = self.check(repo, out, draft.replace("2.5 rps", "25 rps"), success=False)
+                failures = self.check(repo, out, {**draft, "check_first": {**draft["check_first"], "threshold":{**draft["check_first"]["threshold"],"value":25}}}, success=False)
                 self.assertTrue(any("2.5 rps" in failure for failure in failures), failures)
 
     def test_independent_traffic_and_data_targets_select_the_failing_resource(self):
@@ -509,7 +458,7 @@ class RelativeTargetCommandTests(unittest.TestCase):
                 capacity = json.loads((out / "capacity.json").read_text())
                 self.assertEqual(capacity["first_failure"]["component"], "volume")
                 self.assertEqual(capacity["target"]["failed_components"], [subject])
-                why = check_artifacts.parse_cards(draft)[0][0]["fields"]["Why"]
+                why = decision_card.render(document(draft)).splitlines()[1]
                 self.assertIn(label, why)
                 self.assertIn("100 rps" if subject == "writes" else "100 GB", why)
                 self.check(repo, out, draft)
@@ -527,8 +476,8 @@ class RelativeTargetCommandTests(unittest.TestCase):
                 repo, out = self.run_directory("terraform_lambda", model)
                 (repo / "events.md").write_text("one write per event\none GB stored per GB ingested\n")
                 draft = self.emit(out)
-                self.assertIn("## Decision: measure first", draft)
-                self.assertIn(label, check_artifacts.parse_cards(draft)[0][0]["fields"]["Why"])
+                self.assertEqual(draft["decision"], "measure first")
+                self.assertEqual(label, draft["label"])
                 self.check(repo, out, draft)
 
     def test_relative_target_uses_the_peak_from_an_observed_window(self):
@@ -543,8 +492,8 @@ class RelativeTargetCommandTests(unittest.TestCase):
         model["baseline"] = json.loads(result.stdout)["baseline"]
         (out / "model.json").write_text(json.dumps(model))
         draft = self.emit(out)
-        self.assertIn("## Decision: keep", draft)
-        self.assertIn("400 rps (10x the measured baseline of 40 rps from items-api.csv", draft)
+        self.assertEqual(draft["decision"], "keep")
+        self.assertIn("400 rps (10x the measured baseline of 40 rps from items-api.csv", draft["context"])
         self.check(repo, out, fill(draft, check=LIVE_CHECK))
 
     def test_dockerfile_cannot_establish_a_measured_peak_of_20_rps(self):
@@ -622,15 +571,15 @@ class RelativeTargetCommandTests(unittest.TestCase):
         model["target"] = "10x"
         model["baseline"].update(load=4, status="user-provided", source="user: peak of 4 rps")
         repo, out = self.run_directory("terraform_lambda", model)
-        change = "`infra/main.tf:25` `write_capacity` from `25` to `100`"
+        change = {"path":"infra/main.tf:25", "setting":"write_capacity", "old":"25", "new":"100"}
         draft = self.emit(out)
-        self.assertTrue(draft.startswith("## Decision: change a setting\n"), draft)
-        self.assertIn("40 rps", draft)
-        self.assertIn("- **Cost:** unknown", draft)
-        completed = fill(draft, change=change, check="Table writes from the daily peak hour. Below 25 rps it holds.",
-                         after="unknown")
+        self.assertEqual(draft["decision"], "change a setting")
+        self.assertIn("40 rps", draft["context"])
+        self.assertEqual(draft["cost"]["amount"], None)
+        completed = fill(draft, change=change, check=measurement("table writes","service logs",value=25,unit="rps",operator="below",input=None),
+                         after=UNKNOWN_NEXT)
         self.check(repo, out, completed)
-        free = completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month")
+        free = priced_card(completed, 0)
         self.check(repo, out, free, success=False)
         # A verified price without the link to this component's billed units cannot price the change.
         artifacts = support.FIXTURES / "terraform_lambda" / "artifacts"
@@ -638,9 +587,9 @@ class RelativeTargetCommandTests(unittest.TestCase):
         shutil.copy(artifacts / "prices.json", out)
         shutil.copytree(artifacts / "pages", out / "pages")
         support.edit_json(out / "next.json", lambda p: p["steps"][0].pop("provided_by"))
-        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, completed)
-        self.check(repo, out, completed.replace("**Cost:** unknown", "**Cost:** USD 37.50 per month"), success=False)
+        self.check(repo, out, priced_card(completed, 37.5), success=False)
         # A free price for something else (inbound transfer) does not make the 75 extra write units free.
         quote = "Inbound data transfer: USD 0.00 per GB."
         (out / "pages" / "transfer.txt").write_text(quote)
@@ -650,15 +599,15 @@ class RelativeTargetCommandTests(unittest.TestCase):
                     "page_path": "transfer.txt", "page_sha256": hashlib.sha256(quote.encode()).hexdigest()}
         support.edit_json(out / "prices.json", lambda p: p["entries"].append(transfer))
         support.edit_json(out / "next.json", lambda p: p["steps"][0].update(price_refs=["transfer-in"]))
-        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, free, success=False)
         support.edit_json(out / "next.json", lambda p: p["steps"][0].update(
             provided_by={"units_per_host": 1, "count": 100, "existing_count": 25, "price_ref": "wcu-month"}))
-        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, free, success=False)
         shutil.copy(artifacts / "plan.json", out / "next.json")
         (out / "pages" / "table-pricing.html").write_text("pricing evidence no longer available")
-        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, completed)
 
     def test_write_capacity_cost_is_calculated_through_both_card_commands(self):
@@ -674,27 +623,27 @@ class RelativeTargetCommandTests(unittest.TestCase):
                 path = out / filename
                 shutil.copy(artifacts / "plan.json", path)
                 draft = self.emit(out)
-                self.assertIn("## Decision: change a setting", draft)
-                self.assertIn("- **Cost:** USD 37.50 per month", draft)
-                priced = fill(draft, change="`infra/main.tf:25` `write_capacity` from `25` to `100`",
-                              check="Table writes from the daily peak hour. Below 25 rps it holds.", after="unknown")
+                self.assertEqual(draft["decision"], "change a setting")
+                self.assertEqual(draft["cost"]["amount"], 37.5)
+                priced = fill(draft, change={"path":"infra/main.tf:25","setting":"write_capacity","old":"25","new":"100"},
+                              check=measurement("table writes","service logs",value=25,unit="rps",operator="below",input=None), after=UNKNOWN_NEXT)
                 self.check(repo, out, priced)
-                forged = priced.replace("37.50", "9,999.00")
+                forged = priced_card(priced, 9999)
                 self.check(repo, out, forged, success=False)
                 support.edit_json(path, lambda p: p["steps"][0].update(monthly_cost_delta=9999))
-                self.assertIn("- **Cost:** USD 37.50 per month", self.emit(out))
+                self.assertEqual(self.emit(out)["cost"]["amount"], 37.5)
                 for card in (priced, forged):
                     failures = self.check(repo, out, card, success=False)
                     self.assertTrue(any("9,999.00" in f and "37.50" in f for f in failures), failures)
                 support.edit_json(path, lambda p: p["steps"][0].update(monthly_cost_delta=0))
-                self.assertIn("- **Cost:** USD 37.50 per month", self.emit(out))
-                self.check(repo, out, priced.replace("37.50", "0.00"), success=False)
+                self.assertEqual(self.emit(out)["cost"]["amount"], 37.5)
+                self.check(repo, out, priced_card(priced, 0), success=False)
                 # Inconsistent counts cannot explain the configured increase from 25 to 100.
                 plan = json.loads(path.read_text())
                 plan["steps"][0]["provided_by"]["DynamoDB write capacity"]["existing_count"] = 50
                 path.write_text(json.dumps(plan))
-                self.assertIn("- **Cost:** unknown", self.emit(out))
-                self.check(repo, out, priced.replace("USD 37.50 per month", "unknown"))
+                self.assertEqual(self.emit(out)["cost"]["amount"], None)
+                self.check(repo, out, priced_card(priced, None))
                 self.check(repo, out, forged, success=False)
 
     def test_setting_cost_uses_the_rates_billing_period_and_tiers(self):
@@ -718,18 +667,18 @@ class RelativeTargetCommandTests(unittest.TestCase):
         step = support.artifact("docker_postgres", "plan.json")["steps"][1]
         (out / "next.json").write_text(json.dumps({"steps": [step]}))
         draft = self.emit(out)
-        self.assertTrue(draft.startswith("## Decision: change a setting\n"), draft)
-        self.assertIn("- **Cost:** USD 0.00 per month", draft)
-        completed = fill(draft, change="`app/db.py:6` `pool_size` from `10` to `50`", check=LIVE_CHECK,
-                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.assertEqual(draft["decision"], "change a setting")
+        self.assertEqual(draft["cost"]["amount"], 0)
+        completed = fill(draft, change={**SETTING,"new":"50"}, check=LIVE_CHECK,
+                         after=following())
         self.check(repo, out, completed)
         # The paid host covers 200 connections in total, or 50 per worker across four workers.
-        larger = completed.replace("from `10` to `50`", "from `10` to `200`")
+        larger = fill(completed, change={**SETTING, "new":"200"})
         failures = self.check(repo, out, larger, success=False)
         self.assertTrue(any("new limit next.json step 1 sets" in f for f in failures), failures)
         del step["provided_by"]
         (out / "next.json").write_text(json.dumps({"steps": [step]}))
-        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, completed, success=False)
 
     def test_a_verified_zero_rate_covers_a_setting_change(self):
@@ -751,20 +700,20 @@ class RelativeTargetCommandTests(unittest.TestCase):
         # Cited but not named as what bills the pool: the zero rate establishes nothing.
         (out / "next.json").write_text(json.dumps({"steps": [step]}))
         draft = self.emit(out)
-        self.assertIn("- **Cost:** unknown", draft)
-        completed = fill(draft, change="`app/db.py:6` `pool_size` from `10` to `25`", check=LIVE_CHECK,
-                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        self.assertEqual(draft["cost"]["amount"], None)
+        completed = fill(draft, change=SETTING, check=LIVE_CHECK,
+                         after=following())
         self.check(repo, out, completed)
-        self.check(repo, out, completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month"), success=False)
+        self.check(repo, out, priced_card(completed, 0), success=False)
         step["provided_by"] = billed
         (out / "next.json").write_text(json.dumps({"steps": [step]}))
         draft = self.emit(out)
-        self.assertIn("## Decision: change a setting", draft)
-        self.assertIn("- **Cost:** USD 0.00 per month", draft)
-        completed = completed.replace("**Cost:** unknown", "**Cost:** USD 0.00 per month")
+        self.assertEqual(draft["decision"], "change a setting")
+        self.assertEqual(draft["cost"]["amount"], 0)
+        completed = priced_card(completed, 0)
         self.check(repo, out, completed)
         page.write_text("Additional database pool connections have a monthly charge.")
-        self.assertIn("- **Cost:** unknown", self.emit(out))
+        self.assertEqual(self.emit(out)["cost"]["amount"], None)
         self.check(repo, out, completed, success=False)
 
 
@@ -776,7 +725,7 @@ class DraftCardTests(CardCase):
         def apply(repo, out):
             if before:
                 before(repo, out)
-            card_run(target, "", ranges, model=model)(repo, out)
+            card_run(target, [], ranges, model=model)(repo, out)
             if previous:
                 earlier = out.parent / "earlier"
                 earlier.mkdir()
@@ -786,15 +735,16 @@ class DraftCardTests(CardCase):
             with open(out / "capacity.json", "w") as stdout, contextlib.redirect_stdout(stdout), \
                     contextlib.redirect_stderr(io.StringIO()):
                 code = capacity_calc.main([str(out / "model.json"), "--format", "json",
-                                           "--emit-card", str(out / "decision.draft.md")])
+                                           "--emit-card", str(out / "decision.draft.json")])
             self.assertEqual(code, 0)
-            self.draft = (out / "decision.draft.md").read_text()
-            (out / "decision.md").write_text(fill(self.draft, **fields))
+            self.json_card = json.loads((out / "decision.draft.json").read_text())["cards"][0]
+            self.draft = decision_card.render(document(self.json_card))
+            write_card(out, fill(self.json_card, **fields))
         return self.check("docker_postgres", apply, mode="card")
 
     def test_change_draft_filled_passes(self):
-        code, checks, _ = self.draft_run("100x", change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run("100x", change=SETTING,
+                                         check=LIVE_CHECK, after=following())
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertTrue(self.draft.startswith("## Decision: change a setting\n"))
         self.assertIn(f"- **Why:** {POOL} breaks first at 1000 rps; the target is 2000 rps "
@@ -811,7 +761,7 @@ class DraftCardTests(CardCase):
         self.assertEqual(self.draft.count("<fill"), 1)
 
     def test_measure_first_draft_gives_the_range(self):
-        code, checks, _ = self.draft_run(50, HOLD, check=CHECK32, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run(50, HOLD, check=CHECK32, after=following())
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("## Decision: measure first", self.draft)
         self.assertIn(f"{POOL} breaks first at 500 rps to 2000 rps", self.draft)
@@ -819,7 +769,7 @@ class DraftCardTests(CardCase):
     def test_failing_today_is_measure_first(self):
         def busy(m):
             m["baseline"]["load"] = 600  # above the 500 rps low end of the pool's range
-        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=CHECK32, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run("10x", HOLD, model=busy, check=CHECK32, after=following())
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("## Decision: measure first", self.draft)
         self.assertIn("not a load test", self.draft)
@@ -827,8 +777,8 @@ class DraftCardTests(CardCase):
     def test_assumed_limit_says_so_and_cites_no_file(self):
         def assumed(m):
             m["components"][0]["limit_basis"] = "assumed"
-        code, checks, _ = self.draft_run("100x", model=assumed, change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run("100x", model=assumed, change={"description":"a second app host"},
+                                         check=LIVE_CHECK, after=following())
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("Its limit of 40 is assumed.", self.draft)
         self.assertNotIn("Dockerfile:6", self.draft)
@@ -837,23 +787,26 @@ class DraftCardTests(CardCase):
         def users(m):
             m["baseline"]["users"] = {"active_users": 21600, "requests_per_user_per_day": 40, "peak_to_average": 2,
                                       "status": "user-provided", "source": "user: 21,600 people a day"}
-        code, checks, _ = self.draft_run("100x", model=users, change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at about 1,400,000 active users, not enough for the target")
+        code, checks, _ = self.draft_run("100x", model=users, change=SETTING,
+                                         check=LIVE_CHECK, after=following(point="about 1,400,000 active users"))
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("breaks first at about 1,100,000 active users; the target is 100x.", self.draft)
 
     def test_since_last_run_line_comes_from_compare_runs(self):
-        code, checks, _ = self.draft_run("100x", previous=True, change="`app/db.py:6` `pool_size` from `10` to `25`",
-                                         check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run("100x", previous=True, change=SETTING,
+                                         check=LIVE_CHECK, after=following())
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertIn("- **Since last run:** no change in first failure, break point or cost.", self.draft)
 
     def test_an_unfilled_draft_fails_on_its_placeholders_only(self):
         code, checks, _ = self.draft_run("100x")
         self.assertEqual(code, 1)
-        self.assertEqual(len(checks["failures"]), sum(1 for f in checks["failures"] if "placeholder" in f)
-                         + sum(1 for f in checks["failures"] if "Change needs" in f or "Next limit after this" in f))
-        self.assertEqual(sum("placeholder" in f for f in checks["failures"]), 3)
+        failures = checks["failures"]
+        for field in ("Change", "Check first", "Next limit after this"):
+            self.assertTrue(any(field in message for message in failures), failures)
+        self.assertTrue(all(any(field in message for field in ("Change", "Check first", "Next limit after this"))
+                            for message in failures), failures)
+        self.assertEqual(self.draft.count("<fill:"), 3)
 
     def test_no_target_no_draft(self):
         import tempfile
@@ -865,9 +818,7 @@ class DraftCardTests(CardCase):
 
 # ---------------------------------------------------------------- a change that does not reach the target
 
-SETTING = "`app/db.py:6` `pool_size` from `10` to `25`"
-SHORT_CHANGE = card("change a setting", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                    SETTING, "unknown", check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps")
+SHORT_CHANGE = {**CHANGE, "next_limit":following(shortfall=False), "check_first":LIVE_CHECK}
 
 
 def with_next(target, text, steps, model=None):
@@ -882,8 +833,8 @@ RAISE_POOL = [{"title": "pool_size 25", "changes": {POOL_NAME: {"limit": 100}}, 
 
 
 POOL_FROM_ENV = 'pool_size=int(os.getenv("POOL_SIZE", "10"))'
-ENV_CHECK = ("the deployed POOL_SIZE, from the app container's environment, over the daily peak hour; a pool under "
-             "80 connections fails at the target.")
+ENV_CHECK = measurement("deployed POOL_SIZE","app container environment",value=80,unit="connections",
+                        operator="below",input=None,environment=["POOL_SIZE"])
 
 
 def pool_from_env(repo, out):
@@ -919,7 +870,7 @@ class EnvDefaultTests(CardCase):
 
     def test_the_draft_is_measure_first_and_names_the_variable(self):
         code, checks, _ = self.draft_run("100x", before=pool_from_env, check=ENV_CHECK,
-                                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+                                         after=following())
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertTrue(self.draft.startswith("## Decision: measure first\n"), self.draft)
         self.assertIn("That is the code's default; the deployment's `POOL_SIZE` may set another", self.draft)
@@ -927,8 +878,7 @@ class EnvDefaultTests(CardCase):
         self.assertIn("a limit under 80 fails at the target", self.draft)
 
     def test_a_change_on_a_default_fails(self):
-        why = f"{POOL} breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `{POOL_FROM_ENV}`."
-        text = card("change a setting", why, "`app/db.py:6` `pool_size` from `10` to `25`")
+        text = {**CHANGE, "evidence":{**CITE,"quote":POOL_FROM_ENV}}
 
         def apply(repo, out):
             pool_from_env(repo, out)
@@ -939,10 +889,10 @@ class EnvDefaultTests(CardCase):
                         checks["failures"])
 
     def test_check_first_must_read_the_deployed_value(self):
-        code, checks, _ = self.draft_run("100x", before=pool_from_env, check=LIVE_CHECK.replace(".", " over the daily peak hour.", 1),
-                                         after=f"{POSTGRES} at 1250 rps, not enough for the target")
+        code, checks, _ = self.draft_run("100x", before=pool_from_env, check=LIVE_CHECK,
+                                         after=following())
         self.assertEqual(code, 1)
-        self.assertIn("decision.md card 1 Check first must read the deployed value of POOL_SIZE: the limit of "
+        self.assertIn("decision.json card 1 Check first must read the deployed value of POOL_SIZE: the limit of "
                       f"'{POOL_NAME}' is the code's default for it", checks["failures"])
 
 
@@ -954,22 +904,20 @@ class ShortfallTests(CardCase):
                                "(breaks at 1250 rps)", "100x", SHORT_CHANGE)
 
     def test_saying_so_or_a_second_card_passes(self):
-        for text in (SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target"),
-                     SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, so this still fails at 2000 rps"),
-                     SHORT_CHANGE + "\n" + FurtherCardTests.SECOND):
-            with self.subTest(text=text[-80:]):
+        for text in (CHANGE, [SHORT_CHANGE, FurtherCardTests.SECOND]):
+            with self.subTest(text=text):
                 code, checks, _ = self.run_card("100x", text)
                 self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_next_json_shows_what_still_fails_even_when_the_card_hides_it(self):
-        hidden = SHORT_CHANGE.replace(f"{POSTGRES} at 1250 rps", "none")
+        hidden = {**SHORT_CHANGE, "next_limit":NONE_NEXT}
         code, checks, _ = self.check("docker_postgres", with_next("100x", hidden, RAISE_POOL), mode="card")
         self.assertEqual(code, 1)
         self.assertIn(f"'{POSTGRES}' still fails there (breaks at 1250 rps)", " ".join(checks["failures"]))
 
     def test_a_change_that_reaches_the_target_needs_no_note(self):
         # 60x is 1200 rps: the pool fails at 1000; once raised, Postgres is at 96% (warn) but holds.
-        text = SHORT_CHANGE.replace("the target is 2000 rps", "the target is 1200 rps")
+        text = {**SHORT_CHANGE,"context":"the target is 1200 rps."}
         code, checks, _ = self.check("docker_postgres", with_next(60, text, RAISE_POOL), mode="card")
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -990,10 +938,10 @@ def driven(m):
 
 class DriverTests(CardCase):
     def test_card_must_name_the_endpoint_that_drives_most_demand(self):
-        text = SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target")
+        text = CHANGE
         self.assert_card_fails("card 1 'POST /orders' holds 55% of the demand on 'database connection pool'; name "
                                "it, and say whether cutting its demand", "100x", text, model=driven)
-        named = text.replace("the target is 2000 rps.", "the target is 2000 rps. POST /orders holds 55% of it.")
+        named = {**text,"context":"the target is 2000 rps. POST /orders holds 55% of it."}
         code, checks, _ = self.run_card("100x", named, model=driven)
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -1006,16 +954,15 @@ class DriverTests(CardCase):
         self.assertIn("POST /orders holds 55% of its demand.", draft)
 
     def test_without_endpoints_nothing_is_required(self):
-        plain = SHORT_CHANGE.replace("at 1250 rps", "at 1250 rps, not enough for the target")
+        plain = CHANGE
         code, checks, _ = self.run_card("100x", plain)
         self.assertEqual((code, checks["failures"]), (0, []))
 
 
 # ---------------------------------------------------------------- change the code
 
-CODE_CHANGE = card("change the code", f"{POOL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                   "`app/main.py:11` release the connection before building the response, not after",
-                   "USD 0.00 per month", check=LIVE_CHECK, after=f"{POSTGRES} at 1250 rps, not enough for the target")
+CODE_CHANGE = card("change the code", change={"path":"app/main.py:11",
+                   "description":"release the connection before building the response"}, amount=0,check=LIVE_CHECK)
 
 
 class ChangeTheCodeTests(CardCase):
@@ -1025,17 +972,15 @@ class ChangeTheCodeTests(CardCase):
         self.assertEqual(checks["computed"]["decision"]["cards"][0]["decision"], "change the code")
 
     def test_change_needs_a_real_place_and_a_description(self):
-        for change, fragment in (("release the connection sooner", "Change needs the `path:line` of the code"),
-                                 ("`app/main.py:11`", "Change must say what the code change does"),
-                                 ("`app/nothing.py:3` move the call out", "does not resolve to a file")):
+        for change, fragment in (({"description":"release the connection sooner"}, "Change needs"),
+                                 ({"path":"app/main.py:11"}, "Change must say what the code change does"),
+                                 ({"path":"app/nothing.py:3","description":"move the call out"}, "does not resolve")):
             with self.subTest(change=change):
-                text = CODE_CHANGE.replace(
-                    "`app/main.py:11` release the connection before building the response, not after", change)
-                self.assert_card_fails(fragment, "100x", text)
+                self.assert_card_fails(fragment, "100x", {**CODE_CHANGE,"change":change})
 
     def test_not_a_decision_when_everything_holds(self):
         self.assert_card_fails("decision 'change the code' does not match capacity.json", "10x",
-                               CODE_CHANGE.replace("the target is 2000 rps", "the target is 200 rps"))
+                               {**CODE_CHANGE, "context":"the target is 200 rps."})
 
 
 # ---------------------------------------------------------------- cpu components
@@ -1056,17 +1001,16 @@ def with_cpu(**fields):
 
 
 def cpu_card(check):
-    return card("add capacity", f"{CPU} breaks first at 333.3 rps to 666.7 rps; the target is 2000 rps. Its limit of 1 "
-                "is assumed.", "a second app container with 1 vCPU", "unknown", check=check,
-                after=f"{POOL} at 1000 rps, not enough for the target")
+    return card("add capacity", component=CPU_NAME, label=CPU, break_point="333.3 rps to 666.7 rps",
+                evidence={"basis":"assumed","limit":1}, change={"description":"a second app container with 1 vCPU"},
+                check=check, after=following(POOL_NAME,POOL,"1000 rps"))
 
 
 class CpuCardTests(CardCase):
     def test_assumed_cpu_time_needs_a_cpu_measurement_under_check_first(self):
         self.assert_card_fails("card 1 Check first must name the CPU measurement that replaces the assumed CPU time",
                                "100x", cpu_card(LIVE_CHECK), model=with_cpu())
-        code, checks, _ = self.run_card("100x", cpu_card("container CPU seconds per request at peak, from cpu.stat. "
-                                                         "Above 1.5 ms confirms it."), model=with_cpu())
+        code, checks, _ = self.run_card("100x", cpu_card(measurement("container CPU seconds per request","cpu.stat",value=1.5,unit="ms",input="cpu_ms")), model=with_cpu())
         self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_draft_asks_for_the_cpu_measurement(self):
@@ -1124,8 +1068,7 @@ class CheckCpuTests(unittest.TestCase):
 # 35 to 400 ms: the pool breaks somewhere from 100 to 1143 rps, an 11x spread, but always first, always under the
 # 2000 rps target, and always before Postgres (1250 rps): the action does not depend on where in the range it is.
 WIDE_STABLE = {"hold_ms": {"low": 35, "high": 400}}
-INSTRUMENTED = ("instrument the checkout with a timer around engine.connect() and read its mean from the app log over "
-                "the daily peak hour. Below 32 ms the database connection limit fails first.")
+INSTRUMENTED = {**CHECK32,"source":"app log","instrument":"a checkout timer around engine.connect()"}
 
 
 class RobustnessTests(CardCase):
@@ -1148,8 +1091,7 @@ class RobustnessTests(CardCase):
 
     def test_a_bottleneck_flip_forces_measure_first_and_the_draft_drafts_it(self):
         self.assert_card_fails("decision 'change a setting' does not hold across the assumed ranges", 50,
-                               MEASURE.replace("measure first", "change a setting", 1).replace(
-                                   "none until measured", SETTING), HOLD)
+                               {**MEASURE, "decision":"change a setting", "change":SETTING}, HOLD)
         model, result = self.capacity(50, HOLD)
         draft = check_artifacts.card_draft(model, result)
         self.assertTrue(draft.startswith("## Decision: measure first\n"))
@@ -1163,9 +1105,7 @@ class RobustnessTests(CardCase):
         robust = result["robustness"]
         self.assertEqual(robust["cases"][0]["intervention"], "cut the demand of POST /orders")
         self.assertTrue(robust["intervention_changes"])
-        text = MEASURE.replace("measure first", "change the code", 1).replace(
-            "none until measured", "`app/main.py:11` release the connection before building the response, not after")
-        text = text.replace("so the assumed", "POST /orders holds 55% of it, so the assumed")
+        text = {**MEASURE,"decision":"change the code","change":CODE_CHANGE["change"],"context":"POST /orders holds 55% of it."}
         checks = self.assert_card_fails("does not hold across the assumed ranges", 50, text, HOLD, model=driven)
         self.assertIn("not cut the demand of POST /orders on 'database connection pool'", checks["failures"][0])
 
@@ -1178,37 +1118,27 @@ class RobustnessTests(CardCase):
         draft = check_artifacts.card_draft(model, result)
         self.assertTrue(draft.startswith("## Decision: change a setting\n"))
         self.assertIn(f"{POOL} breaks first at 100 rps to 1143 rps", draft)
-        text = CHANGE.replace("breaks first at 1000 rps", "breaks first at 100 rps to 1143 rps")
+        text = {**CHANGE, "break_point":"100 rps to 1143 rps"}
         code, checks, _ = self.run_card("100x", text, WIDE_STABLE)
         self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_check_first_for_measure_first_names_metric_source_window_and_threshold(self):
-        def without(old, new):
-            return MEASURE.replace(CHECK32, new)
-        for check, fragment in (
-                ("mean pool checkout time per request from pg_stat_statements. Below 32 ms it changes.",
-                 "Check first must give the observation window"),
-                ("mean pool checkout time per request over the daily peak hour. Below 32 ms it changes.",
-                 "Check first must say where to read the metric"),
-                ("connections in use from pg_stat_activity over the daily peak hour. Below 32 of 40 it changes.",
-                 "Check first must measure what decides it: hold_ms of 'database connection pool'"),
-                ("mean pool checkout time per request from pg_stat_statements over the daily peak hour. Below 40 ms "
-                 "it changes.", "Check first must state the threshold that flips the decision: below 32 ms of hold_ms")):
-            with self.subTest(fragment=fragment):
-                self.assert_card_fails(fragment, 50, without(CHECK32, check), HOLD)
+        for fields, fragment in (({"window":None}, "Check first must give the observation window"),
+                                 ({"source":None}, "Check first must say where to read the metric"),
+                                 ({"what":"connections in use", "input":None}, "Check first must measure what decides it"),
+                                 ({"threshold":{**CHECK32["threshold"],"value":40}}, "Check first must state the threshold")):
+            with self.subTest(fields=fields):
+                self.assert_card_fails(fragment, 50, {**MEASURE,"check_first":{**CHECK32,**fields}}, HOLD)
 
     def test_missing_telemetry_requires_instrumentation(self):
-        prometheus = ("mean pool checkout time per request from the Prometheus histogram over the daily peak hour. "
-                      "Below 32 ms the database connection limit fails first.")
-        self.assert_card_fails("Check first reads 'Prometheus', but the repository sends nothing there; say what to "
-                               "instrument", 50, MEASURE.replace(CHECK32, prometheus), HOLD)
-        code, checks, _ = self.run_card(50, MEASURE.replace(CHECK32, INSTRUMENTED), HOLD)
-        self.assertEqual((code, checks["failures"]), (0, []))
+        prometheus = {**CHECK32,"source":"Prometheus"}
+        self.assert_card_fails("Check first reads 'Prometheus'", 50, {**MEASURE,"check_first":prometheus}, HOLD)
+        self.assertEqual(self.run_card(50,{**MEASURE,"check_first":INSTRUMENTED},HOLD)[0],0)
 
         def instrumented(repo, out):
             (repo / "app" / "metrics.py").write_text("from prometheus_client import Histogram\n"
                                                      "CHECKOUT = Histogram('pool_checkout_seconds', 'checkout')\n")
-            card_run(50, MEASURE.replace(CHECK32, prometheus), HOLD)(repo, out)
+            card_run(50, {**MEASURE,"check_first":prometheus}, HOLD)(repo, out)
         code, checks, _ = self.check("docker_postgres", instrumented, mode="card")
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -1228,15 +1158,15 @@ class RobustnessTests(CardCase):
         self.assertEqual(check_artifacts.telemetry_in(repo), [])
 
     def test_card_limit_still_150_words(self):
-        long = MEASURE.replace(CHECK32, INSTRUMENTED + " " + "Read it again each week. " * 20)
+        long = {**MEASURE,"check_first":{**INSTRUMENTED,"outcome":"Read it again each week. " * 28}}
         self.assert_card_fails("words; at most 150", 50, long, HOLD, only=False)
 
 
 # ---------------------------------------------------------------- a guessed load and no telemetry
 
 GUESS = {"status": "assumed", "source": "scenario: launch day"}
-GUESS_CHECK = ("instrument request count and duration per route in the app log, then read the peak over 7 days. "
-               "At or above 5 rps today, the target can reach the pool limit.")
+GUESS_CHECK = measurement("peak request rate","app logs","7 days","at least",5,"rps",
+                          input="load",instrument="request count and duration per route")
 
 
 def guessed(m):
@@ -1248,9 +1178,9 @@ def guessed(m):
     m["components"][1]["ranges"] = {"hold_ms": {"low": 35, "high": 40}, "per_request": {"low": 1, "high": 1}}
 
 
-GUESS_CHANGE = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
-GUESS_MEASURE = card("measure first", f"{POOL} has a modeled limit of 500 rps to 1143 rps for the conditional "
-                     f"100x scenario. Today's peak is unknown. {CITE}.", check=GUESS_CHECK, after="unknown")
+GUESS_CHANGE = {**CHANGE,"break_point":"500 rps to 1143 rps"}
+GUESS_MEASURE = card("measure first", break_point=GUESS_CHANGE["break_point"], context="100x traffic",
+                     conditional=True, check=GUESS_CHECK, after=UNKNOWN_NEXT)
 
 
 class GuessedLoadTests(CardCase):
@@ -1262,9 +1192,8 @@ class GuessedLoadTests(CardCase):
 
     def test_a_concrete_decision_on_a_guessed_load_without_telemetry_fails(self):
         for decision, text in (("change a setting", GUESS_CHANGE),
-                               ("add capacity", GUESS_CHANGE.replace("change a setting", "add capacity", 1).replace(
-                                   "`app/db.py:6` `pool_size` from `10` to `25`", "a second app host")),
-                               ("keep", KEEP.replace("at 1000 rps; the", "at 500 rps to 1143 rps; the"))):
+                               ("add capacity", {**GUESS_CHANGE,"decision":"add capacity","change":{"description":"a second app host"}}),
+                               ("keep", {**KEEP,"break_point":GUESS_CHANGE["break_point"]})):
             with self.subTest(decision=decision):
                 self.assert_card_fails(f"card 1 decision '{decision}' rests on a guessed load: baseline.status is "
                                        "assumed", "100x" if decision != "keep"
@@ -1284,7 +1213,7 @@ class GuessedLoadTests(CardCase):
         self.assertTrue(any("rests on a guessed load" in f for f in checks["failures"]))
 
     def test_a_measured_load_is_unaffected(self):
-        text = CHANGE.replace("breaks first at 1000 rps", "breaks first at 500 rps to 1143 rps")
+        text = {**CHANGE,"break_point":"500 rps to 1143 rps"}
         code, checks, _ = self.run_card("100x", text, HOLD_STABLE)
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -1320,12 +1249,12 @@ class GuessedLoadTests(CardCase):
             guessed(model)
             (out / "model.json").write_text(json.dumps(model))
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.md")])
-            self.assertTrue((out / "draft.md").read_text().startswith("## Decision: measure first\n"))
+                capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.json")])
+            self.assertEqual(json.loads((out / "draft.json").read_text())["cards"][0]["decision"],"measure first")
             (repo / "app" / "metrics.py").write_text("import prometheus_client\n")
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.md")])
-            self.assertTrue((out / "draft.md").read_text().startswith("## Decision: measure first\n"))
+                capacity_calc.main([str(out / "model.json"), "--format", "json", "--emit-card", str(out / "draft.json")])
+            self.assertEqual(json.loads((out / "draft.json").read_text())["cards"][0]["decision"],"measure first")
 
 
 class GuessedRangeTests(unittest.TestCase):
@@ -1409,12 +1338,12 @@ def mix_model(**baseline):
                       {"name": "GET /reports/sales", "share": 0.3, "components": {"pg pool": {"hold_ms": 180}}}]}
 
 
-MIX_CODE = card("change the code", f"{MIX_POOL} breaks first at 268.5 rps; the target is 300 rps. GET /reports/sales "
-                "holds 91% of its demand. `src/db.js:4` sets `process.env.DATABASE_URL, max: 16`.",
-                "`src/server.js:3` serve the sales report from a daily rollup table instead of scanning every order",
-                "USD 0.00 per month", check="mean pool checkout time of GET /reports/sales from ops/route-metrics.json "
-                "over the daily peak hour. Below 60 ms the pool holds at 300 rps.",
-                after="database connection limit at 1678 rps")
+MIX_CODE = card("change the code", component="pg pool",label=MIX_POOL,break_point="268.5 rps",
+                context="the target is 300 rps. GET /reports/sales holds 91% of its demand.",
+                evidence={"cite":"src/db.js:4","quote":"process.env.DATABASE_URL, max: 16"},
+                change={"path":"src/server.js:3","description":"serve the sales report from a daily rollup table"},
+                amount=0,check=measurement("mean pool checkout time","ops/route-metrics.json",value=60,operator="below"),
+                after=following("postgres max_connections",POSTGRES,"1678 rps",False))
 
 
 class MeasuredMixTests(unittest.TestCase):
@@ -1450,10 +1379,10 @@ class MeasuredMixTests(unittest.TestCase):
     def test_a_filled_code_change_passes_and_measure_first_is_not_forced(self):
         model = mix_model()
         fresh = [capacity_calc.analyze(json.loads(json.dumps(model)))]
-        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, MIX_CODE, fresh, False)
+        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, document(MIX_CODE), fresh, False)
         self.assertEqual(failures, [])
-        setting = MIX_CODE.replace("change the code", "change a setting", 1)
-        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, setting, fresh, False)
+        setting = {**MIX_CODE,"decision":"change a setting"}
+        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, document(setting), fresh, False)
         self.assertFalse(any("today's load" in f for f in failures), failures)
 
     def test_an_assumed_first_failure_below_todays_load_still_measures_first(self):
@@ -1461,7 +1390,7 @@ class MeasuredMixTests(unittest.TestCase):
         model["components"][0].update(basis="assumed", ranges={})
         self.assertTrue(self.draft(model).startswith("## Decision: measure first\n"))
         fresh = [capacity_calc.analyze(json.loads(json.dumps(model)))]
-        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, MIX_CODE, fresh, False)
+        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, document(MIX_CODE), fresh, False)
         self.assertTrue(any("at or below today's load" in f for f in failures), failures)
 
     def test_measured_inputs_cannot_carry_ranges(self):

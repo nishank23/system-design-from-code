@@ -65,7 +65,7 @@ checks of them.
 | Redis 7 | Sidekiq job enqueued and run (every command it takes) | 0.1 / 0.19 / 0.39 | none | rails_sidekiq, steady: 0.193 ms per request |
 | nginx 1.27 | reverse proxy, upstream connection closed per request | 0.09 / 0.18 / 0.37 | none | rails_sidekiq, steady: 0.183 ms per request |
 | any | template render | no recorded evidence | no recorded evidence | no calibration stack renders a template |
-| any | HTTP call to an external service | no recorded evidence | no recorded evidence | no calibration stack calls an external service |
+| any | awaited HTTP call to an external service | no recorded evidence | assumed: 100 / the geometric middle of 100 and T / T, where T is the call's effective timeout in ms (60 s gives 100 / 2,400 / 60,000) | a convention, not a measurement: no calibration stack calls an external service |
 
 - **Every process with a CPU limit gets a `cpu` component** (`limit` in vCPUs, `cpu_ms` from the row for its
   runtime and operation, evidence citing the limit line). `check_artifacts.py` fails a model when `scan_repo.py`
@@ -80,17 +80,24 @@ checks of them.
 - **A thread or worker holds for the whole request.** Each row's hold is the whole request's time in its
   calibration stack, for that one operation only. A web thread, worker or job slot is held for everything its
   request does: add the time of each operation the request runs (queries, renders, CPU), and each external call
-  at up to its configured timeout (`scan_repo.py --kind timeout` lists the timeouts). Never take one row as the
+  at up to its effective timeout (`scan_repo.py --kind outbound` lists the calls and their timeouts). Never take one row as the
   hold of a request that does more, or a row for another operation: a request that runs many queries or calls
   another service holds far longer than the 4 ms of the Rails row.
 - **A limit read from an environment default** (`ENV.fetch('WEB_CONCURRENCY') { 2 }`, `os.getenv("WORKERS",
   "4")`, `${POOL:-10}`) is what the code falls back to, not what the deployment runs. Cite the line where the
   deployment sets the variable when the repository has one. Otherwise `check_artifacts.py` accepts only
   `measure first` for that first failure, with a Check first that reads the deployed value.
-- **A template render or an external HTTP call** has no row: the calibration recorded neither. Give it a range
-  from the code and name its measurement. An external call holds its thread and connection for at most its
-  configured timeout (cite it as the high end); its low end needs the provider's measured latency. A render costs
-  at least the CPU of the runtime's row above, on top of it.
+- **An awaited external HTTP call** holds its thread, instance slot and any connection until it returns, for up
+  to its effective timeout: the call's own timeout, or else the timeout of the function or request it runs in.
+  `scan_repo.py --kind outbound` lists each call (`fetch`, `axios`, `requests`, `httpx`, `Net::HTTP`, Go's
+  `http.Client`) with that timeout and the line that sets it. The table's row for it is a convention, not a
+  measurement: a 100 ms low end, the timeout as the high end, and their geometric middle as the value. Mark the
+  hold `assumed`, cite the call and the timeout line in the component's evidence, and name the provider's measured
+  latency as `verify_with`. `check_artifacts.py` fails a `concurrency` component whose evidence cites the call (or
+  a call of the function it sits in) when its `hold_ms` high end is below that timeout. Setting a shorter timeout
+  on the call is how the code lowers the high end.
+- **A template render** has no row: the calibration recorded none. Give it a range from the code and name its
+  measurement. A render costs at least the CPU of the runtime's row above, on top of it.
 
 ## Platform and API defaults
 

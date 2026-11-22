@@ -300,3 +300,73 @@ class BootstrapTests(unittest.TestCase):
         code, _, err = support.run_main(scan_repo.main, [str(self.repo), "--bootstrap"])
         self.assertEqual(code, 2)
         self.assertIn("--bootstrap needs --out", err)
+
+
+OUTBOUND_FILES = {
+    "web/sms.js": "async function send(to) {\n"
+                  "  await fetch(url, { method: 'POST', signal: AbortSignal.timeout(5000) });\n"
+                  "  fetch(audit);\n"  # not awaited: the request does not wait for it
+                  "}\n",
+    "web/orders.ts": "export const charge = async (id) => {\n"
+                     "  return axios.post(`/charge/${id}`, body, {\n"
+                     "    timeout: 3000,\n"
+                     "  });\n"
+                     "};\n",
+    "app/client.py": "import requests, httpx\n"
+                     "def lookup(key):\n"
+                     "    return requests.get(URL, params={'k': key}, timeout=(3, 10))\n"
+                     "CLIENT = httpx.Client(timeout=7)\n",
+    "app/report.py": "REQUEST_TIMEOUT = 30\n"
+                     "def fetch_report():\n"
+                     "    return requests.post(URL)\n",
+    "lib/rates.rb": "def rates\n"
+                    "  Net::HTTP.start(host, 443, use_ssl: true, read_timeout: 15) { |http| http.get(path) }\n"
+                    "  ENV.fetch('RATE_URL')\n"
+                    "end\n",
+    "svc/main.go": "func newClient() *http.Client {\n"
+                   "\treturn &http.Client{Timeout: 2 * time.Second}\n"
+                   "}\n",
+}
+
+
+class OutboundTests(unittest.TestCase):
+    def calls(self, repo):
+        return {(c["path"], c["line"]): c for c in scan_repo.outbound_calls(repo)}
+
+    def test_awaited_calls_are_found_with_their_own_timeout(self):
+        calls = self.calls(make_repo(self, OUTBOUND_FILES))
+        want = {("web/sms.js", 2): ("fetch", "send", 5000), ("web/orders.ts", 2): ("axios", "charge", 3000),
+                ("app/client.py", 3): ("requests", "lookup", 10_000), ("app/client.py", 4): ("httpx", None, 7000),
+                ("lib/rates.rb", 2): ("Net::HTTP", "rates", 15_000),
+                ("svc/main.go", 2): ("http.Client", "newClient", 2000)}
+        for place, (client, function, ms) in want.items():
+            with self.subTest(place=place):
+                call = calls[place]
+                self.assertEqual((call["client"], call["function"], call["timeout"]["ms"], call["timeout"]["source"]),
+                                 (client, function, ms, "own"))
+        self.assertNotIn(("web/sms.js", 3), calls)  # fire-and-forget fetch
+        self.assertNotIn(("lib/rates.rb", 3), calls)  # ENV.fetch reads a variable
+        self.assertEqual(calls[("web/orders.ts", 2)]["timeout"]["cite"], "web/orders.ts:2-4")
+
+    def test_a_call_without_a_timeout_takes_the_request_timeout_around_it(self):
+        call = self.calls(make_repo(self, OUTBOUND_FILES))[("app/report.py", 3)]
+        self.assertEqual(call["timeout"], {"ms": 30_000, "source": "enclosing", "cite": "app/report.py:1",
+                                           "quote": "REQUEST_TIMEOUT = 30"})
+
+    def test_the_firebase_sms_call_is_bounded_by_the_function_timeout(self):
+        calls = scan_repo.outbound_calls(support.FIXTURES / "firebase_functions" / "repo")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual({k: calls[0][k] for k in ("path", "line", "client", "function")},
+                         {"path": "functions/index.js", "line": 21, "client": "fetch", "function": "sendSms"})
+        self.assertEqual(calls[0]["timeout"], {
+            "ms": 60_000, "source": "enclosing", "cite": "functions/index.js:10",
+            "quote": "{ maxInstances: 10, concurrency: 80, timeoutSeconds: 60 },"})
+
+    def test_kind_outbound_lists_only_the_calls_and_brief_prints_them(self):
+        repo = support.FIXTURES / "firebase_functions" / "repo"
+        code, out, _ = support.run_main(scan_repo.main, [str(repo), "--kind", "outbound"])
+        result = json.loads(out)
+        self.assertEqual((code, result["candidates"], len(result["outbound_calls"])), (0, [], 1))
+        code, out, _ = support.run_main(scan_repo.main, [str(repo), "--brief"])
+        self.assertIn("functions/index.js:21 outbound fetch in sendSms, timeout 60000 ms (enclosing, "
+                      "functions/index.js:10) | await fetch(", out)

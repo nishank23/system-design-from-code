@@ -12,8 +12,12 @@ import capacity_calc
 # differ, making the break point conditional, when an assumed input carries a range. Firebase: 20 messages/s over an assumed 10% to 50% of orders
 # asking for a text (functions/index.js:13-15 sends one when notify is set), so 200 rps down to 40 rps.
 WANT = {
+    # The instance slots wait for the SMS fetch up to the 60 s function timeout: 800 slots / 60 s is 13.33 rps, so
+    # at the high end of the hold they can fail before the SMS rate limit.
     "firebase_functions": {"first": "sms provider rate limit", "break_load": 40, "multiplier": 8,
-                           "range": (40, 200), "stop": "target_ready", "steps": 1, "delta": 25},
+                           "range": (40, 200), "stop": "target_ready", "steps": 1, "delta": 25,
+                           "possible": {"sms provider rate limit": (40, 40, 200),
+                                        "function concurrent requests": (800 / 60, 800 / 2.4, 8000)}},
     "docker_postgres": {"first": "app DB connection pool", "break_load": 1000, "multiplier": 50,
                         "stop": "steps_exhausted", "steps": 2, "delta": 40},
     "terraform_lambda": {"first": "DynamoDB write capacity", "break_load": 25, "multiplier": 12.5, "range": (25, 25),
@@ -43,6 +47,12 @@ class PassTests(unittest.TestCase):
                 self.assertEqual(failure["status"], "modeled linear break point")
                 span = failure.get("break_load_range")
                 self.assertEqual((span["low"], span["high"]) if span else None, want.get("range"))
+                if "possible" in want:
+                    possible = {p["component"]: p["break_load"] for p in failure["possible_first_failures"]}
+                    self.assertEqual(set(possible), set(want["possible"]))
+                    for name, ends in want["possible"].items():
+                        for got, expected in zip((possible[name][k] for k in ("low", "value", "high")), ends):
+                            self.assertAlmostEqual(got, expected)
 
     def test_fixture_plan_makes_every_scenario_ready(self):
         for name, want in WANT.items():
@@ -981,7 +991,8 @@ class UsersTests(unittest.TestCase):
         self.assertAlmostEqual(failure["break_users"], 172_800)  # 21,600 x 8
         for s in result["scenarios"]:
             self.assertAlmostEqual(component(s, "sms provider rate limit")["break_users"], 172_800)
-            self.assertAlmostEqual(component(s, "function concurrent requests")["break_users"], 21600 * 800)
+            # 800 instance slots held 2.4 s each: 333 rps, 66.7x the 5 rps baseline.
+            self.assertAlmostEqual(component(s, "function concurrent requests")["break_users"], 21600 * 800 / 12)
 
     def test_break_users_for_storage_cache_and_curve(self):
         model = self.model(baseline={"data_gb": 10})

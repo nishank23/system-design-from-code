@@ -220,6 +220,9 @@ class HoldoutExecutor:
         out = Path(cwd) / "out"
         (out / "model.json").write_text(json.dumps(model))
         (out / "capacity.json").write_text(json.dumps(capacity_calc.analyze(model)))
+        card = ({"decision": "add capacity", "change": {"description": "a second api container with 1 vCPU"}}
+                if skilled else {"decision": "keep", "change": None})
+        (out / "decision.json").write_text(json.dumps({"cards": [card]}))
         (out / "decision.md").write_text(
             "## Decision: add capacity\n- **Why:** CPU\n- **Change:** a second api container with 1 vCPU\n" if skilled else
             "## Decision: keep\n- **Why:** fine\n- **Change:** none\n")
@@ -360,13 +363,14 @@ class WorkloadMixDraftTests(unittest.TestCase):
                 draft = check_artifacts.card_draft(model, result, repo=repo)
                 self.assertTrue(draft.startswith("## Decision: change the code\n"), draft)
                 self.assertIn("GET /reports/sales holds 91% of its demand.", draft)
-                card = draft.replace(
-                    "<fill: `path:line` of the code behind GET /reports/sales and what the change does to its demand>",
-                    "`src/server.js:13` read the sales report from a daily rollup table instead of scanning orders"
-                ).replace("<fill: one measurement, how to get it, and the result that would reverse this decision>",
-                          "pool checkout time of GET /reports/sales from ops/endpoint-metrics.json over the peak hour; "
-                          "below 60 ms the pool holds").replace(
-                    "<fill: the label and break point capacity_calc.py prints for the change written as a one-step "
-                    "plan in next.json>", "database connection limit at 1678 rps")
-                failures, _ = check_artifacts.check_card(repo, repo / ".scale-plan", model, card, [result], False)
+                document = check_artifacts.card_document(model, result, repo=repo)
+                card = document["cards"][0]
+                card["change"].update(path="src/server.js:13",
+                                      description="read the sales report from a daily rollup table instead of scanning orders")
+                card["check_first"].update(what="pool checkout time of GET /reports/sales", source="ops/endpoint-metrics.json",
+                                           window="the peak hour", method="live", outcome="the pool holds",
+                                           threshold={"operator": "below", "value": 60, "unit": "ms"})
+                card["next_limit"] = {"status": "known", "component": "postgres max_connections",
+                                      "label": "database connection limit", "break_point": "1678 rps", "shortfall": False}
+                failures, _ = check_artifacts.check_card(repo, repo / ".scale-plan", model, document, [result], False)
                 self.assertEqual(failures, [])

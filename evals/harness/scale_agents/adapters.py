@@ -490,7 +490,10 @@ def _configured_model(adapter: str) -> tuple[str | None, str | None, list[str]]:
             continue
         try:
             if adapter == "codex":
-                import tomllib
+                try:
+                    import tomllib
+                except ModuleNotFoundError:  # Python 3.9/3.10
+                    import tomli as tomllib
                 data = tomllib.loads(path.read_text())
                 profile = data.get("profile")
                 active = _dict(_dict(data.get("profiles")).get(profile)) if profile else {}

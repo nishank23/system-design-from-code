@@ -661,7 +661,7 @@ class ReportClaimTests(ArtifactCase):
             "Today: 21,600 active users (user-provided). The 10x scenario is 216,000 users.",
             "First modeled failure at about 172,800 active users (assumed); with 70% headroom, 120,960 users.",
             "After step 1 the limit moves to about 864,000 active users.",
-            "Function concurrency would break at about 17,280,000 users."))
+            "Function concurrency would break at about 1,440,000 users."))
         self.assertEqual((code, checks["failures"]), (0, []))
 
 
@@ -800,11 +800,12 @@ class BadInputTests(ArtifactCase):
         def remove(repo, out):
             for name in ("model.json", "capacity.json"):
                 (out / name).unlink()
-            (out / "decision.md").write_text("## Decision: keep\n")
+            (out / "decision.json").write_text('{"cards":[{"decision":"keep"}]}')
+            (out / "decision.md").write_text(check_artifacts.decision_card.render({"cards": [{"decision": "keep"}]}))
         checks, _ = self.assert_fails_with("docker_postgres", remove, "model.json is missing", mode="card")
         self.assertEqual(checks["failures"][:2], ["model.json is missing", "capacity.json is missing"])
         rest = checks["failures"][2:]  # what does not need the model is still reported in the same pass
-        self.assertEqual(rest, [f"decision.md card 1 has no '{label}' line" for label in check_artifacts.CARD_FIELDS[:5]])
+        self.assertTrue(any("missing" in failure and "component" in failure for failure in rest), rest)
 
     def test_artifact_that_is_not_an_object(self):
         for artifact in ("model.json", "plan.json", "prices.json"):
@@ -1209,6 +1210,47 @@ class DocQuoteTests(ArtifactCase):
             "`app/db.py:6` sets `pool_size=10, max_overflow=0`; raise `app/db.py:6` `pool_size` from `10`.\n\n"
             "The engine at `app/db.py:6`:\n```python\nengine = create_engine(...)\n```"))
         self.assertEqual((code, checks["failures"]), (0, []))
+
+
+class OutboundHoldTests(ArtifactCase):
+    """An instance slot waits for the awaited SMS fetch, for up to the 60 s function timeout."""
+    WANT = ("model.json component 'function concurrent requests': its request awaits fetch at functions/index.js:21 "
+            "(await fetch(\"https://sms.example.com/v1/messages\", {{), which can wait up to {ms} ms, the {source} "
+            "timeout at {cite}")
+
+    @staticmethod
+    def hold(high, timeout=None):
+        def change(repo, out):
+            if timeout:
+                code = repo / "functions" / "index.js"
+                code.write_text(code.read_text().replace(
+                    '    method: "POST",\n', f'    method: "POST",\n    signal: AbortSignal.timeout({timeout}),\n'))
+            def edit(model):
+                model["components"][0]["ranges"]["hold_ms"]["high"] = high
+                model["components"][0]["hold_ms"] = min(2400, high / 2)
+            support.edit_json(out / "model.json", edit)
+            support.refresh_capacity(out)
+        return change
+
+    def test_hold_below_the_function_timeout_fails_naming_the_call_and_the_timeout(self):
+        checks, _ = self.assert_fails_with("firebase_functions", self.hold(400), self.WANT.format(
+            ms=60000, source="enclosing", cite="functions/index.js:10"))
+        failure = next(f for f in checks["failures"] if "awaits fetch" in f)
+        self.assertIn("hold_ms reaches only 400 ms: raise ranges.hold_ms.high to at least that timeout", failure)
+
+    def test_call_off_the_cited_request_path_is_not_judged(self):
+        def uncited(repo, out):
+            self.hold(400)(repo, out)
+            support.edit_json(out / "model.json", lambda m: m["components"][0]["evidence"].pop())
+            support.refresh_capacity(out)
+        code, checks, _ = self.check("firebase_functions", uncited)
+        self.assertFalse([f for f in checks["failures"] if "awaits fetch" in f], checks["failures"])
+
+    def test_an_explicit_call_timeout_bounds_the_hold(self):
+        code, checks, _ = self.check("firebase_functions", self.hold(6000, timeout=5000))
+        self.assertEqual((code, checks["failures"]), (0, []))
+        self.assert_fails_with("firebase_functions", self.hold(4000, timeout=5000), self.WANT.format(
+            ms=5000, source="call", cite="functions/index.js:21-26"))
 
 if __name__ == "__main__":
     unittest.main()

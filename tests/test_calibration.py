@@ -500,7 +500,10 @@ class DefaultRangeTests(unittest.TestCase):
         self.assertEqual(rows[(RAILS, "ORM write (create a row, enqueue a job, render JSON)")]["hold_ms"][1],
                          steady["rails_sidekiq"]["logged_times"]["web"]["p95_ms"])
         self.assertEqual(rows[("any", "template render")], {"cpu_ms": None, "hold_ms": None})
-        self.assertEqual(rows[("any", "HTTP call to an external service")], {"cpu_ms": None, "hold_ms": None})
+        # An external call's hold is a convention in terms of its timeout, not a recording: no fixed numbers.
+        self.assertEqual(rows[("any", "awaited HTTP call to an external service")], {"cpu_ms": None, "hold_ms": None})
+        row = next(line for line in LIMITS_MD.read_text().splitlines() if "awaited HTTP call" in line)
+        self.assertIn("a convention, not a measurement", row)
 
     def test_locked_predictions_are_unchanged(self):
         hashes = summary.locked_hashes()

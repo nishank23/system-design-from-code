@@ -41,31 +41,43 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
 
    - Use `baseline.status: measured` only when the cited evidence identifies the observed peak value, unit, workload and time window. The checker replays supported exports. A saved JSON peak summary can serve directly as `source` when it identifies the workload, request rate and dated window. For another source, cite lines in a saved log or dashboard result with `source: path:start-end`. Set `observation.workload`, `window_start`, `window_end` and `quote` from those lines, for example `items-api 2026-10-01 to 2026-10-02 observed peak 20 rps`. A Dockerfile can establish a worker count. A dashboard URL alone cannot establish a peak. Use `user-provided` for a peak the user reports, and name the user as the source. Other statuses are `documented`, `assumed` and `unknown`.
    - `type`: `concurrency` (pools, threads, workers: `per_request`, `hold_ms`), `throughput` (rate limits: `per_request` per unit of load), `cpu` (`limit` in vCPUs, `cpu_ms` CPU time per request, never wall time, with `cpu_source` when measured; every process with a CPU limit gets one, citing the limit line, and the checker fails a CPU limit no `cpu` component cites), `memory` or `storage`.
-   - `basis` of the inputs: `measured` (no `ranges`), or `assumed`/`theoretical` with `ranges`: a low and high for each guessed `hold_ms`, `cpu_ms`, `per_request` or `hit_ratio`; equal ends only for a count read from the code. A component that is not measured names its `verify_with` measurement. Take an unmeasured `cpu_ms` or `hold_ms` and its range from "Assumed CPU and hold times" in [limits.md](references/limits.md) only when nothing in the repository measures it. A thread or worker holds for its whole request: its `hold_ms` adds up every operation the request runs, and each external call at up to its timeout (`scan_repo.py --kind timeout`), never one row alone. Keep how often a branch runs apart from what it does when taken: code such as `if (req.body.notify) await sendSms(...)` fixes one message per taken branch, but the share of requests that take it is an assumed `per_request` with a range unless a cited measurement supplies it.
+   - `basis` of the inputs: `measured` (no `ranges`), or `assumed`/`theoretical` with `ranges`: a low and high for each guessed `hold_ms`, `cpu_ms`, `per_request` or `hit_ratio`; equal ends only for a count read from the code. A component that is not measured names its `verify_with` measurement. Take an unmeasured `cpu_ms` or `hold_ms` and its range from "Assumed CPU and hold times" in [limits.md](references/limits.md) only when nothing in the repository measures it. A thread or worker holds for its whole request: its `hold_ms` adds up every operation the request runs, and each awaited external call at up to its effective timeout (the `outbound` lines `scan_repo.py` prints; cite the call in the component's evidence), never one row alone. Keep how often a branch runs apart from what it does when taken: code such as `if (req.body.notify) await sendSms(...)` fixes one message per taken branch, but the share of requests that take it is an assumed `per_request` with a range unless a cited measurement supplies it.
    - `limit_basis`: `evidence` when `limit` is the product of `limit_factors` and each factor is a number in an evidence quote (a number an environment lookup falls back to, such as `ENV.fetch('WEB_CONCURRENCY') { 2 }`, is only the code's default: cite where the deployment sets the variable, or the card is `measure first`); `documented` with `source_url` and `checked` (YYYY-MM-DD); or `assumed`.
    - `evidence`: `cite` is `path:line` or `path:start-end` (at most 40 lines); `quote` is copied verbatim from those lines, at least 8 non-space characters.
    - `label`: the plain words an owner would use (letters and spaces, at most 5 words); the card names components only by label.
    - When requests hold a resource for very different times, give `endpoints` and leave `per_request` and `hold_ms` off the components they use: `"endpoints": [{"name": "GET /reports", "share": 0.3, "components": {"app db pool": {"hold_ms": 180}}}]` (`share` of `baseline.load`, total at most 1; `cpu_ms` for a cpu component).
-3. `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --format json --emit-card <out>/decision.draft.md > <out>/capacity.json`. Rerun it after any model change; never edit `capacity.json`.
-4. Copy the draft to `<out>/decision.md`. The card names the component with the highest utilization in `capacity.json` at the requested `target`, including when traffic and data grow independently. Keep its decision, Why and Cost. A concrete capacity proposal in `next.json` or the first plan step can also supply the remaining fields. Replace only the `<fill: ...>` fields:
-   - **Change:** `change a setting`: `path:line`, `setting`, old value, new value, each in backticks. `add capacity`: the exact resource. `change the code`: the `path:line` of the code and what changes there.
-   - **Check first:** give the live measurement, its source or instrumentation, observation window and threshold. For unknown traffic, keep the modeled limit at the target in **Why** and today's measurement threshold in **Check first**. With a 25 rps limit and 10× traffic growth, a peak of 2.5 rps today reaches that limit at the target.
-   - **Next limit after this:** write the change as a one-step plan in `<out>/next.json` (`{"steps": [{"step": 1, "title": "...", "changes": {"<component name>": {"limit": 100}}, "monthly_cost_delta": null, "cost_status": "unknown"}]}`), run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`, and copy the label and break point of its new first failure. If that still fails at the target, add "not enough for the target".
-   - **Cost:** for a billed setting, record its current and proposed billed counts in the component's `provided_by` (`existing_count`, `count`, `units_per_host`). Link its `price_ref` to the applicable verified rate in the step's `price_refs`. At a flat monthly rate, moving from 25 to 100 units at USD 0.50 costs an extra USD 37.50 per month. The checker compares the declared `monthly_cost_delta` with the calculated amount. Use `unknown` when the quantities or rate lack evidence. A verified zero rate or a setting that fits on already-paid hosts can establish zero. Rerun `--emit-card` after recording the evidence in `next.json` or step 1 of `plan.json`.
-5. If an earlier run sits next to `<out>`, run `python3 "<skill>/scripts/compare_runs.py" <out>` and add its "Since last run:" line as a 7th line.
+3. `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --format json --emit-card <out>/decision.draft.json > <out>/capacity.json`. Rerun it after any model change; never edit `capacity.json`.
+4. Copy `<out>/decision.draft.json` to `<out>/decision.json`. Edit the fields in its `cards` array. Keep the calculated decision, component name, label, break point, evidence and cost.
+   - For a setting change, fill in `change.path` (path:line), `setting`, `old` and `new`. A code change gives its path and description. A capacity change describes the resource and gives the resulting numeric limit when a plan supplies one. Use null for no change.
+   - Complete `check_first.what`, `source`, `window`, and the threshold's `operator`, numeric `value` and `unit`. Give the outcome that reverses the decision. Preserve the calculated input and direction. Record any needed instrumentation and deployed environment variables in their fields. For unknown traffic, a 25 rps break point at 10× growth means today's peak threshold is 2.5 rps.
+   - Model a proposed change in `<out>/next.json`. Run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`. Set `next_limit` to the resulting component name, label and break point, with `shortfall: true` if the target still fails. Its status is `known`, `none` or `unknown`.
+   - A known monthly cost needs verified billing evidence. Record billed quantities and the applicable price in the step, then regenerate the draft to refresh the calculated cost. Keep an unknown amount null.
+5. When an earlier run exists, copy the comparison from `python3 "<skill>/scripts/compare_runs.py" <out>` into the first card's `since_last_run` field (the draft normally includes it). Render the completed JSON with `python3 "<skill>/scripts/decision_card.py" <out>/decision.json`. This writes `decision.md`; regenerate it after each JSON edit.
 6. `python3 "<skill>/scripts/check_artifacts.py" --repo <target> --out <out> --mode card`. It reports every failure in one pass, each saying what to change: fix them all, then run it once more.
 
 Choose `measure first` whenever today's load is assumed or unknown. Also measure first when an assumed range changes the first failure, target readiness or fix (`capacity.json` `robustness`), when an unmeasured first failure's low end is at or below today's load, or when its limit comes from an environment variable's fallback. Choose `keep` when every component stays under the warn level at the target, including the low end of every range. Otherwise choose `change the code` when one endpoint holds at least half the failing component's demand, or `change a setting` or `add capacity` as applicable.
 
-If `--emit-card` prints `error: no card draft`, write the card by hand, at most 150 words; an `assumed` limit cites no file and says "assumed", a `documented` one gives its `source_url`:
+If `--emit-card` reports `error: no card draft`, first fix missing model inputs such as the target. If a manual decision is needed, write `decision.json` in the same shape, then render and check it as above. Example for the Docker/Postgres fixture:
 
-```markdown
-## Decision: <keep | change a setting | add capacity | change the code | measure first>
-- **Why:** <label> breaks first at <break point as capacity_calc.py prints it>; the target is <target load>. `<path:line>` sets `<quoted text>`.
-- **Change:** `<path:line>` `<setting>` from `<old value>` to `<new value>` (for keep: none)
-- **Cost:** <verified monthly delta | unknown>
-- **Check first:** <one measurement the running system already gives, and how to read it>. <Above or below a number> means <the decision reverses>.
-- **Next limit after this:** <label> at <break point>
+```json
+{
+  "cards": [{
+    "decision": "change a setting", "component": "app DB connection pool",
+    "label": "database connection pool", "break_point": "1000 rps",
+    "conditional": false, "context": "the target is 2000 rps.",
+    "evidence": {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"},
+    "change": {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25},
+    "cost": {"amount": null, "currency": "USD"},
+    "check_first": {"what": "active connections per worker", "source": "pool metrics",
+      "window": "the daily peak hour", "method": "live",
+      "threshold": {"operator": "above", "value": 8, "unit": "connections"},
+      "outcome": "increase the pool", "environment": []},
+    "next_limit": {"status": "known", "component": "Postgres max_connections",
+      "label": "database connection limit", "break_point": "1250 rps", "shortfall": true}
+  }]
+}
 ```
+
+Use the component's exact model name in `component` and its plain label in `label`. For an assumed limit, use `{"basis":"assumed","limit":40}` with the actual modeled value. For a documented limit, use `{"basis":"documented","url":"..."}` with its source URL. Each rendered card has a maximum of 150 words.
 
 Reply in chat with the card exactly as `decision.md` holds it, then one line: the checker status (`pass`, or `fail` with the failure count) and an offer of the full report (live prices, an ordered plan with the cost of each step, the infrastructure coverage review). No other prose.

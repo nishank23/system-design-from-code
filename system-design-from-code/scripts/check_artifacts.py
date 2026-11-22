@@ -5,15 +5,11 @@ Usage:
   check_artifacts.py --repo SOURCE_ROOT --out OUTPUT_DIR [--since ISO_TIME] [--mode full|card|quick]
 
 Reads model.json, capacity.json, plan.json, deployment.json, infra-coverage.json,
-prices.json, REPORT.md, architecture.md and decision.md from OUTPUT_DIR. Writes
-OUTPUT_DIR/checks.json ({"status", "mode", "failures", "computed"}), rewrites
-infra-coverage.json "status" with the computed coverage status, and prints one line per failure.
---mode card is the default run, which ends in a decision card: model.json, capacity.json and
-decision.md are required, and every other artifact is checked only when present. Each card in
-decision.md is checked against the calculator and the source: its decision type, the break point
-it states, its quoted citation, the old value of a setting it changes, and its length.
---mode quick is the older short-report run: model.json, capacity.json and a REPORT.md that says
-it is a quick run. In --mode full, decision.md is checked when present.
+prices.json, REPORT.md, architecture.md, decision.json and decision.md from OUTPUT_DIR.
+Writes checks.json, updates infrastructure coverage and prints each failure. Card mode requires the model,
+capacity calculation, structured cards and their rendered Markdown. Full mode checks cards when supplied.
+Quick mode checks the older short report. The checker validates the decision, evidence, change, measurement
+and next limit directly from JSON and checks that the rendered text matches decision.md.
 When OUTPUT_DIR has a run.json with a UTC start and end per stage, checks.json reports
 each stage's duration under computed.timings.
 OUTPUT_DIR is one run directory (.scale-plan/<UTC timestamp>/). Given a folder that holds
@@ -34,6 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
 import check_prices  # noqa: E402
 import compare_runs  # noqa: E402
+import decision_card  # noqa: E402
+from decision_card import monthly_amount
 import ingest_metrics  # noqa: E402
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".next",
@@ -63,7 +61,7 @@ RUNTIME_NAME = re.compile(r"gunicorn(?:[._-]?conf(?:ig)?)?\.py|gunicorn\.conf|uw
 # Committed samples of an environment file hold settings, not secrets; every other .env* file is never read.
 ENV_SAMPLE = re.compile(r"\.env.*\.(?:sample|example)")
 ARTIFACTS = ("model.json", "capacity.json", "plan.json", "deployment.json", "infra-coverage.json",
-             "prices.json", "REPORT.md", "architecture.md", "decision.md")
+             "prices.json", "REPORT.md", "architecture.md", "decision.json", "decision.md")
 RUN_NAME = re.compile(r"\d{8}T\d{6}Z")  # a run directory named by its UTC start time, as in 20261115T074400Z
 RUNTIME_SETTING = re.compile(r"timeoutSeconds|maxInstances|minInstances|new\s+(?:cdk\.)?Stack|aws_cdk|"
                              r"pulumi\.|max_connections|pool_size|connectionLimit")
@@ -88,30 +86,13 @@ DECISIONS = ("keep", "change a setting", "add capacity", "change the code", "mea
 CHANGES = ("change a setting", "add capacity", "change the code")
 # An endpoint with at least this share of a component's demand drives it: the card names it.
 DRIVER_SHARE = capacity_calc.DRIVER_SHARE
-# How a card says its change alone does not reach the target.
-SHORTFALL = re.compile(r"not enough|insufficient|short of the target|(?:below|under) the target|"
-                       r"does(?: not|n't) reach|still (?:fails|breaks)|misses the target", re.I)
-CARD_FIELDS = ("Why", "Change", "Cost", "Check first", "Next limit after this", "Since last run")
 MAX_CARD_WORDS = 150
 MAX_CARDS = 3
-CARD_HEADING = re.compile(r"^\s*#{1,6}\s*\**\s*Decision\s*\**\s*:\s*\**\s*(.*?)[\s*.]*$", re.I)
-CARD_FIELD = re.compile(r"^\s*(?:[-*]\s+)?\**\s*(" + "|".join(CARD_FIELDS) + r")\s*\**\s*:\s*\**\s*(.*)$", re.I)
-CODE_SPAN = re.compile(r"(`+)(.+?)\1")
-NOTHING = re.compile(r"^\W*(?:none|no change|nothing|n/a)\b", re.I)
 BREAK_UNIT = {"concurrency": "arrivals/s", "memory": "arrivals/s", "storage": "GB", "cpu": "arrivals/s"}  # others: the load unit
 # A card names a component by its "label" in model.json: plain words an owner would use.
 LABEL = re.compile(r"[A-Za-z]+(?:[ '-][A-Za-z]+){0,4}")
 # With baseline.users a card counts people; a rate is the model's unit, not the owner's.
 RATE = re.compile(r"\d[\d,.]*\s*(?:rps|qps|req(?:uest)?s?\s*(?:/|per)\s*s(?:ec(?:ond)?)?|arrivals\s*/\s*s)\b", re.I)
-LOAD_TEST = re.compile(r"load[- ]?test|stress[- ]?test|benchmark|\b(?:k6|locust|jmeter|wrk|vegeta|artillery)\b", re.I)
-# A measure-first card's Check first: the window it watches, where the number is read, or what to instrument.
-WINDOW = re.compile(r"\b\d+\s*(?:s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|days?|weeks?)\b|\b(?:daily|weekly|hourly)\b|"
-                    r"\bper (?:day|week|hour)\b|\bpeak (?:minute|hour|day|week)s?\b|\bover (?:a|one|the|each) "
-                    r"(?:minute|hour|day|week|peak|release)", re.I)
-INSTRUMENT = re.compile(r"\binstrument|\badd (?:a |an )?(?:timer|metric|histogram|counter|gauge|span|log(?: line)?)\b|"
-                        r"\blog (?:the|each|every)\b|\bemit\b|\brecord (?:the|each|every)\b", re.I)
-SOURCE = re.compile(r"\bfrom\b|\bvia\b|\bin (?:the )?[\w./`-]+|\bdashboard\b|\bquery\b|\bpg_stat\w*|\bcpu\.stat\b|"
-                    r"\blogs?\b|\bmetrics?\b|\bconsole\b", re.I)
 # Application telemetry a card may name, and the code that would send to it.
 APP_TELEMETRY = re.compile(r"\b(prometheus|grafana|datadog|new ?relic|opentelemetry|otel|statsd|honeycomb|sentry|"
                            r"apm|cloudwatch metrics?|application insights)\b", re.I)
@@ -121,18 +102,6 @@ TELEMETRY_CODE = re.compile(r"prometheus_client|prom-client|prometheus|opentelem
 METRICS_PATH = re.compile(r"metric|telemetry|\bapm\b|trace|prometheus|grafana|datadog", re.I)
 CODE_SUFFIXES = {".py", ".rb", ".js", ".ts", ".mjs", ".cjs", ".go", ".java", ".kt", ".cs", ".php", ".ex", ".exs",
                  ".rs"}
-# Words a Check first uses for the input that decides it.
-METRIC_WORDS = {"hold_ms": (r"hold|checkout|check-out|wait|duration|time|latenc", "how long a request holds it"),
-                "cpu_ms": (r"\bcpu\b", "CPU seconds per request"),
-                "background_cpu_ms": (r"\bcpu\b", "CPU seconds of the background work per request"),
-                "background_vcpu": (r"\bcpu\b", "the background CPU draw"),
-                "per_request": (r"per request|calls?|quer(?:y|ies)|requests?|rate|uses", "uses per request"),
-                "per_request_mb": (r"memory|\bmb\b|rss|heap", "memory per request"),
-                "hit_ratio": (r"\bhit", "the cache hit ratio")}
-# decision.draft.md marks what the agent still has to write; a card that keeps one is unfinished.
-PLACEHOLDER = re.compile(r"<fill\b[^>]*>", re.I)
-THRESHOLD = re.compile(r"(?:above|below|over|under|at least|at most|more than|less than|exceeds?|[<>]=?|[\u2264\u2265])"
-                       r"\D{0,20}\d", re.I)
 # Where a limit comes from: numbers in the component's evidence quotes, a documented source, or an assumption.
 LIMIT_BASES = ("evidence", "documented", "assumed")
 QUOTE_NUMBER = re.compile(r"(?<![\w.])\d+(?:[_,]\d{3})*(?:\.\d+)?")
@@ -147,6 +116,7 @@ UNIT_FACTORS = (60, 1000, 1024, 3600, 86400, 1_000_000, 1_048_576)  # unit conve
 PAID_TYPES = ("concurrency", "memory", "storage", "cpu")  # limits that hosts, nodes or volumes provide
 QUICK_RUN = re.compile(r"\bquick\s+(?:run|mode)\b", re.I)
 CITATION = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
+CODE_SPAN = re.compile(r"(`+)(.+?)\1")  # verbatim Markdown citations in architecture and report prose
 MIN_QUOTE_CHARS = 8  # non-space characters; a shorter quote matches almost any line
 MAX_CITED_LINES = 40  # a wider range cites a block, not the lines that set the value
 PROVENANCE = ("measured", "user-provided", "documented", "assumed", "unknown")
@@ -917,29 +887,6 @@ def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
     return failures
 
 
-def parse_cards(text):
-    """(cards, stray lines) of a decision.md. A card is {"decision", "fields": {label: text}, "text"}; a stray
-    line is text before the first card other than a heading."""
-    cards, stray, card, field = [], [], None, None
-    for line in text.splitlines():
-        heading = CARD_HEADING.match(line)
-        if heading:
-            card, field = {"decision": squash(heading.group(1)).lower(), "fields": {}, "text": line}, None
-            cards.append(card)
-        elif card is None:
-            if line.strip() and not line.lstrip().startswith("#"):
-                stray.append(line.strip())
-        elif not re.fullmatch(r"\s*[-*_]{3,}\s*", line):  # a rule between cards is not part of either
-            card["text"] += "\n" + line
-            match = CARD_FIELD.match(line)
-            if match:
-                field = next(f for f in CARD_FIELDS if f.lower() == match.group(1).lower())
-                card["fields"][field] = match.group(2).strip()
-            elif field and line.strip():
-                card["fields"][field] += " " + line.strip()
-    return cards, stray
-
-
 def target_rows(model, end=None):
     """Component rows at model.json's target, by name; None without a target. With end "low" or "high", every
     ranged input is at the value that breaks earliest or latest."""
@@ -1002,24 +949,41 @@ def conditional_points(limit):
     return point, threshold
 
 
+def unfinished_measurement():
+    return {"what": None, "source": None, "window": None, "threshold": None, "input": None,
+            "instrument": None, "method": "live", "environment": [], "outcome": None}
+
+
 def traffic_check(limit, component):
     unit = limit["unit"]
+    check = unfinished_measurement()
+    check.update(input="baseline.load", window="7 days")
     if unit == "GB":
-        read = "Read stored GB from database metrics and peak traffic from access logs over the daily peak hour."
+        check.update(what="Read stored GB and peak traffic", source="database metrics and access logs",
+                     window="the daily peak hour", input="baseline.data_gb")
     elif unit == "active users":
-        read = "Count distinct active users per day in the application logs over 7 days."
+        check.update(what="Count distinct active users per day", source="the application logs", input="active_users")
     elif unit == "arrivals/s":
-        read = "Count arrivals per second in the job logs over the daily peak hour."
+        check.update(what="Count arrivals per second", source="the job logs", window="the daily peak hour")
     elif unit.lower() in capacity_calc.SECOND_UNITS:
         metric = ("request count and duration per route" if component["type"] in capacity_calc.ARRIVAL_TYPES
                   else "a request counter")
-        read = f"Measure peak requests per second from 7 days of access logs. If needed, instrument {metric}."
+        check.update(what="Measure peak requests per second", source="access logs", instrument=metric)
     else:
-        read = f"Measure today's peak in {unit} from workload logs over 7 days."
-    _, threshold = conditional_points(limit)
-    if threshold is None:
-        return read + " Rerun the target with that baseline."
-    return f"{read} Today's threshold is {threshold}. At or above it, the target can reach the modeled limit."
+        check.update(what=f"Measure today's peak in {unit}", source="workload logs")
+    if component["type"] == "cpu" and component.get("basis") != "measured":
+        check.update(what=check["what"] + " and CPU seconds per request", input="cpu_ms")
+    if limit["today"] is None:
+        check["outcome"] = "Rerun the target with that baseline"
+    else:
+        check.update(threshold={"operator": "at least", "value": limit["today"], "unit": unit},
+                     outcome="the target can reach the modeled limit")
+    return check
+
+
+def next_limit(status=None, component=None, point=None, shortfall=False):
+    return {"status": status, "component": component["name"] if component else None,
+            "label": component["label"] if component else None, "break_point": point, "shortfall": shortfall}
 
 
 def proposed_capacity_fields(model, step, component, target):
@@ -1039,42 +1003,14 @@ def proposed_capacity_fields(model, step, component, target):
     except (ValueError, KeyError, TypeError):
         return None
     failed = [row for row in rows.values() if row["status"] == "fail"]
-    after = "none at this target after the proposed change"
+    after = next_limit("none")
     if failed:
         next_row = max(failed, key=lambda row: row["utilization"])
         following = next(c for c in revised if c["name"] == next_row["name"])
         point, _ = conditional_points(capacity_calc.conditional_limit(following, model["baseline"], target))
-        after = f"{following.get('label') or following['name']} at {point}, not enough for the target"
+        after = next_limit("known", following, point, shortfall=True)
     check = traffic_check(capacity_calc.conditional_limit(component, model["baseline"], target), component)
-    if component["type"] == "cpu" and component.get("basis") != "measured":
-        check += " Measure CPU seconds per request at peak."
-    return title, check, after
-
-
-def mentioned(text, components):
-    """(the first modelled component a card line names, problem with how it names it). A card uses a
-    component's plain label; the name model.json gives it is for the model."""
-    flat, hits = squash(text), []
-    for name, component in components.items():
-        for by_name, words in ((False, component.get("label")), (True, name)):
-            match = isinstance(words, str) and words.strip() and \
-                re.search(rf"(?<!\w){re.escape(squash(words))}(?!\w)", flat, re.I)
-            if match:
-                hits.append((match.start(), by_name, name))
-    if not hits:
-        return None, None
-    _, by_name, name = min(hits)
-    label = components[name].get("label")
-    if not by_name:
-        return name, None
-    if isinstance(label, str) and label.strip():
-        return name, f"names '{name}' as model.json's name; use its label '{label}'"
-    return name, f"model.json component '{name}' has no label; a card names a component by a plain label"
-
-
-def people(text):
-    """Text reduced for comparing a break point in active users: spaces, case and digit grouping aside."""
-    return re.sub(r"(?<=\d),(?=\d)", "", squash(text)).lower()
+    return {"description": title, "limit": change["limit"]}, check, after
 
 
 def first_step(plan):
@@ -1173,13 +1109,7 @@ def setting_delta(plan, component, verified):
     return delta if number(delta) else None
 
 
-def monthly_amount(delta, currency):
-    """Show cents, retaining sub-cent precision when a nonzero bill would otherwise read as zero."""
-    places = max(2, -math.floor(math.log10(abs(delta)))) if delta else 2
-    return f"{currency} {delta:,.{places}f}"
-
-
-def plan_match(at, subject, component, decision, fields, plan, verified=None, filename="plan.json"):
+def plan_match(at, subject, component, decision, card, plan, verified=None, filename="plan.json"):
     """Card against the step that establishes its component, new limit and monthly cost."""
     step = first_step(plan)
     if step is None or decision not in CHANGES:
@@ -1190,26 +1120,21 @@ def plan_match(at, subject, component, decision, fields, plan, verified=None, fi
         return [f"{at} is about '{subject}' but {filename} step 1 changes "
                 + (", ".join(f"'{name}'" for name in touched) or "no component")
                 + "; the card and the plan must make the same first change"]
-    failures, change = [], fields.get("Change", "")
+    failures = []
+    change = card.get("change") or {}
     limit = (changes.get(subject) or {}).get("limit") if isinstance(changes.get(subject), dict) else None
     if number(limit):
-        spans = list(CODE_SPAN.finditer(change))
-        rest = CODE_SPAN.sub("", change, count=1) if spans and CITATION.match(spans[0][2].strip()) else change
-        given = []
-        if decision == "change a setting" and len(spans) >= 4:
-            # The four fields describe the setting. Only its resulting capacity can establish a priced limit.
-            rest = change[spans[3].end():]
+        given = change.get("limit")
+        if decision == "change a setting":
             try:
-                old, new = (float(span[2].replace(",", "")) for span in spans[2:4])
-                given.append(component["limit"] * new / old)
-                if old == component["limit"] or old in (component.get("limit_factors") or []):
-                    rest = ""  # The model establishes the conversion from the setting to the total.
-            except (ValueError, ZeroDivisionError):
+                old, new = float(change["old"]), float(change["new"])
+                if old and (old == component["limit"] or old in (component.get("limit_factors") or []) or given is None):
+                    given = component["limit"] * new / old
+            except (TypeError, KeyError, ValueError, OverflowError):
                 pass
-        given.extend(float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", rest))
-        if not any(math.isclose(limit, value, rel_tol=1e-9) for value in given):
+        if not number(given) or not math.isclose(given, limit):
             failures.append(f"{at} Change does not give the new limit {filename} step 1 sets for '{subject}': {limit:g}")
-    delta, cost = money(step, "monthly_cost_delta"), fields.get("Cost", "")
+    delta = money(step, "monthly_cost_delta")
     cur = str(plan.get("currency") or "USD").upper()
     if decision == "change a setting":
         declared = delta
@@ -1217,11 +1142,12 @@ def plan_match(at, subject, component, decision, fields, plan, verified=None, fi
         if number(delta) and number(declared) and monthly_amount(declared, cur) != monthly_amount(delta, cur):
             failures.append(f"{at} {filename} step 1 declares {monthly_amount(declared, cur)} per month, "
                             f"but the billing evidence gives {monthly_amount(delta, cur)} per month")
-    amounts = [float(a.replace(",", "")) for a in re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", cost)]
-    step_cost = monthly_amount(delta, cur) if number(delta) else "unknown"
-    card_cost = monthly_amount(amounts[0], cur) if amounts and number(amounts[0]) else "unknown"
-    if cost and (card_cost != step_cost or (amounts and not number(amounts[0]))):
-        failures.append(f"{at} Cost '{cost}' is not {filename} step 1's monthly cost: {step_cost}")
+    cost = card.get("cost") or {}
+    amount = cost.get("amount")
+    required = monthly_amount(delta, cur) if number(delta) else "unknown"
+    actual = monthly_amount(amount, str(cost.get("currency"))) if number(amount) else "unknown"
+    if actual != required:
+        failures.append(f"{at} Cost '{actual}' is not {filename} step 1's monthly cost: {required}")
     return failures
 
 
@@ -1254,13 +1180,6 @@ def _names(names):
     """Environment variable names for a card: `A`, `A` and `B`, `A`, `B` and `C`."""
     spans = [f"`{n}`" for n in names]
     return spans[0] if len(spans) == 1 else f"{', '.join(spans[:-1])} and {spans[-1]}"
-
-
-def _code(text):
-    """text as one inline code span, with a longer fence when it holds a backtick."""
-    fence = "``" if "`" in text else "`"
-    pad = " " if fence == "``" else ""
-    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def telemetry_in(repo, out=None):
@@ -1336,53 +1255,8 @@ def flip_reason(robust, components):
     return " and ".join(what or ["the action"]) + " changes across the assumed ranges"
 
 
-def measure_first_errors(at, check, repo, out, robust, components, conditional=None):
-    """What a measure-first card's Check first is missing: a threshold, an observation window, where the metric
-    is read (or, when the repository sends no telemetry to the tool it names, what to instrument), and for the
-    first card, the input that decides it and the threshold the calculator finds for that input."""
-    if not check or PLACEHOLDER.search(check):
-        return []
-    errors = []
-    if conditional and conditional["today"] is not None:
-        _, threshold = conditional_points(conditional)
-        if not stated(check, threshold):
-            errors.append(f"{at} Check first must give today's measurement threshold of {threshold} for the "
-                          "relative target")
-    if not conditional and not THRESHOLD.search(check):
-        errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number and "
-                      "above, below, over, under, at least or at most")
-    if not WINDOW.search(check):
-        errors.append(f"{at} Check first must give the observation window (for example over the daily peak hour, "
-                      "or over 7 days)")
-    tool = APP_TELEMETRY.search(check)
-    if tool and not INSTRUMENT.search(check) and not telemetry_in(repo, out):
-        errors.append(f"{at} Check first reads '{tool.group(1)}', but the repository sends nothing there; say what to "
-                      "instrument (a timer, counter or log line around the code that decides it) and where to read it")
-    elif not SOURCE.search(check) and not INSTRUMENT.search(check):
-        errors.append(f"{at} Check first must say where to read the metric, or what to instrument when nothing "
-                      "records it")
-    d = (robust or {}).get("deciding_input")
-    if d:
-        label = (components.get(d["component"]) or {}).get("label") or d["component"]
-        words, hint = METRIC_WORDS.get(d["input"], (re.escape(d["input"]), d["input"]))
-        if not re.search(words, check, re.I):
-            errors.append(f"{at} Check first must measure what decides it: {d['input']} of '{label}' ({hint})")
-        given = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", check)]
-        given += [g / 100 for g in given] if d["input"] == "hit_ratio" else []
-        if not any(math.isclose(g, d["threshold"], rel_tol=0.1) for g in given):
-            unit = f" {d['unit']}" if d["unit"] else ""
-            errors.append(f"{at} Check first must state the threshold that flips the decision: {d['direction']} "
-                          f"{d['threshold']:.3g}{unit} of {d['input']} for '{label}'")
-    return errors
-
-
-def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
-    """decision.md for the first failure at model.json's target, as far as the calculator decides it: the
-    decision type, the Why line (label, break point as the checker wants it, where the limit comes from), the
-    Cost and, when an earlier run sits next to `out`, the Since last run line. Change (for a change or an
-    addition), Check first and Next limit after this are left as <fill: ...> placeholders, which check_card
-    fails until they are written. `result` is capacity_calc.analyze(model). Raises ValueError when there is no
-    target, no modelled first failure, or no single decision the checker would accept."""
+def card_document(model, result, out=None, plan=None, prices=None, repo=None):
+    """Draft structured decision fields from the model. Missing inputs remain null until the agent supplies them."""
     normal = json.loads(json.dumps(model))
     capacity_calc.validate_model(normal)
     rows = {end: target_rows(normal, end) for end in (None, "low", "high")}
@@ -1433,10 +1307,10 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
     split = target["load_factor"] != target["data_factor"]
     if split:
         phrase, _ = conditional_points(row["conditional_limit"])
-    elif counted and row.get("break_users") is not None:
-        phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
     elif component["type"] == "storage":
         phrase = " to ".join(options[1])
+    elif counted and row.get("break_users") is not None:
+        phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
     else:
         phrase = " to ".join(options[0] or options[1])
     goal = target["name"] if counted else capacity_calc.fmt_point(target["load"], target["load_unit"])
@@ -1446,15 +1320,14 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         goal += f" ({target['load_factor']:g}x the {base['status']} baseline of {peak}{origin})"
     if split and target["data_gb"] is not None:
         goal += f" and {capacity_calc.fmt_point(target['data_gb'], 'GB')} ({target['data_factor']:g}x data)"
-    opening = f"{label} is the first limit, at {phrase}" if decision == "keep" else f"{label} breaks first at {phrase}"
     basis = component.get("limit_basis", "evidence")
     evidence = [e for e in component.get("evidence") or [] if isinstance(e, dict) and e.get("quote")]
     if basis == "assumed":
-        source = f"Its limit of {component['limit']:g} is assumed."
+        source = {"basis": "assumed", "limit": component["limit"]}
     elif basis == "documented":
-        source = f"Its limit comes from {component.get('source_url', '')}."
+        source = {"basis": "documented", "url": component.get("source_url")}
     elif evidence:
-        source = f"{_code(evidence[0]['cite'])} sets {_code(' '.join(evidence[0]['quote'].split()))}."
+        source = {"cite": evidence[0]["cite"], "quote": evidence[0]["quote"]}
     else:
         raise ValueError(f"'{first}' has no evidence quote to cite; add one or mark its limit_basis")
     driver = top_driver(component)
@@ -1469,22 +1342,18 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
                    f"{deciding['threshold']:.3g}{unit} the action changes.")
     elif flips:
         decides = " The assumed ranges change the action."
-    if defaults:
-        source += (f" That is the code's default; the deployment's {_names(defaults)} may set another, so the limit "
-                   "is not known.")
     if guessed:
-        conditional = rows[None][first]["conditional_limit"]
+        conditional = row["conditional_limit"]
         phrase, _ = conditional_points(conditional)
         factors = f"{target['load_factor']:g}x traffic"
-        if component["type"] == "storage" or target["data_factor"] != target["load_factor"]:
+        if component["type"] == "storage" or split:
             factors += f" and {target['data_factor']:g}x data"
-        limit = phrase if phrase == "no modeled limit" else f"a modeled limit of {phrase}"
-        why = f"For the conditional {factors} target, {label} has {limit}. Today's peak traffic is unknown.{drives} {source}"
-    elif split:
-        why = (f"{label} reaches {row['utilization']:.0%} of its limit at the target of {goal}. "
-               f"Its modeled limit at that target is {phrase}.{drives}{decides} {source}")
+        context = f"Today's peak traffic is unknown. The conditional target is {factors}.{drives}"
     else:
-        why = f"{opening}; the target is {goal}.{drives}{decides} {source}"
+        context = f"the target is {goal}.{drives}{decides}"
+    if defaults:
+        context += (f" That is the code's default; the deployment's {_names(defaults)} may set another, "
+                    "so the limit is not known.")
     if decision == "change a setting" or (decision in CHANGES and step):
         cost_plan = plan
         if decision == "change a setting":
@@ -1495,73 +1364,152 @@ def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
         else:
             delta = money(step, "monthly_cost_delta")
         currency = str(cost_plan.get("currency") or "USD").upper() if isinstance(cost_plan, dict) else "USD"
-        cost = f"{monthly_amount(delta, currency)} per month" if number(delta) else "unknown"
     else:
-        cost = "unknown" if decision == "add capacity" else "USD 0.00 per month"
-    change = {"change a setting": "<fill: `path:line` `setting` from `old value` to `new value`>",
-              "add capacity": "<fill: the exact resource to add: type, size, count>",
-              "change the code": f"<fill: `path:line` of the code behind {driver[0] if driver else 'the top driver'} and "
-                                 "what the change does to its demand>"}.get(decision, "none")
-    if guessed:
-        check_hint = traffic_check(conditional, component)
-        if component["type"] == "cpu" and component.get("basis") != "measured":
-            check_hint += " Measure CPU seconds per request at peak."
-    elif deciding:
-        hint = METRIC_WORDS.get(deciding["input"], ("", deciding["input"]))[1]
-        unit = f" {deciding['unit']}" if deciding["unit"] else ""
-        owner = comps[deciding["component"]].get("label") or deciding["component"]
-        live = " from the running system, not a load test" if today else ""
-        check_hint = (f"<fill: {hint} for {owner}{live}, where to read it (or what to instrument when nothing records it), "
-                      f"over what window, and the threshold: {deciding['direction']} {deciding['threshold']:.3g}{unit} "
-                      "changes the action>")
-    else:
-        check_hint = None
+        delta, currency = (None if decision == "add capacity" else 0), "USD"
+    change = None
+    if decision == "change a setting":
+        change = {"path": None, "setting": None, "old": None, "new": None}
+    elif decision == "add capacity":
+        change = {"description": None, "limit": None}
+    elif decision == "change the code":
+        change = {"path": None, "description": None, "endpoint": driver[0] if driver else None}
+    check = traffic_check(conditional, component) if guessed else unfinished_measurement()
+    if not guessed:
+        if deciding:
+            key = deciding["input"]
+            owner = comps[deciding["component"]].get("label") or deciding["component"]
+            check.update(what=f"{decision_card.INPUT_NAMES.get(key, key)} for {owner}", input=key,
+                         threshold={"operator": deciding["direction"], "value": deciding["threshold"],
+                                    "unit": deciding["unit"] or ""}, outcome="the action changes")
+        elif component["type"] == "cpu" and component.get("basis") != "measured":
+            check.update(what="container CPU seconds per request at peak", input="cpu_ms")
     if defaults:
-        deployed = (f"the deployed values of {_names(defaults)} (the running process's environment or its "
-                    f"deployment config) and the limit of {label} they give")
-        if guessed:
-            check_hint += f" Check {deployed}."
-        else:
-            check_hint = (check_hint[:-1] + f"; and {deployed}>" if check_hint else
-                          f"<fill: {deployed}, and the threshold: a limit under "
-                          f"{component['limit'] * rows[None][first]['utilization']:.3g} fails at the target>")
-    check = check_hint or ("<fill: the CPU measurement that replaces the assumed CPU time (container CPU seconds per request at "
-             "peak), and the number above which the decision reverses>"
-             if component["type"] == "cpu" and component.get("basis") != "measured" else
-             "<fill: one measurement the running system already gives (not a load test), where to read it (or what to "
-             "instrument when nothing records it), over what window, and the number above or below which the decision "
-             "reverses>" if decision == "measure first" else
-             "<fill: one measurement, how to get it, and the result that would reverse this decision>")
-    after = f"{label} at {phrase}" if decision == "keep" else (
-        "<fill: the label and break point capacity_calc.py prints for the change written as a one-step plan in next.json>")
+        check["environment"] = list(defaults)
+        if not check["what"]:
+            check.update(what=f"the deployed values of {_names(defaults)}",
+                         source="the running process's environment or its deployment config",
+                         threshold={"operator": "below", "value": component["limit"] * row["utilization"],
+                                    "unit": "units"}, outcome="the target fails")
+    after = next_limit("known", component, phrase) if decision == "keep" else next_limit()
     if guessed:
-        after = "unknown until today's load is known"
+        after = next_limit("unknown")
     if decision == "add capacity":
         proposal = proposed_capacity_fields(normal, step or first_step(read_next_plan(out)), component, target)
         if proposal:
             change, check, after = proposal
-    lines = [f"## Decision: {decision}", f"- **Why:** {why}", f"- **Change:** {change}", f"- **Cost:** {cost}",
-             f"- **Check first:** {check}", f"- **Next limit after this:** {after}"]
-    text = "\n".join(lines) + "\n"
+    card = {"decision": decision, "component": first, "label": label, "break_point": phrase,
+            "context": context, "conditional": guessed, "evidence": source, "change": change,
+            "cost": {"currency": currency, "amount": delta if number(delta) else None},
+            "check_first": check, "next_limit": after}
+    if component["type"] == "storage" and counted and row.get("break_users") is not None:
+        card["break_users"] = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
+    document = {"cards": [card]}
     previous = compare_runs.previous_run(out) if out else None
     if previous:
         new = {"model.json": model, "capacity.json": result, "plan.json": plan, "prices.json": prices,
-               "decision.md": text}
-        text += f"- **Since last run:** {compare_runs.compare(previous, out, new)['since_last_run'].removeprefix('Since last run: ')}\n"
-    return text
+               "decision.json": document, "decision.md": decision_card.render(document)}
+        card["since_last_run"] = compare_runs.compare(previous, out, new)["since_last_run"].removeprefix("Since last run: ")
+    return document
 
 
-def check_card(repo, out, model, text, fresh, priced, plan=None):
-    """decision.md against the calculator, the source and the plan: each card's decision type, the break point
-    it states (in active users when the model has them), its quoted citation, the old value of the setting it
-    changes, its fields and its length; and card 1 against plan.json step 1 when there is a plan."""
-    where = "decision.md"
-    cards, stray = parse_cards(text)
-    failures = [f"{where} has text outside a card: '{stray[0][:60]}'"] if stray else []
-    failures += [f"{where} still has the placeholder '{m.group(0)[:60]}' from decision.draft.md; write that field"
-                 for m in PLACEHOLDER.finditer(text)]
-    if not cards:
-        return failures + [f"{where} has no card; start one with '## Decision: ' and one of: {', '.join(DECISIONS)}"], {}
+def card_draft(model, result, out=None, plan=None, prices=None, repo=None):
+    """Markdown preview retained for callers displaying a draft."""
+    return decision_card.render(card_document(model, result, out, plan, prices, repo))
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_measurement(at, check, repo, out, component, defaults, deciding, conditional):
+    """Check the observation itself; numeric comparisons use only the threshold field."""
+    errors = []
+    if not nonempty(check.get("what")):
+        errors.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
+    if not nonempty(check.get("window")):
+        errors.append(f"{at} Check first must give the observation window")
+    source = check.get("source")
+    if not nonempty(source):
+        errors.append(f"{at} Check first must say where to read the metric, or what to instrument")
+    elif APP_TELEMETRY.search(source) and not nonempty(check.get("instrument")) and not telemetry_in(repo, out):
+        tool = APP_TELEMETRY.search(source).group()
+        errors.append(f"{at} Check first reads '{tool}', but the repository sends nothing there; say what to instrument")
+    if check.get("method", "live") not in ("live", "load_test"):
+        errors.append(f"{at} Check first method must be live or load_test")
+    threshold = check.get("threshold")
+    unlimited = conditional and conditional["today"] is None
+    if not (threshold is None and unlimited):
+        if not isinstance(threshold, dict) or not number(threshold.get("value")) or threshold.get("operator") not in (
+            "above", "below", "at least", "at most", ">", ">=", "<", "<=", "="
+        ) or not isinstance(threshold.get("unit"), str):
+            errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number, unit and comparison")
+        elif conditional and conditional["today"] is not None:
+            value, unit = threshold["value"], threshold["unit"]
+            if not (threshold["operator"] in ("at least", ">=", "above", ">") and unit == conditional["unit"]
+                    and math.isclose(value, conditional["today"], rel_tol=0.01)):
+                errors.append(f"{at} Check first must give today's measurement threshold of {conditional_points(conditional)[1]} for the relative target")
+        elif deciding:
+            value, unit = threshold["value"], threshold["unit"]
+            if deciding["input"] == "hit_ratio" and unit == "%":
+                value, unit = value / 100, ""
+            directions = {"above": ("above", ">", "at least", ">="), "below": ("below", "<", "at most", "<=")}
+            if (threshold["operator"] not in directions.get(deciding["direction"], ())
+                    or not math.isclose(value, deciding["threshold"], rel_tol=0.1) or unit != (deciding["unit"] or "")):
+                errors.append(f"{at} Check first must state the threshold that flips the decision: {deciding['direction']} {deciding['threshold']:.3g}{deciding['unit'] or ''}")
+    if deciding and check.get("input") != deciding["input"]:
+        errors.append(f"{at} Check first must measure what decides it: {deciding['input']}")
+    if component.get("type") == "cpu" and component.get("basis") != "measured" and check.get("input") not in (
+        "cpu_ms", "background_cpu_ms", "background_vcpu"
+    ):
+        errors.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time")
+    environment = check.get("environment", [])
+    if not isinstance(environment, list) or not all(isinstance(v, str) for v in environment):
+        errors.append(f"{at} Check first environment must list deployed variable names")
+    elif any(name not in environment for name in defaults):
+        errors.append(f"{at} Check first must read the deployed value of {', '.join(defaults)}: the limit of '{component.get('name')}' is the code's default for it")
+    return errors
+
+
+def check_change(at, repo, decision, change):
+    if decision == "change a setting":
+        if not isinstance(change, dict) or not nonempty(change.get("path")) or not CITATION.fullmatch(change["path"]) or not nonempty(change.get("setting")) or any(
+            not (number(change.get(k)) or nonempty(change.get(k))) for k in ("old", "new")
+        ):
+            return [f"{at} Change needs path:line, the setting, its old value and the new value"]
+        path, name, old, new = change["path"], change["setting"], str(change["old"]), str(change["new"])
+        error, line = cited_text(repo, path)
+        if error:
+            return [f"{at} Change: {error}"]
+        if name not in line or not re.search(rf"(?<![\w.]){re.escape(old)}(?![\w.])", line):
+            return [f"{at} Change: '{name}' with the old value '{old}' is not on {path}"]
+        if old == new:
+            return [f"{at} Change: the new value is the old value"]
+    elif decision == "add capacity" and not (isinstance(change, dict) and nonempty(change.get("description"))):
+        return [f"{at} Change must name the exact resource to add"]
+    elif decision == "change the code":
+        if not isinstance(change, dict) or not nonempty(change.get("path")) or not CITATION.fullmatch(change["path"]):
+            return [f"{at} Change needs the path:line of the code to change and what changes there"]
+        error, _ = cited_text(repo, change["path"])
+        if error:
+            return [f"{at} Change: {error}"]
+        if not nonempty(change.get("description")) or len(change["description"].split()) < 3:
+            return [f"{at} Change must say what the code change does, not only where"]
+    elif decision == "keep" and change is not None:
+        return [f"{at} decision 'keep' changes nothing; Change must be 'none'"]
+    return []
+
+
+def check_card(repo, out, model, document, fresh, priced, plan=None):
+    """Validate card fields against the repository and model. Markdown is a deterministic projection."""
+    where = "decision.json"
+    if not isinstance(document, dict) or not isinstance(document.get("cards"), list) or not document["cards"]:
+        return [f"{where} has no cards; provide a nonempty cards array"], {}
+    cards = document["cards"]
+    if not all(isinstance(c, dict) for c in cards):
+        return [f"{where} cards must be objects"], {}
+    failures = []
+    if set(document) != {"cards"}:
+        failures.append(f"{where} has fields outside the cards array")
     if len(cards) > MAX_CARDS:
         failures.append(f"{where} has {len(cards)} cards; at most {MAX_CARDS} (one decision, up to two further)")
     computed = {"cards": [], "previous_run": None}
@@ -1583,75 +1531,89 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
     guessed = bool(base) and guessed_load(base)
     urgent = {first} | ({n for n, row in rows["low"].items() if row["status"] == "fail"} if judged else set())
     subjects = []
-    next_plan = read_next_plan(out) if cards[0]["decision"] in CHANGES else None
+    next_plan = read_next_plan(out) if cards[0].get("decision") in CHANGES else None
     for n, card in enumerate(cards[:MAX_CARDS], 1):
-        at, fields, decision = f"{where} card {n}", card["fields"], card["decision"]
-        words = sum(1 for word in card["text"].split() if re.search(r"\w", word))
+        at, decision = f"{where} card {n}", card.get("decision")
+        try:
+            rendered = decision_card.render_card(card)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            failures.append(f"{at} cannot be rendered: {exc}")
+            continue
+        before = len(failures)
+        words = sum(any(ch.isalnum() or ch == "_" for ch in word) for word in rendered.split())
         if words > MAX_CARD_WORDS:
             failures.append(f"{at} has {words} words; at most {MAX_CARD_WORDS}")
         if decision not in DECISIONS:
             failures.append(f"{at} decision '{decision}' is not one of: {', '.join(DECISIONS)}")
-        for label in CARD_FIELDS[:-1]:
-            if not fields.get(label):
-                failures.append(f"{at} has no '{label}' line")
-        why = re.sub(r"[*`]", "", fields.get("Why", ""))
-        subject, naming = mentioned(why, components)
-        today, low = fails_today(base, components.get(subject))
-        defaults = env_defaults(components[subject]) if subject else []
-        row = rows[None][subject] if judged and subject else {}
-        target_limit = row.get("conditional_limit")
+        subject = card.get("component")
+        component = components.get(subject, {}) if isinstance(subject, str) else {}
         computed["cards"].append({"decision": decision, "component": subject, "words": words})
-        rate = RATE.search(re.sub(r"[*`]", "", card["text"])) if counted else None
-        if rate:
-            failures.append(f"{at} states a rate ('{squash(rate.group(0))}'); with baseline.users a card gives break "
-                            "points in active users only")
-        if components and subject is None:
+        mandatory = ("decision", "component", "label", "break_point", "evidence", "cost", "change", "check_first", "next_limit")
+        missing = [key for key in mandatory if key not in card]
+        if missing:
+            failures.append(f"{at} missing fields: {', '.join(missing)}")
+        if type(card.get("conditional", False)) is not bool:
+            failures.append(f"{at} conditional must be a boolean")
+        if not component:
             failures.append(f"{at} Why does not name a modelled component by its label in model.json")
-        elif naming:
-            failures.append(naming if naming.startswith("model.json") else f"{at} Why {naming}")
-        if subject:
-            # The number, as the calculator gives it: storage in GB; with baseline.users, active users to two
-            # significant figures; otherwise the break point or both ends of its range.
-            options = break_points(components[subject], base)
-            if target_limit:
-                phrase, _ = conditional_points(target_limit)
-                if not stated(why, phrase):
-                    failures.append(f"{at} Why must identify the target's modeled limit for '{subject}': {phrase}")
-                if guessed and decision == "measure first" and not re.search(
-                        r"\b(?:if|conditional|hypothetical|assumed|assuming|unknown|unmeasured|would|depends)\b",
-                        CODE_SPAN.sub("", fields.get("Why", "")), re.I):
-                    failures.append(f"{at} Why must qualify the target as conditional on today's traffic")
-            elif components[subject]["type"] == "storage":
-                if options[1] and not all(stated(why, point) for point in options[1]):
-                    failures.append(f"{at} Why does not state the break point of '{subject}' in GB as capacity_calc.py "
-                                    f"prints it: '{' to '.join(options[1])}'")
-            elif not counted and any(options) \
-                    and not any(option and all(stated(why, point) for point in option) for option in options):
-                failures.append(f"{at} Why does not state the break point of '{subject}' as capacity_calc.py prints "
-                                f"it: '{' to '.join(options[0] or options[1])}'")
-            if counted and not target_limit and row.get("break_users") is not None:
-                phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
-                if people(phrase) not in people(why):
-                    failures.append(f"{at} Why does not state the break point of '{subject}' in active users as "
-                                    f"capacity_calc.py words it: '{phrase}'")
-            if subject in subjects:
-                failures.append(f"{at} is about '{subject}' again; further cards are for independent decisions")
-            subjects.append(subject)
-            if n == 1 and first and subject not in urgent:
-                failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' "
-                                "or a component that can fail at the target")
+            continue
+        if not LABEL.fullmatch(str(card.get("label", ""))) or card.get("label") != component.get("label"):
+            failures.append(f"{at} Why names '{subject}' incorrectly; use its label '{component.get('label')}'")
+        rate = RATE.search(rendered.replace("*", "").replace("`", "")) if counted else None
+        if rate:
+            failures.append(f"{at} states a rate ('{rate.group()}'); with baseline.users a card gives break points in active users only")
+        today, low = fails_today(base, component)
+        defaults = env_defaults(component)
+        row = rows[None][subject] if judged else {}
+        target_limit = row.get("conditional_limit")
+        bp = card.get("break_point")
+        options = break_points(component, base)
+        user_point = None
+        if counted and row.get("break_users") is not None:
+            user_point = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
+        if target_limit:
+            required = [conditional_points(target_limit)[0]]
+        elif component["type"] == "storage":
+            required = [" to ".join(options[1])]
+        elif user_point:
+            required = [user_point]
+        else:
+            required = [" to ".join(option) for option in options if option]
+        def same_point(value, point):
+            if not isinstance(value, str):
+                return False
+            clean = squash(value.replace("*", "")).casefold()
+            point = squash(point).casefold()
+            if "active users" in point:
+                return clean.replace(",", "") == point.replace(",", "")
+            return clean == point
+        if required and not any(same_point(bp, point) for point in required):
+            if user_point and component["type"] != "storage":
+                failures.append(f"{at} Why does not state the break point of '{subject}' in active users as capacity_calc.py words it: '{required[0]}'")
+            else:
+                units = " in GB" if component["type"] == "storage" else ""
+                failures.append(f"{at} Why does not state the break point of '{subject}'{units} as capacity_calc.py prints it: '{required[0]}'")
+        if component["type"] == "storage" and user_point and not same_point(card.get("break_users"), user_point):
+            failures.append(f"{at} Why does not state the break point of '{subject}' in active users as capacity_calc.py words it: '{user_point}'")
+        if guessed and decision == "measure first" and card.get("conditional") is not True:
+            failures.append(f"{at} Why must qualify the target as conditional on today's traffic")
+        if subject in subjects:
+            failures.append(f"{at} is about '{subject}' again; further cards are for independent decisions")
+        subjects.append(subject)
+        if n == 1 and first and subject not in urgent:
+            failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' or a component that can fail at the target")
+        observation = card.get("check_first") or {}
         if n == 1 and today and decision in DECISIONS:
             storage = components[subject]["type"] == "storage"
             unit = "GB" if storage else base["load_unit"]
             current = base["data_gb"] if storage else base["load"]
-            check = fields.get("Check first", "")
             if decision != "measure first":
                 failures.append(
                     f"{at} decision '{decision}' does not match capacity.json: the low end of the first failure's range "
                     f"({capacity_calc.fmt_point(low, unit)}) is at or below today's load "
                     f"({capacity_calc.fmt_point(current, unit)}), so the model cannot say the system works now; "
                     "the decision is measure first")
-            elif LOAD_TEST.search(check):
+            elif observation.get("method") == "load_test":
                 failures.append(f"{at} Check first must name a measurement from the running system, not a load test: "
                                 "the model cannot say the system works at today's load")
         elif guessed and decision in DECISIONS and decision != "measure first":
@@ -1682,117 +1644,74 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
             elif decision not in allowed:
                 failures.append(f"{at} decision '{decision}' does not match capacity.json: '{subject}' {reason}; "
                                 f"the decision is {' or '.join(sorted(allowed))}")
-        # The citation: `path:line` then the quoted text, each in backticks, checked like model evidence. Only a
-        # limit that comes from the code has one: a documented limit gives its source, an assumed one says so.
-        spans = [span.strip() for _, span in CODE_SPAN.findall(fields.get("Why", ""))]
-        cite = next((i for i, span in enumerate(spans[:-1]) if CITATION.match(span)), None)
-        basis = components[subject].get("limit_basis", "evidence") if subject else "evidence"
-        if basis in ("assumed", "documented"):
-            url = str(components[subject].get("source_url") or "")
-            if cite is not None:
-                failures.append(f"{at} Why cites a file, but the limit of '{subject}' is {basis}; "
-                                + ("say it is assumed" if basis == "assumed" else "give its source_url")
-                                + " and cite no file")
-            elif basis == "assumed" and "assumed" not in why.lower():
-                failures.append(f"{at} Why must say the limit of '{subject}' is assumed")
-            elif basis == "documented" and (not url or url not in fields.get("Why", "")):
-                failures.append(f"{at} Why must give the source of the documented limit of '{subject}': {url}")
-        elif fields.get("Why") and cite is None:
-            failures.append(f"{at} Why needs one citation: `path:line` and then the quoted text, each in backticks")
-        elif cite is not None:
-            error = evidence_error(repo, {"cite": spans[cite], "quote": spans[cite + 1]})
-            if error:
-                failures.append(f"{at} Why: {error}")
-        change = fields.get("Change", "")
-        if decision == "change a setting" and change:
-            parts = [span.strip() for _, span in CODE_SPAN.findall(change)]
-            if len(parts) < 4 or not CITATION.match(parts[0]):
-                failures.append(f"{at} Change needs `path:line`, the `setting`, its `old value` and the `new value`, "
-                                "each in backticks")
+        evidence = card.get("evidence")
+        basis = component.get("limit_basis", "evidence")
+        if not isinstance(evidence, dict):
+            failures.append(f"{at} Why needs one citation or the basis of its limit")
+        elif basis == "evidence":
+            if evidence.get("basis", "evidence") != "evidence" or "limit" in evidence or "url" in evidence:
+                failures.append(f"{at} Why needs evidence from the cited lines for '{subject}'")
+            if not nonempty(evidence.get("cite")) or not nonempty(evidence.get("quote")):
+                failures.append(f"{at} Why needs one citation: path:line and the quoted text")
             else:
-                (path, name, old, new), (error, line) = parts[:4], cited_text(repo, parts[0])
+                error = evidence_error(repo, evidence)
                 if error:
-                    failures.append(f"{at} Change: {error}")
-                elif name not in line or not re.search(rf"(?<![\w.]){re.escape(old)}(?![\w.])", line):
-                    failures.append(f"{at} Change: '{name}' with the old value '{old}' is not on {path}")
-                if old == new:
-                    failures.append(f"{at} Change: the new value is the old value")
-        elif decision == "add capacity" and NOTHING.match(change):
-            failures.append(f"{at} Change must name the exact resource to add")
-        elif decision == "change the code" and change:
-            parts = [span.strip() for _, span in CODE_SPAN.findall(change)]
-            words = [w for w in CODE_SPAN.sub(" ", change).split() if re.search(r"[A-Za-z]", w)]
-            if not parts or not CITATION.match(parts[0]):
-                failures.append(f"{at} Change needs the `path:line` of the code to change, in backticks, and what "
-                                "changes there")
-            else:
-                error, _ = cited_text(repo, parts[0])
-                if error:
-                    failures.append(f"{at} Change: {error}")
-                elif len(words) < 3:
-                    failures.append(f"{at} Change must say what the code change does, not only where")
-        elif decision == "keep" and change and not NOTHING.match(change):
-            failures.append(f"{at} decision 'keep' changes nothing; Change must be 'none'")
-        cost = fields.get("Cost", "")
-        amounts = [float(a.replace(",", "")) for a in re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", cost)]
-        if cost and not amounts and "unknown" not in cost.lower():
-            failures.append(f"{at} Cost must be a monthly amount or 'unknown'")
-        elif decision == "change a setting" and amounts and not (
-                n == 1 and (first_step(plan) or first_step(next_plan))):
+                    failures.append(f"{at} Why: {error}")
+        elif evidence.get("cite") or evidence.get("quote"):
+            failures.append(f"{at} Why cites a file, but the limit of '{subject}' is {basis}")
+        elif basis == "assumed" and (evidence.get("basis") != basis or evidence.get("limit") != component["limit"]):
+            failures.append(f"{at} Why must say the limit of '{subject}' is assumed")
+        elif basis == "documented" and (evidence.get("basis") != basis or not evidence.get("url") or evidence["url"] != component.get("source_url")):
+            failures.append(f"{at} Why must give the source of the documented limit of '{subject}'")
+        if "change" not in card:
+            failures.append(f"{at} is missing Change")
+        else:
+            failures.extend(check_change(at, repo, decision, card["change"]))
+        cost = card.get("cost")
+        amount = cost.get("amount") if isinstance(cost, dict) else None
+        if not isinstance(cost, dict) or "amount" not in cost or (amount is not None and not number(amount)) or not re.fullmatch("[A-Z]{3}", str(cost.get("currency", ""))):
+            failures.append(f"{at} Cost must be a monthly amount or 'unknown' with a currency")
+        elif decision == "change a setting" and amount is not None and not (n == 1 and (first_step(plan) or first_step(next_plan))):
             failures.append(f"{at} Cost needs billing evidence for this setting change in its plan step; write 'unknown'")
-        elif any(amounts) and not priced:
-            failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; "
-                            "write 'unknown'")
-        cpu_guess = subject and components[subject]["type"] == "cpu" and components[subject].get("basis") != "measured"
-        if cpu_guess and fields.get("Check first") and not re.search(r"\bcpu\b", fields["Check first"], re.I):
-            failures.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time "
-                            "(for example container CPU seconds per request at peak)")
-        if decision == "measure first":
-            failures += measure_first_errors(at, fields.get("Check first", ""), repo, out,
-                                             robust if n == 1 and not guessed else None, components,
-                                             target_limit if guessed else None)
-            unread = [name for name in defaults if n == 1 and fields.get("Check first")
-                      and not PLACEHOLDER.search(fields["Check first"]) and name not in fields["Check first"]]
-            if unread:
-                failures.append(f"{at} Check first must read the deployed value of {', '.join(unread)}: the limit of "
-                                f"'{subject}' is the code's default for it")
-        if fields.get("Check first") and NOTHING.match(fields["Check first"]):
-            failures.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
-        after = re.sub(r"[*`]", "", fields.get("Next limit after this", ""))
-        following, naming = mentioned(after, components)
-        if naming:
-            failures.append(naming if naming.startswith("model.json") else f"{at} Next limit after this {naming}")
-        elif after and components and not following and not NOTHING.match(after) and "unknown" not in after.lower():
-            failures.append(f"{at} Next limit after this must name a modelled component by its label, or say none "
-                            "or unknown")
-        if n == 1 and subject:
+        elif amount and not priced:
+            failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; write 'unknown'")
+        deciding = (robust or {}).get("deciding_input") if n == 1 and decision == "measure first" and not guessed else None
+        failures += check_measurement(at, observation, repo, out, component, defaults if n == 1 else [], deciding, target_limit if guessed else None)
+        after = card.get("next_limit") or {}
+        following = after.get("component")
+        if after.get("status") == "known":
+            if not isinstance(following, str) or following not in components or not nonempty(after.get("break_point")):
+                failures.append(f"{at} Next limit after this must name a modelled component by its label and give its break point")
+            elif after.get("label") != components[following].get("label"):
+                failures.append(f"{at} Next limit after this must use the label '{components[following].get('label')}'")
+        elif after.get("status") not in ("none", "unknown") or any(after.get(k) is not None for k in ("component", "label", "break_point")):
+            failures.append(f"{at} Next limit after this must name a modelled component by its label, or say none or unknown")
+        if not isinstance(after.get("shortfall"), bool):
+            failures.append(f"{at} next_limit.shortfall must be a boolean")
+        if n == 1 and decision in CHANGES:
             verified = priced if isinstance(priced, dict) else {}
             if decision == "change a setting" and not first_step(plan):
-                if amounts or setting_delta(next_plan, components[subject], verified) is not None:
-                    failures += plan_match(at, subject, components[subject], decision, fields, next_plan,
-                                           verified, "next.json")
+                if amount is not None or setting_delta(next_plan, component, verified) is not None:
+                    failures += plan_match(at, subject, component, decision, card, next_plan, verified, "next.json")
             else:
-                failures += plan_match(at, subject, components[subject], decision, fields, plan, verified)
-        # One endpoint driving most of the demand: the card weighs cutting that demand against raising the limit.
-        driver = top_driver(components[subject]) if subject and decision in CHANGES else None
-        if driver and squash(driver[0]).lower() not in squash(card["text"]).lower():
-            label = components[subject].get("label") or subject
-            failures.append(f"{at} '{driver[0]}' holds {driver[1]:.0%} of the demand on '{label}'; name it, and say "
-                            "whether cutting its demand (hold time, calls per request) beats raising the limit")
-        if n == 1 and subject and judged and decision in CHANGES:
-            first_card = (at, card["text"], still_failing(normal, next_plan, subject, following))
-    # Card 1's change alone may leave the target unmet: the card says so, or a further card takes it on.
+                failures += plan_match(at, subject, component, decision, card, plan, verified)
+        driver = top_driver(component) if decision in CHANGES else None
+        if driver and squash(driver[0]).lower() not in squash(rendered).lower():
+            failures.append(f"{at} '{driver[0]}' holds {driver[1]:.0%} of the demand on '{component.get('label')}'; name it, and say whether cutting its demand beats raising the limit")
+        if "<fill" in rendered.casefold() and len(failures) == before:
+            # The field checks above name what is missing; this catches a draft prompt they do not cover.
+            failures.append(f"{at} still has a placeholder; complete its fields in decision.json")
+        if n == 1 and judged and decision in CHANGES:
+            first_card = (at, after.get("shortfall") is True, still_failing(normal, next_plan, subject, following))
     if "first_card" in locals():
-        at, text, failing = first_card
-        open_ = [(name, c) for name, c in failing if name not in subjects[1:]]
-        if open_ and not SHORTFALL.search(squash(re.sub(r"[*`]", "", text))):
-            name, c = open_[0]
+        at, shortfall, failing = first_card
+        remaining = [(name, c) for name, c in failing if name not in subjects[1:]]
+        if remaining and not shortfall:
+            name, c = remaining[0]
             point = " to ".join(break_points(c, base)[0] or break_points(c, base)[1]) or "an unknown point"
-            failures.append(f"{at} the change does not reach the target: '{c.get('label') or name}' still fails there "
-                            f"(breaks at {point}); say so on the card (for example 'not enough for the target') or add "
-                            "a card for it")
+            failures.append(f"{at} the change does not reach the target: '{c.get('label') or name}' still fails there (breaks at {point}); say so on the card or add a card for it")
     # One line about the previous run, as compare_runs.py prints it, when there is one.
-    since = re.sub(r"[*`]", "", cards[0]["fields"].get("Since last run", ""))
+    since = (cards[0].get("since_last_run") or "")
     previous = compare_runs.previous_run(out)
     try:
         line = compare_runs.compare(previous, out)["since_last_run"] if previous else None
@@ -1800,7 +1719,7 @@ def check_card(repo, out, model, text, fresh, priced, plan=None):
         line = None
     if previous and line:
         computed["previous_run"] = str(previous)
-        if squash(line.split(":", 1)[1]).rstrip(".").lower() not in squash(since).lower():
+        if squash(line.split(":", 1)[1]).rstrip(".").lower() != squash(since).rstrip(".").lower():
             failures.append(f"{where} card 1 needs the line compare_runs.py prints for the previous run: '{line}'")
     elif since:
         failures.append(f"{where} card 1 has a 'Since last run' line but there is no previous run next to this one")
@@ -1849,6 +1768,56 @@ def check_cpu_limits(repo, out, model, where="model.json"):
     return [f"{where}: the repository sets a CPU limit at {places}{more} that no cpu component cites; every "
             "process with a CPU limit gets a cpu component (type cpu, limit in vCPUs, cpu_ms) whose evidence "
             "cites that line"]
+
+
+def hold_high(model, component):
+    """The longest hold_ms a request can give this component: its range's high end, its hold_ms, or the longest
+    hold an endpoint gives it. None when the model gives no hold time."""
+    holds = [component.get("hold_ms"), ((component.get("ranges") or {}).get("hold_ms") or {}).get("high")]
+    for endpoint in model.get("endpoints") or []:
+        use = ((endpoint.get("components") or {}) if isinstance(endpoint, dict) else {}).get(component.get("name"))
+        holds.append(use.get("hold_ms") if isinstance(use, dict) else None)
+    holds = [h for h in holds if number(h)]
+    return max(holds) if holds else None
+
+
+def check_outbound_holds(repo, out, model, where="model.json"):
+    """A concurrency component whose request runs an awaited outbound call is held until that call returns,
+    which can take up to the call's effective timeout (scan_repo.outbound_calls). The call is on the
+    component's request path when its evidence cites the call's line, or a call of the function it sits in."""
+    import scan_repo  # scan_repo imports this module
+    comps = [c for c in model.get("components") or [] if isinstance(c, dict) and c.get("type") == "concurrency"]
+    if not comps:
+        return []
+    calls = [c for c in scan_repo.outbound_calls(repo, out) if c["timeout"]]
+    failures = []
+    for component in comps:
+        high = hold_high(model, component)
+        if high is None:
+            continue
+        cited, texts = set(), []
+        for entry in component.get("evidence") or []:
+            match = CITATION.match(str(entry.get("cite", ""))) if isinstance(entry, dict) else None
+            if not match:
+                continue
+            start, end = int(match.group(2)), int(match.group(3) or match.group(2))
+            cited |= {(match.group(1), n) for n in range(start, end + 1)}
+            error, text = cited_text(repo, entry["cite"])
+            texts.append("" if error else text)
+        for call in calls:
+            name = call["function"]
+            runs = (call["path"], call["line"]) in cited or (
+                name and any(re.search(rf"(?<![\w.]){re.escape(name)}\s*\(", text) for text in texts))
+            bound = call["timeout"]
+            if runs and high < bound["ms"]:
+                failures.append(
+                    f"{where} component '{component.get('name')}': its request awaits {call['client']} at "
+                    f"{call['path']}:{call['line']} ({call['quote'][:60]}), which can wait up to {bound['ms']:g} ms, "
+                    f"the {'call' if bound['source'] == 'own' else bound['source']} timeout at {bound['cite']} "
+                    f"({bound['quote'][:60]}); hold_ms reaches only {high:g} ms: raise ranges.hold_ms.high to at "
+                    "least that timeout")
+                break
+    return failures
 
 
 def check_cpu(model, deployment, where="model.json"):
@@ -2040,7 +2009,7 @@ def main(argv=None):
         print(f"error: unreadable input: {exc}", file=sys.stderr)
         return 2
     needed = {"quick": ("model.json", "REPORT.md", "capacity.json"),
-              "card": ("model.json", "capacity.json", "decision.md")}.get(
+              "card": ("model.json", "capacity.json", "decision.json", "decision.md")}.get(
         args.mode, ("model.json", "plan.json", "REPORT.md", "architecture.md", "prices.json", "capacity.json"))
     failures = [f"{n} is missing" for n in needed if art[n] is None]
     failures += [f"{n} must be a JSON object" for n in ("model.json", "plan.json", "deployment.json",
@@ -2054,6 +2023,7 @@ def main(argv=None):
     if modelled:
         failures += check_citations(repo, model) + check_limits(model) + check_labels(model)
         failures += check_cpu(model, art["deployment.json"]) + check_cpu_limits(repo, out, model)
+        failures += check_outbound_holds(repo, out, model)
         failures += check_guessed_ranges(model, repo, out)
         failures += check_traffic(repo, model, docs)
     failures += check_steps(repo, plan)
@@ -2079,19 +2049,32 @@ def main(argv=None):
         cost_failures, computed_prices = check_costs(art["prices.json"], plan, out / "pages", args.since)
         failures += cost_failures
     failures += check_price_provider(art["prices.json"], art["deployment.json"], art["REPORT.md"])
-    failures += check_doc_quotes(repo, docs)
+    failures += check_doc_quotes(repo, {name: value for name, value in docs.items() if name != "decision.md"})
     if quick and art["REPORT.md"] and not QUICK_RUN.search(art["REPORT.md"]):
         failures.append("REPORT.md does not say this is a quick run (no prices, no plan)")
     fresh = fresh_capacity(model, art["prices.json"])
     failures += check_capacity(art["capacity.json"], fresh)
     failures += check_report(model, plan, art["REPORT.md"], fresh)
     computed = {"coverage": computed_coverage, "plan": computed_plan, "prices": computed_prices}
-    if art["decision.md"]:
+    document = art["decision.json"]
+    if document is not None:
         entries = art["prices.json"].get("entries") if isinstance(art["prices.json"], dict) else None
         priced = {e["id"]: e for e in entries or [] if isinstance(e, dict) and e.get("id")
                   and e["id"] not in computed_prices.get("unverified", [])}
-        card_failures, computed["decision"] = check_card(repo, out, model, art["decision.md"], fresh, priced, plan)
-        failures += card_failures + check_report(model, plan, art["decision.md"], fresh, "decision.md", headline=False)
+        card_failures, computed["decision"] = check_card(repo, out, model, document, fresh, priced, plan)
+        failures += card_failures
+        try:
+            rendered = decision_card.render(document)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            failures.append(f"decision.json cannot be rendered: {exc}")
+        else:
+            if art["decision.md"] != rendered and art["decision.md"] is not None:
+                failures.append("decision.md differs from decision.json; render the card again")
+            failures += check_report(model, plan, rendered, fresh, "decision.md", headline=False)
+            if art["decision.md"] is None and args.mode != "card":
+                failures.append("decision.md is missing")
+    elif art["decision.md"] is not None and args.mode != "card":
+        failures.append("decision.json is missing")
     return report_failures(out, args.mode, failures, computed)
 
 

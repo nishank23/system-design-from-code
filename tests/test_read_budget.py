@@ -16,6 +16,7 @@ import support
 import capacity_calc
 import check_artifacts
 import scan_repo
+import decision_card
 
 SKILL = support.SCRIPTS.parent
 # Measured with read_words() on the skill before the default run was compacted (2026-11-20).
@@ -68,12 +69,12 @@ def card_run(skill_text):
         model["target"] = "100x"
         (out / "model.json").write_text(json.dumps(model))
         code, text, err = support.run_main(capacity_calc.main, [str(out / "model.json"), "--format", "json",
-                                                                "--emit-card", str(out / "decision.draft.md")])
+                                                                "--emit-card", str(out / "decision.draft.json")])
         assert code == 0, err
         (out / "capacity.json").write_text(text)  # redirected to the file: not read
         read["capacity_calc.py --emit-card"] = err
-        draft = (out / "decision.draft.md").read_text()
-        read["decision.draft.md"] = draft
+        draft = (out / "decision.draft.json").read_text()
+        read["decision.draft.json"] = draft
         (out / "next.json").write_text(json.dumps({"steps": [{"step": 1, "title": "raise the pool",
                                                               "changes": {"app DB connection pool": {"limit": 100}},
                                                               "monthly_cost_delta": 0}]}))
@@ -81,12 +82,18 @@ def card_run(skill_text):
                                                                 str(out / "next.json")])
         assert code == 0, err
         read["capacity_calc.py --plan"] = text
-        card = re.sub(r"- \*\*Change:\*\* .*", "- **Change:** `app/db.py:6` `pool_size` from `10` to `25`", draft)
-        card = re.sub(r"- \*\*Check first:\*\* .*", "- **Check first:** connections in use at the daily peak, from "
-                      "pg_stat_activity. Above 35 of 40 confirms it.", card)
-        card = re.sub(r"- \*\*Next limit after this:\*\* .*", "- **Next limit after this:** database connection limit "
-                      "at 1250 rps, not enough for the target", card)
-        (out / "decision.md").write_text(card)
+        document = json.loads(draft)
+        card = document["cards"][0]
+        card["change"] = {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25}
+        card["check_first"].update(what="connections in use", source="pg_stat_activity", window="the daily peak",
+                                   threshold={"operator": "above", "value": 35, "unit": "connections"})
+        card["next_limit"] = {"component": "Postgres max_connections", "label": "database connection limit",
+                              "status": "known", "break_point": "1250 rps", "shortfall": True}
+        path = out / "decision.json"
+        path.write_text(json.dumps(document))
+        code, text, err = support.run_main(decision_card.main, [str(path)])
+        assert code == 0, err
+        read["decision_card.py"] = text + err
         code, text, err = support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out),
                                                                   "--mode", "card"])
         assert code == 0, text + err

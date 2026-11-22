@@ -4,7 +4,7 @@
 Usage:
   capacity_calc.py model.json
   capacity_calc.py model.json --plan plan.json --prices prices.json --format json
-  capacity_calc.py OUT/model.json --format json --emit-card OUT/decision.draft.md > OUT/capacity.json
+  capacity_calc.py OUT/model.json --format json --emit-card OUT/decision.draft.json > OUT/capacity.json
 
 --emit-card writes a draft decision card for the first failure at model.json's target, with every part the
 calculator decides already in place (see check_artifacts.card_draft); the fields left to write are marked
@@ -18,6 +18,10 @@ import copy
 import json
 import math
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from decision_card import fmt_point, fmt_users  # noqa: E402  shared with the card renderer
 
 TYPES = ("throughput", "concurrency", "storage", "memory", "cache", "cpu")
 LOAD_TYPES = ("throughput", "cache")  # driven by baseline.load
@@ -670,22 +674,6 @@ def fmt_range(span, unit):
         return fmt_point(span["value"], unit)
     return f"{fmt_point(span['low'], unit)} to " + ("no modeled limit" if span["high"] is None
                                                      else fmt_point(span["high"], unit))
-
-
-def fmt_users(value, span=None):
-    """A break point in active users as a decision card words it, to two significant figures: a range of
-    assumed inputs as "between LOW and HIGH, most likely VALUE", a single point as "about VALUE"."""
-    def people(count):
-        return f"{float(f'{count:.1e}'):,.0f}"
-    if span and span.get("low") is not None and span["low"] != span.get("high"):
-        if span["high"] is None:
-            return f"at least {people(span['low'])}, most likely {people(span['value'])} active users"
-        return f"between {people(span['low'])} and {people(span['high'])}, most likely {people(span['value'])} active users"
-    return f"about {people(value)} active users"
-
-
-def fmt_point(value, unit):
-    return "no demand per unit" if value is None else f"{value:,.0f} {unit}" if value >= 1e4 else f"{value:.4g} {unit}"
 
 
 def fmt_latency(value):
@@ -1402,16 +1390,14 @@ def load(path):
 
 
 def emit_card(model, result, path):
-    """Write check_artifacts.card_draft for this model to path. Raises ValueError when no draft can be made."""
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    """Emit the editable JSON card for this calculation."""
     import check_artifacts  # imported here: check_artifacts imports this module
     path = Path(path)
     out = path.parent
     side = {name: json.loads((out / name).read_text()) if (out / name).is_file() else None
             for name in ("plan.json", "prices.json")}
-    text = check_artifacts.card_draft(model, result, out, side["plan.json"], side["prices.json"])
-    path.write_text(text)
+    document = check_artifacts.card_document(model, result, out, side["plan.json"], side["prices.json"])
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def main(argv=None):
@@ -1420,7 +1406,7 @@ def main(argv=None):
     parser.add_argument("--plan")
     parser.add_argument("--prices", help="prices.json; without it usage costs are unknown")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
-    parser.add_argument("--emit-card", metavar="PATH", help="also write a draft decision card (decision.draft.md)")
+    parser.add_argument("--emit-card", metavar="PATH", help="also write a draft decision card (decision.draft.json)")
     args = parser.parse_args(argv)
     try:
         model = load(args.model)

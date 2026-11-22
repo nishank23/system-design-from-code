@@ -72,7 +72,8 @@ The skill only reads your project. Each run writes to a new folder, `.scale-plan
 
 | File | Contents |
 |---|---|
-| `decision.md` | The decision card |
+| `decision.json` | The editable decision and its evidence |
+| `decision.md` | The rendered decision card |
 | `model.json`, `capacity.json` | Calculation inputs and results |
 | `run.json`, `checks.json` | Stage times and check results |
 | `REPORT.md`, `report.html` | Full report only: the write-up and a one-page summary for a client |

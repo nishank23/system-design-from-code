@@ -74,7 +74,7 @@ Capacity is recomputed from model.json and plan.json; reads and price evidence a
 tool records.
 """.strip()
 
-CARD_CONTRACT = """
+LEGACY_CARD_CONTRACT = """
 Working directory: ./source is a snapshot of the repository; cite evidence as path:line relative to it.
 Do not modify ./source or ./inputs. Write any temporary files only under ./scratch; other locations may be
 unreadable or unwritable. Network access may be unavailable.
@@ -88,6 +88,26 @@ decision.md. Then finish with one short JSON object as your final message (no Ma
   by the lines "- **Why:**", "- **Change:**", "- **Cost:**", "- **Check first:**" and "- **Next limit after this:**",
   at most 150 words.
 Capacity is recomputed from model.json, and the card is checked against it and against ./source.
+""".strip()
+
+CARD_CONTRACT = """
+Work in the trial workspace. Read ./source and ./inputs, write deliverables in ./out and temporary files in ./scratch.
+Write model.json with the target load, capacity.json with the unedited calculation, decision.json with one card,
+and decision.md rendered with `python3 ./inputs/decision_card.py ./out/decision.json`. The renderer is provided to
+both arms. Use paths relative to ./source in citations. Network access may be unavailable.
+
+decision.json is {"cards": [card]}. Each card supplies decision, component (model name), label, break_point
+(value and unit as displayed), context, conditional (boolean), evidence, change, cost, check_first and next_limit.
+Use one of keep, change a setting, add capacity, change the code or measure first. A setting change gives path
+(path:line), setting, old and new. A code change gives path and description; a capacity addition gives description
+and the resulting limit when available. Use null for no change. Evidence supplies cite and quote for a code
+limit, basis and limit for an assumed limit, or basis and url for a documented limit. Cost has amount (number
+or null) and currency. Check_first gives what, source, window, method, and threshold (operator, value, unit);
+when applicable, also give the outcome, the model input, what to add to
+collect the measurement and the deployed environment variables to read.
+Next_limit gives status (known, unknown or none), component, label, break_point and shortfall (boolean).
+Keep each rendered card within 150 words. Finish with one short JSON object as your final message:
+{"files_written": [], "assumptions": [], "unknowns": [], "checks_run": []}
 """.strip()
 
 WORKER_CONTRACT = """
@@ -933,6 +953,7 @@ class Runner:
         self.task_spec = evidence.read_json(campaign.root / "inputs/task.json")
         self.task_prompt = self.task_spec["prompt"]
         self.output = self.task_spec.get("output", "full")  # "card": a default stages 1 to 3 run
+        self.legacy_card = self.output == "card" and campaign.manifest["rubric_version"] == "card-rubric/1"
         self.inventory = evidence.read_json(campaign.root / "inputs/infra-inventory.json")
         self.models = campaign.manifest["models"]
         self.preflight = evidence.read_json(campaign.root / "inputs/preflight.json")
@@ -953,11 +974,14 @@ class Runner:
                             [{k: v for k, v in evidence.normalise_price_keys(record).items() if k != "excerpt_patterns"}
                              for record in index])
         skilled = run["condition"] == "with_skill" and task["role"] != "review"
-        if skilled:
-            folder = ".opencode/skills" if task["adapter"] == "opencode" else ".agents/skills"
-            frozen = self.campaign.root / "inputs/skill"
+        frozen = self.campaign.root / "inputs/skill"
+        if skilled or (self.output == "card" and not self.legacy_card):
             if skill_hash(frozen) != self.campaign.manifest["skill_hash"]:
                 raise ValueError("frozen skill package changed after freeze")
+        if self.output == "card" and not self.legacy_card:
+            shutil.copy2(frozen / "scripts/decision_card.py", ws / "inputs/decision_card.py")
+        if skilled:
+            folder = ".opencode/skills" if task["adapter"] == "opencode" else ".agents/skills"
             copy_skill(ws / folder / SKILL_NAME, frozen)
         return ws
 
@@ -984,7 +1008,10 @@ class Runner:
                 body += ("Two analysts' results are in inputs/worker-a.json and inputs/worker-b.json (a missing or "
                          "failed analyst has a status file instead). Treat them as evidence to verify against "
                          "./source, read anything they left unread, and resolve disagreements explicitly.\n\n")
-            body += CARD_CONTRACT if self.output == "card" else OUTPUT_CONTRACT
+            if self.output == "card":
+                body += LEGACY_CARD_CONTRACT if self.legacy_card else CARD_CONTRACT
+            else:
+                body += OUTPUT_CONTRACT
         if mode == "packet":
             packet = evidence.source_packet(ws / "source", evidence.manifest(ws / "source", use_git=False))
             body += "\n\nSource packet (prompt-delivered; native read coverage unverified):\n" + json.dumps(packet)
@@ -1146,6 +1173,8 @@ class Runner:
                 (run_dir / "REVIEW.md").write_text(render_review(review, run["run_id"]))
                 return {"verdict": review.get("verdict")}
             names = scoring.CARD_ARTIFACTS if self.output == "card" else ARTIFACTS
+            if self.legacy_card:
+                names = scoring.LEGACY_CARD_ARTIFACTS
             on_disk = {p.name: p.read_text(errors="replace") for p in out.glob("*") if p.is_file() and p.name in names}
             try:
                 payload = response_json(parsed["response"], "files")
@@ -1192,7 +1221,7 @@ class Runner:
             total = (usage or {}).get("total_tokens") if (usage or {}).get("completeness") == "complete_total" else None
             evidence.write_json(run_dir / "score.json", scoring.card_score(
                 task_spec, plan_dir, total, checker_runs(streams), json.loads(data) if data else None,
-                run["condition"]))
+                run["condition"], self.campaign.manifest["rubric_version"]))
         else:
             evidence.write_json(run_dir / "honesty.json", scoring.honesty(task_spec, plan_dir))
             if data:

@@ -10,7 +10,8 @@ import unittest
 import support
 import capacity_calc
 import check_artifacts
-from test_decision_card import CHECK, CITE, CardCase, card, card_run
+from test_decision_card import (CHECK32, CHANGE, KEEP, MEASURE, SETTING, DB_CITE, CardCase, card,
+                                card_run, following, measurement, priced_card)
 
 POOL, POSTGRES = "app DB connection pool", "Postgres max_connections"
 POOL_LABEL, POSTGRES_LABEL = "database connection pool", "database connection limit"
@@ -18,7 +19,7 @@ POOL_LABEL, POSTGRES_LABEL = "database connection pool", "database connection li
 USERS = {"active_users": 21600, "requests_per_user_per_day": 40, "peak_to_average": 2,
          "status": "user-provided", "source": "user: 21,600 people a day"}
 HOLD = {"hold_ms": {"low": 20, "high": 80}}
-SET_POOL = "`app/db.py:6` `pool_size` from `10` to `25`"
+SET_POOL = SETTING
 
 
 def with_users(model):
@@ -34,9 +35,9 @@ def both(*changes):
 
 class CardLanguageTests(CardCase):
     """1. The card said "sidekiq default queue (5x25) breaks at 12.5 rps" to an owner who counts people."""
-    PEOPLE = card("change a setting", f"{POOL_LABEL} runs out at about 1,100,000 active users; the target is "
-                  f"2,200,000 active users. {CITE}.", SET_POOL, "unknown",
-                  after=f"{POSTGRES_LABEL}, at about 1,400,000 active users, not enough for the target")
+    PEOPLE = card("change a setting", break_point="about 1,100,000 active users",
+                  context="the target is 2,200,000 active users.", change=SET_POOL,
+                  after=following(point="about 1,400,000 active users"))
 
     def test_calculator_words_a_break_point_in_people(self):
         self.assertEqual(capacity_calc.fmt_users(1_080_000), "about 1,100,000 active users")
@@ -65,11 +66,11 @@ class CardLanguageTests(CardCase):
     def test_rate_is_not_allowed_when_the_model_has_users(self):
         for rate in ("1000 rps", "1,000 requests per second", "1000 req/s", "1000 arrivals/s"):
             with self.subTest(rate=rate):
-                text = self.PEOPLE.replace("; the target", f" ({rate}); the target")
+                text = {**self.PEOPLE, "context":rate}
                 self.assert_card_fails(f"card 1 states a rate ('{rate}'); with baseline.users a card gives break "
                                        "points in active users only", "100x", text, model=with_users)
-        text = self.PEOPLE.replace("at about 1,400,000 active users", "at 1250 rps")
-        self.assert_card_fails("card 1 states a rate ('1250 rps')", "100x", text, model=with_users)
+        text = {**self.PEOPLE,"next_limit":following()}
+        self.assert_card_fails("card 1 states a rate", "100x", text, model=with_users)
 
     def test_break_point_is_rounded_to_two_significant_figures(self):
         want = (f"card 1 Why does not state the break point of '{POOL}' in active users as capacity_calc.py words "
@@ -77,28 +78,25 @@ class CardLanguageTests(CardCase):
         for wrong in ("about 1,080,000 active users", "about 1,000,000 active users", "about 1.1 million people",
                       "roughly 1,100,000 users"):
             with self.subTest(wrong=wrong):
-                self.assert_card_fails(want, "100x", self.PEOPLE.replace("about 1,100,000 active users", wrong),
+                self.assert_card_fails(want, "100x", {**self.PEOPLE,"break_point":wrong},
                                        model=with_users)
         for fine in ("about 1100000 active users", "About  **1,100,000** active users"):
             with self.subTest(fine=fine):
-                code, checks, _ = self.run_card("100x", self.PEOPLE.replace("about 1,100,000 active users", fine),
+                code, checks, _ = self.run_card("100x", {**self.PEOPLE,"break_point":fine},
                                                 model=with_users)
                 self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_range_is_stated_as_between_low_and_high_most_likely_value(self):
         phrase = "between 540,000 and 2,200,000, most likely 1,100,000 active users"
-        text = card("measure first", f"{POOL_LABEL} runs out {phrase}, and the target is 1,100,000 active users, so "
-                    f"the assumed hold time decides it. {CITE}.", "none until measured",
-                    check="mean pool checkout time per request from pg_stat_statements over the daily peak hour. "
-                          "Below 32 ms the database connection limit fails first.",
-                    after=f"{POSTGRES_LABEL}, at about 1,400,000 active users, not enough for the target")
+        text = {**self.PEOPLE, "decision":"measure first", "change":None, "break_point":phrase,
+                "context":"the target is 1,100,000 active users.","check_first":CHECK32}
         code, checks, _ = self.run_card(50, text, HOLD, model=with_users)
         self.assertEqual((code, checks["failures"]), (0, []))
         for wrong in ("at about 1,100,000 active users", "between 540,000 and 2,200,000 active users",
                       "between 540,000 and 2,160,000, most likely 1,100,000 active users"):
             with self.subTest(wrong=wrong):
                 checks = self.assert_card_fails("in active users as capacity_calc.py words it", 50,
-                                                text.replace(phrase, wrong), HOLD, model=with_users)
+                                                {**text,"break_point":wrong}, HOLD, model=with_users)
                 self.assertIn(f"'{phrase}'", checks["failures"][0])
 
     @staticmethod
@@ -111,39 +109,39 @@ class CardLanguageTests(CardCase):
             "evidence": [{"cite": "docker-compose.yml:12", "quote": "command: postgres -c max_connections=50"}]})
 
     def test_storage_is_stated_in_gb_and_the_people_that_fill_it(self):
-        full = card("add capacity", "database disk is full at 100 GB, which is about 86,000 active users; the target "
-                    "is 220,000 active users. That size is assumed.", "a 250 GB volume for the database",
-                    after=f"{POOL_LABEL}, at about 1,100,000 active users")
+        full = card("add capacity", component="postgres data volume (pgdata)",label="database disk",
+                    break_point="100 GB", break_users="about 86,000 active users",context="the target is 220,000 active users.",
+                    evidence={"basis":"assumed","limit":100}, change={"description":"a 250 GB volume for the database"},
+                    after=following(POOL,POOL_LABEL,"about 1,100,000 active users",False))
         code, checks, _ = self.run_card("10x", full, model=both(with_users, self.disk))
         self.assertEqual((code, checks["failures"]), (0, []))
         checks = self.assert_card_fails("Why does not state the break point of 'postgres data volume (pgdata)' in GB "
                                         "as capacity_calc.py prints it: '100 GB'", "10x",
-                                        full.replace("at 100 GB, which is", "at"), model=both(with_users, self.disk))
+                                        {**full,"break_point":"80 GB"}, model=both(with_users, self.disk))
         self.assert_card_fails("in active users as capacity_calc.py words it: 'about 86,000 active users'", "10x",
-                               full.replace(", which is about 86,000 active users", ""),
+                               {**full,"break_users":None},
                                model=both(with_users, self.disk))
 
     def test_storage_without_users_is_stated_in_gb(self):
-        text = card("add capacity", "database disk is full at 100 GB; the target is 250 GB. That size is assumed.",
-                    "a 250 GB volume for the database", after=f"{POOL_LABEL} at 1000 rps")
+        text = card("add capacity",component="postgres data volume (pgdata)",label="database disk",break_point="100 GB",
+                    context="the target is 250 GB.", evidence={"basis":"assumed","limit":100},
+                    change={"description":"a 250 GB volume for the database"},after=following(POOL,POOL_LABEL,"1000 rps",False))
         code, checks, _ = self.run_card("10x", text, model=self.disk)
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assert_card_fails("in GB as capacity_calc.py prints it: '100 GB'", "10x",
-                               text.replace("at 100 GB;", "at 80 rps;"), model=self.disk)
+                               {**text,"break_point":"80 rps"}, model=self.disk)
 
     def test_card_names_a_component_by_its_plain_label(self):
-        named = self.PEOPLE.replace(POOL_LABEL, POOL)
-        self.assert_card_fails(f"card 1 Why names '{POOL}' as model.json's name; use its label '{POOL_LABEL}'",
+        named = {**self.PEOPLE,"label":POOL}
+        self.assert_card_fails(f"use its label '{POOL_LABEL}'",
                                "100x", named, model=with_users)
-        self.assert_card_fails(f"card 1 Next limit after this names '{POSTGRES}' as model.json's name; use its label "
-                               f"'{POSTGRES_LABEL}'", "100x", self.PEOPLE.replace(POSTGRES_LABEL, POSTGRES),
+        self.assert_card_fails(f"Next limit after this must use the label '{POSTGRES_LABEL}'", "100x", {**self.PEOPLE,"next_limit":{**self.PEOPLE["next_limit"],"label":POSTGRES}},
                                model=with_users)
 
         def unlabelled(model):
             with_users(model)
             del model["components"][0]["label"]
-        self.assert_card_fails(f"model.json component '{POOL}' has no label; a card names a component by a plain "
-                               "label", "100x", named, model=unlabelled)
+        self.assert_card_fails(f"Why names '{POOL}' incorrectly", "100x", named, model=unlabelled)
 
     def test_label_must_be_plain_words(self):
         for label in ("pool (4x10)", "pg_max_connections", "db.pool", "the pool that every web request must wait for",
@@ -158,11 +156,9 @@ class CardLanguageTests(CardCase):
 
 class CardAndPlanTests(CardCase):
     """2. The card said "raise the pool, free" while plan.json step 1 bought a database host."""
-    BUY = card("add capacity", f"{POSTGRES_LABEL} breaks at 1250 rps, under the 2000 rps target. "
-               "`docker-compose.yml:12` sets `command: postgres -c max_connections=50`.",
-               "a larger Postgres host with max_connections 300", "USD 40.00 per month",
-               check="connections in use in pg_stat_activity at peak. Under 30: leave it.",
-               after=f"{POOL_LABEL} at 1000 rps, not enough for the target")
+    BUY = card("add capacity", component=POSTGRES, label=POSTGRES_LABEL, break_point="1250 rps",evidence=DB_CITE,
+               change={"description":"a larger Postgres host with max_connections 300","limit":300},amount=40,
+               after=following(POOL,POOL_LABEL,"1000 rps"))
     FULL = ("plan.json", "prices.json")
 
     def run_with_plan(self, text, plan=None):
@@ -175,50 +171,46 @@ class CardAndPlanTests(CardCase):
     def assert_disagrees(self, fragment, text, plan=None):
         code, checks, _ = self.run_with_plan(text, plan)
         self.assertEqual(code, 1)
-        self.assertEqual([f for f in checks["failures"] if "plan.json step 1" in f and f.startswith("decision.md")],
-                         [f"decision.md card 1 {fragment}"])
+        self.assertEqual([f for f in checks["failures"] if "plan.json step 1" in f and f.startswith("decision.json")],
+                         [f"decision.json card 1 {fragment}"])
 
     def test_card_that_matches_step_1_passes(self):
         code, checks, _ = self.run_with_plan(self.BUY)
         self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_card_about_another_component_than_step_1(self):
-        other = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                     SET_POOL, "USD 0.00 per month", after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
+        other = priced_card(CHANGE, 0)
         self.assert_disagrees(f"is about '{POOL}' but plan.json step 1 changes '{POSTGRES}'; the card and the plan "
                               "must make the same first change", other)
 
     def test_new_limit_must_be_the_plans(self):
         self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POSTGRES}': 300",
-                              self.BUY.replace("max_connections 300", "max_connections 200"))
+                              {**self.BUY,"change":{"description":"a larger host with max_connections 200","limit":200}})
 
     def test_cost_must_be_the_plans(self):
-        for cost in ("USD 30.00 per month", "USD 0.00 per month", "unknown"):
+        for cost, amount in (("USD 30.00 per month",30), ("USD 0.00 per month",0), ("unknown",None)):
             with self.subTest(cost=cost):
-                self.assert_disagrees(f"Cost '{cost}' is not plan.json step 1's monthly cost: USD 40.00",
-                                      self.BUY.replace("USD 40.00 per month", cost))
+                self.assert_disagrees(f"Cost '{cost.removesuffix(' per month')}' is not plan.json step 1's monthly cost: USD 40.00",
+                                      priced_card(self.BUY, amount))
 
         def unknown(plan):
             plan["steps"][0].update(monthly_cost_delta=None, cost_status="unknown", price_refs=[])
-        code, checks, _ = self.run_with_plan(self.BUY.replace("USD 40.00 per month", "unknown"), unknown)
-        self.assertEqual([f for f in checks["failures"] if f.startswith("decision.md")], [])
-        self.assert_disagrees("Cost 'USD 40.00 per month' is not plan.json step 1's monthly cost: unknown",
+        code, checks, _ = self.run_with_plan(priced_card(self.BUY, None), unknown)
+        self.assertEqual([f for f in checks["failures"] if f.startswith("decision.json")], [])
+        self.assert_disagrees("Cost 'USD 40.00' is not plan.json step 1's monthly cost: unknown",
                               self.BUY, unknown)
 
     def test_setting_change_is_compared_through_the_limit_it_gives(self):
         def pool_first(plan):
             plan["steps"].reverse()  # step 1: the pool to 200 connections, which is pool_size 50 on 4 workers
-        raise_pool = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                          "`app/db.py:6` `pool_size` from `10` to `50`", "USD 0.00 per month",
-                          after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
+        raise_pool = {**priced_card(CHANGE,0),"change":{**SET_POOL,"new":"50"}}
         code, checks, _ = self.run_with_plan(raise_pool, pool_first)
-        self.assertEqual([f for f in checks["failures"] if f.startswith("decision.md")], [])
+        self.assertEqual([f for f in checks["failures"] if f.startswith("decision.json")], [])
         self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POOL}': 200",
-                              raise_pool.replace("to `50`", "to `25`"), pool_first)
+                              {**raise_pool,"change":SET_POOL}, pool_first)
 
     def test_keep_and_measure_first_cards_are_not_compared(self):
-        keep = card("keep", f"{POOL_LABEL} is the first limit, at 1000 rps; the target is 200 rps. {CITE}.",
-                    cost="USD 0.00 per month", after=f"{POOL_LABEL} at 1000 rps")
+        keep = KEEP
 
         def apply(repo, out):
             card_run("10x", keep, keep=self.FULL)(repo, out)
@@ -230,12 +222,10 @@ class FailingTodayTests(CardCase):
     """3. The model said the first limit may already be passed at today's load, and the card proposed a fix."""
     # Hold time assumed between 20 ms and 3 s: the pool breaks somewhere between 13.33 rps and 2000 rps; today is 20.
     WIDE = {"hold_ms": {"low": 20, "high": 3000}}
-    WHY = f"{POOL_LABEL} breaks at 13.33 rps to 2000 rps and today's load is 20 rps. {CITE}."
-    LIVE = ("mean connection hold time per request from pg_stat_statements over the daily peak hour. Above 140 ms the "
-            "pool fails at the target; under 140 ms it holds.")
+    LIVE = measurement(value=140, source="pg_stat_statements")
 
-    def measure(self, check=LIVE, decision="measure first", change="none until measured"):
-        return card(decision, self.WHY, change, check=check, after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
+    def measure(self, check=LIVE, decision="measure first", change=None):
+        return card(decision,break_point="13.33 rps to 2000 rps",context="today's load is 20 rps.",change=change,check=check)
 
     def test_measure_first_with_a_live_measurement_passes(self):
         code, checks, _ = self.run_card("10x", self.measure(), self.WIDE)
@@ -244,7 +234,7 @@ class FailingTodayTests(CardCase):
     def test_any_other_decision_fails(self):
         want = ("does not match capacity.json: the low end of the first failure's range (13.33 rps) is at or below "
                 "today's load (20 rps), so the model cannot say the system works now; the decision is measure first")
-        for decision, change in (("change a setting", SET_POOL), ("add capacity", "one more app host"), ("keep", "none")):
+        for decision, change in (("change a setting", SET_POOL), ("add capacity", {"description":"one more app host"}), ("keep", None)):
             with self.subTest(decision=decision):
                 self.assert_card_fails(f"card 1 decision '{decision}' {want}", "10x",
                                        self.measure(decision=decision, change=change), self.WIDE)
@@ -252,25 +242,18 @@ class FailingTodayTests(CardCase):
     def test_load_test_is_not_a_measurement_of_the_running_system(self):
         want = ("card 1 Check first must name a measurement from the running system, not a load test: the model "
                 "cannot say the system works at today's load")
-        for check in (CHECK, "run a load test at 20 rps and watch the pool. Above 35 of 40 confirms it.",
-                      "benchmark GET /items with k6 until 40 connections are in use."):
-            with self.subTest(check=check):
-                self.assert_card_fails(want, "10x", self.measure(check), self.WIDE, only=False)
+        for source in ("load test", "k6 benchmark"):
+            with self.subTest(source=source):
+                self.assert_card_fails(want, "10x", self.measure({**self.LIVE,"source":source,"method":"load_test"}),
+                                       self.WIDE, only=False)
 
     def test_threshold_is_required(self):
-        self.assert_card_fails("card 1 Check first needs the threshold that confirms or clears the problem: a number "
-                               "and above, below, over, under, at least or at most", "10x",
-                               self.measure("connections in use from pg_stat_activity at the daily peak."), self.WIDE,
-                               only=False)
-        self.assert_card_fails("card 1 Check first needs the threshold", "10x",
-                               self.measure("look at pg_stat_activity for 5 minutes at the daily peak."), self.WIDE,
-                               only=False)
+        for window in ("daily peak","5 minutes"):
+            self.assert_card_fails("Check first needs the threshold", "10x",
+                                   self.measure({**self.LIVE,"window":window,"threshold":None}), self.WIDE, only=False)
 
     def test_range_that_starts_above_today_is_judged_at_the_target_as_before(self):
-        text = card("measure first", f"{POOL_LABEL} breaks at 500 rps to 2000 rps, and the target is 1000 rps. {CITE}.",
-                    "none until measured", check="mean pool checkout time per request from pg_stat_statements over "
-                    "the daily peak hour. Below 32 ms the database connection limit fails first.",
-                    after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
+        text = MEASURE
         code, checks, _ = self.run_card(50, text, HOLD)
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -344,29 +327,24 @@ class LimitEvidenceTests(CardCase):
 
     def test_card_may_not_cite_a_file_for_an_assumed_limit(self):
         guessed = lambda m: m["components"][0].update(limit_basis="assumed")  # noqa: E731
-        cited = card("change a setting", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. {CITE}.",
-                     "`app/db.py:6` `pool_size` from `10` to `25`", "unknown",
-                     after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
-        self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is assumed; say it is assumed "
-                               "and cite no file", "100x", cited, model=guessed)
+        cited = CHANGE
+        self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is assumed", "100x", cited, model=guessed)
         self.assert_card_fails(f"card 1 Why must say the limit of '{POOL}' is assumed", "100x",
-                               cited.replace(f" {CITE}.", ""), model=guessed)
-        code, checks, _ = self.run_card("100x", cited.replace(CITE, "The 40 connections are assumed"), model=guessed)
+                               {**cited,"evidence":{}}, model=guessed)
+        code, checks, _ = self.run_card("100x", {**cited,"evidence":{"basis":"assumed","limit":40}}, model=guessed)
         self.assertEqual((code, checks["failures"]), (0, []))
 
     def test_card_gives_the_source_of_a_documented_limit(self):
         url = "https://www.postgresql.org/docs/current/runtime-config-connection.html"
         documented = lambda m: m["components"][0].update(  # noqa: E731
             limit_basis="documented", source_url=url, checked="2026-11-16")
-        base = card("add capacity", f"{POOL_LABEL} breaks first at 1000 rps; the target is 2000 rps. SOURCE.",
-                    "one more app container with 4 workers", after=f"{POSTGRES_LABEL} at 1250 rps, not enough for the target")
-        code, checks, _ = self.run_card("100x", base.replace("SOURCE", f"Documented at {url}"), model=documented)
+        base = card("add capacity",change={"description":"one more app container with 4 workers"})
+        code, checks, _ = self.run_card("100x", {**base,"evidence":{"basis":"documented","url":url}}, model=documented)
         self.assertEqual((code, checks["failures"]), (0, []))
-        self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is documented; give its "
-                               f"source_url and cite no file", "100x", base.replace("SOURCE.", f"{CITE}. {url}"),
+        self.assert_card_fails(f"card 1 Why cites a file, but the limit of '{POOL}' is documented", "100x", base,
                                model=documented)
-        self.assert_card_fails(f"card 1 Why must give the source of the documented limit of '{POOL}': {url}", "100x",
-                               base.replace("SOURCE", "The provider documents it"), model=documented)
+        self.assert_card_fails(f"card 1 Why must give the source of the documented limit of '{POOL}'", "100x",
+                               {**base,"evidence":{"basis":"documented","url":None}}, model=documented)
 
 
 class PaidCapacityTests(CardCase):

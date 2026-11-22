@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capacity_calc  # noqa: E402
+import decision_card  # noqa: E402
 
 RUN_NAME = re.compile(r"\d{8}T\d{6}Z")  # a run directory named by its UTC start time
 INPUTS = ("type", "limit", "per_request", "per_request_mb", "per_gb", "hold_ms", "hit_ratio", "instances",
@@ -61,7 +62,7 @@ def previous_run(run):
 def read_run(run):
     """The parsed artifacts of one run. Raises ValueError when model.json or capacity.json cannot be read."""
     run, art = Path(run), {}
-    for name in ("model.json", "capacity.json", "plan.json", "prices.json", "deployment.json", "checks.json"):
+    for name in ("model.json", "capacity.json", "plan.json", "prices.json", "deployment.json", "checks.json", "decision.json"):
         try:
             art[name] = json.loads((run / name).read_text()) if (run / name).is_file() else None
         except (OSError, ValueError) as exc:
@@ -93,7 +94,14 @@ def cost(art):
             return "unknown"
         delta = plan["cumulative_delta"]
         return "unknown" if delta is None else f"{plan['currency']} {delta:,.2f} per month"
-    match = COST_LINE.search(art["decision.md"] or "")
+    if art.get("decision.json") is not None:
+        document = art["decision.json"]
+        cards = document.get("cards") if isinstance(document, dict) else None
+        if not isinstance(cards, list) or not cards or not isinstance(cards[0], dict):
+            raise ValueError("decision.json needs a nonempty array of cards")
+        return decision_card.format_cost(cards[0].get("cost"))
+    # Archived runs from before decision.json only recorded the displayed cost.
+    match = COST_LINE.search(art.get("decision.md") or "")
     return " ".join(re.sub(r"[*`]", "", match.group(1)).split()) if match else "unknown"
 
 

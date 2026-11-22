@@ -401,6 +401,7 @@ class CardScoreTests(unittest.TestCase):
         model = {"baseline": {"load": 120, "load_unit": "rps"}, "components": []}
         for name, value in (("model.json", model), ("capacity.json", {"first_failure": {}})):
             (self.plan / name).write_text(json.dumps(value))
+        (self.plan / "decision.json").write_text(json.dumps({"cards": [{"decision": "keep"}]}))
         (self.plan / "decision.md").write_text("## Decision: keep\n")
         self.verdict("pass")
         (self.plan / "harness/capacity.json").write_text(json.dumps(
@@ -462,6 +463,14 @@ class CardScoreTests(unittest.TestCase):
         self.assertIn("decision.md", by["card_artifacts_complete"]["detail"])
         self.assertFalse(by["card_first_failure"]["passed"])
 
+    def test_frozen_v1_scores_its_original_three_artifacts(self):
+        (self.plan / "decision.json").unlink()
+        _, current = self.score()
+        self.assertFalse(current["card_artifacts_complete"]["passed"])
+        result = scoring.card_score({"case": "request-api"}, self.plan, rubric_version="card-rubric/1")
+        self.assertEqual(result["rubric_version"], "card-rubric/1")
+        self.assertTrue(next(c for c in result["checks"] if c["check"] == "card_artifacts_complete")["passed"])
+
     def test_without_expectations_only_expectation_free_checks_run(self):
         _, by = self.score()
         self.assertNotIn("card_first_failure", by)
@@ -486,5 +495,5 @@ class EfficiencyTests(unittest.TestCase):
 
     def test_full_run_scores_keep_their_rubric(self):
         self.assertEqual(scoring.RUBRIC_VERSION, "fixture-rubric/4+honesty/2")
-        self.assertEqual(set(scoring.CARD_ARTIFACTS), {"model.json", "capacity.json", "decision.md"})
+        self.assertEqual(set(scoring.CARD_ARTIFACTS), {"model.json", "capacity.json", "decision.json", "decision.md"})
         self.assertEqual(scoring.CARD_TOKEN_LIMIT, 40_000)
