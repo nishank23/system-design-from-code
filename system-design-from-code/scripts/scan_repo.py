@@ -22,6 +22,8 @@ Net::HTTP, Go's http.Client and http.Get) with "path", "line", "quote", "client"
 and "timeout": the call's own timeout, or else the enclosing function's or the file's request timeout
 ({"ms", "source": own | enclosing | request, "cite", "quote"}), or null when none is found.
 --kind outbound lists only those calls.
+--brief prints one line per candidate line instead: request-path lines (code, the files that start its
+processes, outbound calls) first, then other configuration, then storage, at most BRIEF_LINES of them.
 Exit 0, or 2 when SOURCE_ROOT is not a directory or --bootstrap has no --out. Standard library only.
 """
 import argparse
@@ -347,27 +349,48 @@ def bootstrap(repo, out):
 
 # Kinds a card's model has no component for: --brief leaves them out unless --kind asks for them.
 UNMODELLED = ("timeout",)
+BRIEF_LINES = 40  # --brief prints at most this many candidate lines, request path first
+# Files that run or configure the request path: application code and the files that start its processes.
+LAUNCHERS = re.compile(r"dockerfile(?:\..*)?|procfile|(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml|.*\.(?:service|erb|jsx|tsx)",
+                       re.I)
+
+
+def brief_tier(path, kinds):
+    """0 for a line on the request path (code, or a file that starts its processes), 1 for other configuration,
+    2 for a line whose only settings are storage: data growth, not requests."""
+    if set(kinds) == {"storage"}:
+        return 2
+    name = Path(path)
+    return 0 if name.suffix.lower() in check_artifacts.CODE_SUFFIXES or LAUNCHERS.fullmatch(name.name) else 1
 
 
 def brief(result, kinds=None):
     """The scan as one line per candidate line, `path:line setting=value, ... | quote`, without the kinds the
-    model has no component for (unless asked by --kind), then one summary line."""
+    model has no component for (unless asked by --kind): request-path lines first (see brief_tier), then other
+    configuration, then storage, each in path and line order; at most BRIEF_LINES, then one summary line."""
     rows, skipped = {}, 0
     for c in result["candidates"]:
         if c["kind"] in UNMODELLED and not (kinds and c["kind"] in kinds):
             skipped += 1
             continue
-        row = rows.setdefault((c["path"], c["line"]), {"quote": c["quote"].strip(), "settings": []})
+        row = rows.setdefault((c["path"], c["line"]), {"quote": c["quote"].strip(), "settings": [], "kinds": []})
+        row["kinds"].append(c["kind"])
         if f"{c['setting']}={c['value']}" not in row["settings"]:
             row["settings"].append(f"{c['setting']}={c['value']}")
-    lines = [f"{path}:{line} {', '.join(row['settings'])} | {row['quote']}" for (path, line), row in rows.items()]
-    for call in result.get("outbound_calls", []):
+    ranked = [(brief_tier(path, row["kinds"]), path, line, f"{path}:{line} {', '.join(row['settings'])} | {row['quote']}")
+              for (path, line), row in rows.items()]
+    for call in result.get("outbound_calls", []):  # an awaited call holds its caller: always the request path
         bound = call["timeout"]
         limit = (f"timeout {bound['ms']:g} ms ({bound['source']}, {bound['cite']})" if bound else
                  "no timeout found")
-        lines.append(f"{call['path']}:{call['line']} outbound {call['client']} in {call['function'] or '?'}, "
-                     f"{limit} | {call['quote']}")
+        ranked.append((0, call["path"], call["line"], f"{call['path']}:{call['line']} outbound {call['client']} in "
+                       f"{call['function'] or '?'}, {limit} | {call['quote']}"))
+    ranked.sort(key=lambda r: r[:3])
+    lines = [text for *_, text in ranked[:BRIEF_LINES]]
     tail = f"{result['files_scanned']} files scanned; candidates only: read the code around each and cite it yourself"
+    if len(ranked) > BRIEF_LINES:
+        tail += (f"; {len(ranked) - BRIEF_LINES} lower-ranked lines left out (configuration away from the request "
+                 "path; run without --brief, or with --kind, to list them)")
     if skipped:
         tail += f"; {skipped} timeout lines left out (--kind timeout lists them)"
     if "bootstrap" in result:
@@ -386,7 +409,8 @@ def main(argv=None):
     ap.add_argument("--bootstrap", action="store_true",
                     help="also write starter run.json, deployment.json and infra-coverage.json under --out")
     ap.add_argument("--brief", action="store_true",
-                    help="one line per candidate line instead of JSON, without timeouts unless --kind asks")
+                    help="one line per candidate line instead of JSON, request path first, at most "
+                         f"{BRIEF_LINES}; without timeouts unless --kind asks")
     args = ap.parse_args(argv)
     if not Path(args.repo).is_dir():
         print(f"error: {args.repo} is not a directory", file=sys.stderr)

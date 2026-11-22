@@ -184,20 +184,21 @@ class CardAndPlanTests(CardCase):
                               "must make the same first change", other)
 
     def test_new_limit_must_be_the_plans(self):
-        self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POSTGRES}': 300",
+        self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POSTGRES}': 300; set "
+                              "change.limit to 300, or change.new so the limit becomes 300",
                               {**self.BUY,"change":{"description":"a larger host with max_connections 200","limit":200}})
 
     def test_cost_must_be_the_plans(self):
         for cost, amount in (("USD 30.00 per month",30), ("USD 0.00 per month",0), ("unknown",None)):
             with self.subTest(cost=cost):
-                self.assert_disagrees(f"Cost '{cost.removesuffix(' per month')}' is not plan.json step 1's monthly cost: USD 40.00",
+                self.assert_disagrees(f"Cost '{cost.removesuffix(' per month')}' is not plan.json step 1's monthly cost: USD 40.00; set cost.amount to 40",
                                       priced_card(self.BUY, amount))
 
         def unknown(plan):
             plan["steps"][0].update(monthly_cost_delta=None, cost_status="unknown", price_refs=[])
         code, checks, _ = self.run_with_plan(priced_card(self.BUY, None), unknown)
         self.assertEqual([f for f in checks["failures"] if f.startswith("decision.json")], [])
-        self.assert_disagrees("Cost 'USD 40.00' is not plan.json step 1's monthly cost: unknown",
+        self.assert_disagrees("Cost 'USD 40.00' is not plan.json step 1's monthly cost: unknown; set cost.amount to null",
                               self.BUY, unknown)
 
     def test_setting_change_is_compared_through_the_limit_it_gives(self):
@@ -206,7 +207,8 @@ class CardAndPlanTests(CardCase):
         raise_pool = {**priced_card(CHANGE,0),"change":{**SET_POOL,"new":"50"}}
         code, checks, _ = self.run_with_plan(raise_pool, pool_first)
         self.assertEqual([f for f in checks["failures"] if f.startswith("decision.json")], [])
-        self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POOL}': 200",
+        self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POOL}': 200; set "
+                              "change.limit to 200, or change.new so the limit becomes 200",
                               {**raise_pool,"change":SET_POOL}, pool_first)
 
     def test_keep_and_measure_first_cards_are_not_compared(self):
@@ -285,13 +287,15 @@ class LimitEvidenceTests(CardCase):
 
     def test_factors_must_multiply_to_the_limit_and_come_from_the_quotes(self):
         self.assertEqual(self.model_failures(lambda m: m["components"][0].update(limit_factors=[4, 12])),
-                         [f"model.json component '{POOL}': limit_factors [4, 12] multiply to 48, not the limit 40"])
+                         [f"model.json component '{POOL}': limit_factors [4, 12] multiply to 48, not the limit 40; set limit to 48 or correct the factors"])
         self.assertEqual(self.model_failures(lambda m: m["components"][0].update(limit=80, limit_factors=[8, 10])),
-                         [f"model.json component '{POOL}': limit_factors value 8 is not a number in its evidence quotes"])
+                         [f"model.json component '{POOL}': limit_factors value 8 is not a number in its evidence quotes; add evidence that "
+                          "quotes it, or set limit_basis to documented or assumed"])
         for bad in ([], "4x10", [4, "10"], [4, 0]):
             with self.subTest(bad=bad):
                 self.assertEqual(self.model_failures(lambda m: m["components"][0].update(limit_factors=bad)),
-                                 [f"model.json component '{POOL}': limit_factors must be a list of positive numbers"])
+                                 [f"model.json component '{POOL}': limit_factors must be a list of positive numbers; list the numbers from the "
+                                  "quotes whose product is the limit"])
 
     def test_unit_conversions_may_be_factors(self):
         def megabytes(model):  # "512Mi" quoted, modelled in KiB
@@ -300,7 +304,7 @@ class LimitEvidenceTests(CardCase):
 
     def test_documented_limit_needs_a_source_and_a_check_date(self):
         want = (f"model.json component '{POSTGRES}': limit_basis 'documented' needs source_url (http or https) and "
-                "checked (YYYY-MM-DD)")
+                "checked (YYYY-MM-DD); add both")
         for fields in ({}, {"source_url": "https://www.postgresql.org/docs/current/runtime-config-connection.html"},
                        {"source_url": "docs page", "checked": "2026-11-16"},
                        {"source_url": "https://example.com/limits", "checked": "last week"}):
@@ -314,7 +318,7 @@ class LimitEvidenceTests(CardCase):
         self.assertEqual(self.model_failures(lambda m: m["components"][1].update(limit=125, limit_basis="assumed")), [])
         self.assertEqual(self.model_failures(lambda m: m["components"][1].update(limit_basis="guess")),
                          [f"model.json component '{POSTGRES}': limit_basis 'guess' is not one of evidence, documented, "
-                          "assumed"])
+                          "assumed; set one of them"])
 
     def test_component_a_plan_step_adds_follows_the_same_rule(self):
         def add(repo, out):
@@ -368,35 +372,36 @@ class PaidCapacityTests(CardCase):
 
     def test_raised_limit_without_provided_by_fails(self):
         want = (f"plan.json step 1 raises the concurrency limit of '{POSTGRES}' from 50 to 300 without provided_by "
-                "(units_per_host, count, price_ref)")
+                "(units_per_host, count, price_ref); add provided_by: {\"" + POSTGRES + "\": {\"units_per_host\": <n>, "
+                "\"count\": <n>, \"existing_count\": <n>, \"price_ref\": \"<id>\"}}")
         self.assertEqual(self.plan_failures(lambda p: p["steps"][0].pop("provided_by")), [want])
         self.assertEqual(self.plan_failures(lambda p: p["steps"][0].update(provided_by={POOL: {}})), [want])
 
     def test_units_times_count_must_reach_the_new_limit(self):
         self.assertEqual(
             self.plan_failures(lambda p: p["steps"][0]["provided_by"][POSTGRES].update(units_per_host=100, count=2)),
-            [f"plan.json step 1 provided_by for '{POSTGRES}': 2 x 100 units = 200, below the new limit 300"])
+            [f"plan.json step 1 provided_by for '{POSTGRES}': 2 x 100 units = 200, below the new limit 300; raise count to 3 or lower the limit to 200"])
 
     def test_step_cost_must_cover_the_hosts_it_adds(self):
         self.assertEqual(
             self.plan_failures(lambda p: p["steps"][0].update(monthly_cost_delta=10)),
             [f"plan.json step 1 costs USD 10.00 but provided_by for '{POSTGRES}' adds 1 x 'db-host-large' at USD 40.00 "
-             "per month = USD 40.00; the step's cost cannot be lower"])
+             "per month = USD 40.00; the step's cost cannot be lower: set monthly_cost_delta to at least 40.00"])
         self.assertEqual(
             self.plan_failures(lambda p: p["steps"][0]["provided_by"][POSTGRES].update(units_per_host=150, count=2)),
             [f"plan.json step 1 costs USD 40.00 but provided_by for '{POSTGRES}' adds 2 x 'db-host-large' at USD 40.00 "
-             "per month = USD 80.00; the step's cost cannot be lower"])
+             "per month = USD 80.00; the step's cost cannot be lower: set monthly_cost_delta to at least 80.00"])
 
     def test_hourly_price_is_billed_for_730_hours(self):
         hourly = lambda prices: prices["entries"][0].update(unit="Hrs", unit_price=0.1)  # noqa: E731
         self.assertEqual(self.plan_failures(prices=hourly), [
             f"plan.json step 1 costs USD 40.00 but provided_by for '{POSTGRES}' adds 1 x 'db-host-large' at USD 0.10 "
-            "per hour x 730 hours = USD 73.00; the step's cost cannot be lower"])
+            "per hour x 730 hours = USD 73.00; the step's cost cannot be lower: set monthly_cost_delta to at least 73.00"])
         self.assertEqual(self.plan_failures(lambda p: p["steps"][0].update(monthly_cost_delta=73), hourly), [])
         per_gb = lambda prices: prices["entries"][0].update(unit="request")  # noqa: E731
         self.assertEqual(self.plan_failures(prices=per_gb), [
             f"plan.json step 1 provided_by for '{POSTGRES}': price 'db-host-large' is per 'request'; a host or node "
-            "needs an hourly or monthly price"])
+            "needs an hourly or monthly price: cite one"])
 
     def test_hosts_already_running_are_not_paid_for_again(self):
         step = support.artifact("docker_postgres", "plan.json")["steps"][1]  # pool_size 50 on the app host that exists
@@ -405,21 +410,22 @@ class PaidCapacityTests(CardCase):
         self.assertEqual(
             self.plan_failures(lambda p: p["steps"][1]["provided_by"][POOL].update(count=2, units_per_host=100)),
             [f"plan.json step 2 provided_by for '{POOL}': count 2 adds 1 to the 1 already running, so it needs a "
-             "price_ref"])
+             "price_ref; add the id of the host's price in prices.json"])
         self.assertEqual(
             self.plan_failures(lambda p: p["steps"][1]["provided_by"][POOL].update(existing_count=3)),
             [f"plan.json step 2 provided_by for '{POOL}': units_per_host and count must be positive numbers, and "
-             "existing_count between 0 and count"])
+             "existing_count between 0 and count; correct those three numbers"])
 
     def test_bad_declarations(self):
         bad = f"plan.json step 1 provided_by for '{POSTGRES}': units_per_host and count must be positive numbers, " \
-              "and existing_count between 0 and count"
+              "and existing_count between 0 and count; correct those three numbers"
         for fields in ({"units_per_host": 0}, {"count": 0}, {"count": "1"}, {"units_per_host": None}):
             with self.subTest(fields=fields):
                 self.assertEqual(self.plan_failures(lambda p: p["steps"][0]["provided_by"][POSTGRES].update(fields)), [bad])
         self.assertEqual(
             self.plan_failures(lambda p: p["steps"][0]["provided_by"][POSTGRES].update(price_ref="db-host-xl")),
-            [f"plan.json step 1 provided_by for '{POSTGRES}': price_ref 'db-host-xl' is not a price in prices.json"])
+            [f"plan.json step 1 provided_by for '{POSTGRES}': price_ref 'db-host-xl' is not a price in prices.json; use an entry id from prices.json or "
+             "fetch that price"])
 
     def test_one_raised_component_may_declare_it_without_its_name(self):
         flat = lambda p: p["steps"][0].update(  # noqa: E731

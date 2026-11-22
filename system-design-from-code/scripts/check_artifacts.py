@@ -65,6 +65,12 @@ RUNTIME_NAME = re.compile(r"gunicorn(?:[._-]?conf(?:ig)?)?\.py|gunicorn\.conf|uw
 ENV_SAMPLE = re.compile(r"\.env.*\.(?:sample|example)")
 ARTIFACTS = ("model.json", "capacity.json", "plan.json", "deployment.json", "infra-coverage.json",
              "prices.json", "REPORT.md", "architecture.md", "decision.json", "decision.md")
+# How to produce each artifact, for the message that says it is missing.
+MAKE = {"model.json": "write <out>/model.json as SKILL.md shows",
+        "capacity.json": "run capacity_calc.py <out>/model.json --format json > <out>/capacity.json",
+        "decision.json": "copy <out>/decision.draft.json from capacity_calc.py --emit-card to <out>/decision.json",
+        "decision.md": "run decision_card.py <out>/decision.json",
+        "deployment.json": "run scan_repo.py <target> --out <out> --bootstrap"}
 RUN_NAME = re.compile(r"\d{8}T\d{6}Z")  # a run directory named by its UTC start time, as in 20261115T074400Z
 RUNTIME_SETTING = re.compile(r"timeoutSeconds|maxInstances|minInstances|new\s+(?:cdk\.)?Stack|aws_cdk|"
                              r"pulumi\.|max_connections|pool_size|connectionLimit")
@@ -156,17 +162,19 @@ def cited_text(repo, cite):
     """(error, text of the cited lines) for a path:line or path:start-end citation."""
     match = CITATION.match(str(cite))
     if not match:
-        return f"citation '{cite}' is not path:line or path:start-end", None
+        return f"citation '{cite}' is not path:line or path:start-end; write it as path:line, for example app/db.py:6", None
     path, start = match.group(1), int(match.group(2))
     end = int(match.group(3) or start)
     target = resolve(repo, path)
     if target is None:
-        return f"citation '{cite}' does not resolve to a file under the repo", None
+        return (f"citation '{cite}' does not resolve to a file under the repo; cite a path relative to --repo, "
+                "never a file in a run folder"), None
     lines = target.read_text(errors="replace").splitlines()
     if start < 1 or end < start or end > len(lines):
-        return f"citation '{cite}' is outside lines 1-{len(lines)}", None
+        return f"citation '{cite}' is outside lines 1-{len(lines)}; cite the line numbers the quote is on", None
     if end - start + 1 > MAX_CITED_LINES:
-        return f"citation '{cite}' spans {end - start + 1} lines; a cited range may span at most {MAX_CITED_LINES}", None
+        return (f"citation '{cite}' spans {end - start + 1} lines; a cited range may span at most {MAX_CITED_LINES}: "
+                "narrow it to the lines the quote is on"), None
     return None, "\n".join(lines[start - 1:end])
 
 
@@ -184,20 +192,20 @@ def evidence_error(repo, entry):
     and the quote must appear in the cited lines once whitespace is normalised. The quote needs at least
     MIN_QUOTE_CHARS non-space characters and the range may span at most MAX_CITED_LINES lines."""
     if not isinstance(entry, dict):
-        return f"evidence {json.dumps(entry)} must be an object with 'cite' and 'quote'"
+        return f"evidence {json.dumps(entry)} must be an object with 'cite' and 'quote'; write {{\"cite\": \"path:line\", \"quote\": \"...\"}}"
     cite, quote = entry.get("cite"), entry.get("quote")
     if not isinstance(cite, str) or not cite.strip():
-        return "evidence entry has no 'cite'"
+        return "evidence entry has no 'cite'; add the path:line its quote is on"
     error, text = cited_text(repo, cite)
     if error:
         return error
     if not isinstance(quote, str) or not squash(quote):
-        return f"citation '{cite}' has no quote"
+        return f"citation '{cite}' has no quote; copy the cited text into 'quote'"
     if len("".join(quote.split())) < MIN_QUOTE_CHARS:
         return (f"citation '{cite}': quote has {len(''.join(quote.split()))} non-space characters; "
-                f"at least {MIN_QUOTE_CHARS} are needed")
+                f"at least {MIN_QUOTE_CHARS} are needed: quote more of the cited line")
     if squash(quote) not in squash(text):
-        return f"citation '{cite}': quote is not in the cited lines"
+        return f"citation '{cite}': quote is not in the cited lines; copy the quote verbatim from those lines or fix the line numbers"
     return None
 
 
@@ -210,9 +218,10 @@ def check_citations(repo, model, where="model.json", required=True):
         name, evidence = c.get("name", "?"), c.get("evidence")
         if not evidence:
             if required:
-                failures.append(f"{where} component '{name}' has no evidence citation")
+                failures.append(f"{where} component '{name}' has no evidence citation; add evidence: [{{\"cite\": \"path:line\", "
+                                "\"quote\": \"...\"}}] for the line that sets its limit")
         elif not isinstance(evidence, list):
-            failures.append(f"{where} component '{name}': evidence must be a list")
+            failures.append(f"{where} component '{name}': evidence must be a list; wrap the entries in [ ]")
         else:
             errors = (evidence_error(repo, entry) for entry in evidence)
             failures += [f"{where} component '{name}': {error}" for error in errors if error]
@@ -267,13 +276,13 @@ def limit_error(component):
     nothing."""
     limit, basis = component.get("limit"), component.get("limit_basis", "evidence")
     if basis not in LIMIT_BASES:
-        return f"limit_basis '{basis}' is not one of {', '.join(LIMIT_BASES)}"
+        return f"limit_basis '{basis}' is not one of {', '.join(LIMIT_BASES)}; set one of them"
     if basis == "assumed" or not number(limit):
         return None
     if basis == "documented":
         dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(component.get("checked") or ""))
         if not re.match(r"https?://\S+\.\S+$", str(component.get("source_url") or "")) or not dated:
-            return "limit_basis 'documented' needs source_url (http or https) and checked (YYYY-MM-DD)"
+            return "limit_basis 'documented' needs source_url (http or https) and checked (YYYY-MM-DD); add both"
         return None
     found = quote_numbers(component)
     known = lambda value: any(math.isclose(value, n, rel_tol=1e-9) for n in found)  # noqa: E731
@@ -283,12 +292,14 @@ def limit_error(component):
             f"limit {limit:g} is not a number in its evidence quotes; declare limit_factors (numbers from the quotes "
             f"whose product is {limit:g}), or set limit_basis to documented or assumed")
     if not isinstance(factors, list) or not factors or not all(number(f) and f > 0 for f in factors):
-        return "limit_factors must be a list of positive numbers"
+        return "limit_factors must be a list of positive numbers; list the numbers from the quotes whose product is the limit"
     if not math.isclose(math.prod(factors), limit, rel_tol=1e-9):
-        return f"limit_factors {json.dumps(factors)} multiply to {math.prod(factors):g}, not the limit {limit:g}"
+        return (f"limit_factors {json.dumps(factors)} multiply to {math.prod(factors):g}, not the limit {limit:g}; set limit "
+                f"to {math.prod(factors):g} or correct the factors")
     for factor in factors:
         if not known(factor) and not any(math.isclose(factor, u) or math.isclose(factor, 1 / u) for u in UNIT_FACTORS):
-            return f"limit_factors value {factor:g} is not a number in its evidence quotes"
+            return (f"limit_factors value {factor:g} is not a number in its evidence quotes; add evidence that quotes it, "
+                    "or set limit_basis to documented or assumed")
     return None
 
 
@@ -327,39 +338,42 @@ def check_provided(model, plan, prices):
                 f"plan.json step {i} provided_by for '{name}'"
             if not isinstance(given, dict) or "units_per_host" not in given:
                 failures.append(f"plan.json step {i} raises the {old['type']} limit of '{name}' from {old['limit']:g} "
-                                f"to {new:g} without provided_by (units_per_host, count, price_ref)")
+                                f"to {new:g} without provided_by (units_per_host, count, price_ref); add provided_by: {{\"{name}\": "
+                                f"{{\"units_per_host\": <n>, \"count\": <n>, \"existing_count\": <n>, \"price_ref\": \"<id>\"}}}}")
                 continue
             units, count, running = given.get("units_per_host"), given.get("count"), given.get("existing_count", 0)
             if not (number(units) and units > 0 and number(count) and count > 0 and number(running)
                     and 0 <= running <= count):
                 failures.append(f"{at}: units_per_host and count must be positive numbers, and existing_count "
-                                "between 0 and count")
+                                "between 0 and count; correct those three numbers")
                 continue
             if units * count < new and not math.isclose(units * count, new):
-                failures.append(f"{at}: {count:g} x {units:g} units = {units * count:g}, below the new limit {new:g}")
+                failures.append(f"{at}: {count:g} x {units:g} units = {units * count:g}, below the new limit {new:g}; raise count "
+                                f"to {math.ceil(new / units):g} or lower the limit to {units * count:g}")
                 continue
             added, ref = count - running, given.get("price_ref")
             if not added:
                 continue  # served by hosts that are already running and paid for
             if not ref:
                 failures.append(f"{at}: count {count:g} adds {added:g} to the {running:g} already running, so it "
-                                "needs a price_ref")
+                                "needs a price_ref; add the id of the host's price in prices.json")
                 continue
             if ref not in entries:
-                failures.append(f"{at}: price_ref '{ref}' is not a price in prices.json")
+                failures.append(f"{at}: price_ref '{ref}' is not a price in prices.json; use an entry id from prices.json or fetch that price")
                 continue
             unit, price = str(entries[ref].get("unit") or ""), entries[ref].get("unit_price")
             hours = capacity_calc.HOURS_PER_MONTH if re.search(r"hour|hr", unit, re.I) else \
                 1 if re.search(r"month|\bmo\b", unit, re.I) else None
             if hours is None:
-                failures.append(f"{at}: price '{ref}' is per '{unit}'; a host or node needs an hourly or monthly price")
+                failures.append(f"{at}: price '{ref}' is per '{unit}'; a host or node needs an hourly or monthly price: cite one")
             elif number(delta) and not number(price):
-                failures.append(f"{at}: price '{ref}' has no unit price, so the step's cost must be unknown")
+                failures.append(f"{at}: price '{ref}' has no unit price, so the step's cost must be unknown: set monthly_cost_delta "
+                                "to null and cost_status to unknown")
             elif number(delta) and delta < added * price * hours and not math.isclose(delta, added * price * hours):
                 rate = f"{cur} {price:,.2f} per month" if hours == 1 else f"{cur} {price:,.2f} per hour x {hours} hours"
                 failures.append(f"plan.json step {i} costs {cur} {delta:,.2f} but provided_by for '{name}' adds "
                                 f"{added:g} x '{ref}' at {rate} = {cur} {added * price * hours:,.2f}; the step's cost "
-                                "cannot be lower")
+                                f"cannot be lower: set monthly_cost_delta to at least {added * price * hours:,.2f}")
         try:
             components = capacity_calc.apply_step(components, step, i)
         except ValueError:
@@ -382,7 +396,7 @@ def check_steps(repo, plan):
                                  f"plan.json step {i} add_components")
         for name, fields in (step.get("changes") or {}).items():
             if isinstance(fields, dict) and "evidence" in fields and not fields["evidence"]:
-                failures.append(f"plan.json step {i} removes the evidence of '{name}'")
+                failures.append(f"plan.json step {i} removes the evidence of '{name}'; keep its evidence or cite the new lines")
             elif isinstance(fields, dict) and "evidence" in fields:
                 failures += check_citations(repo, {"components": [{"name": name, "evidence": fields["evidence"]}]},
                                             f"plan.json step {i} changes")
@@ -404,33 +418,33 @@ def summary_peak_error(path, value, unit):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        return f"cannot read the saved traffic result: {error}"
+        return f"cannot read the saved traffic result: {error}; cite a readable JSON file"
     if not isinstance(data, dict):
-        return "use ingest_metrics.py for a timestamped JSON series"
+        return "use ingest_metrics.py for a timestamped JSON series and copy its baseline block"
     start, _, end = str(data.get("window", "")).partition("/")
     begins, ends = ingest_metrics._time(start), ingest_metrics._time(end)
     duration = re.fullmatch(r"PT(\d+(?:\.\d+)?)[HMS]", end)
     if begins is None or not ((ends and ends > begins) or (duration and float(duration[1]) > 0)):
-        return "the saved peak result needs a dated window with an end or positive duration"
+        return "the saved peak result needs a dated window with an end or positive duration; cite a result with \"window\": \"<start>/<end>\""
     endpoints = data.get("endpoints")
     if isinstance(endpoints, dict) and endpoints:
         if not re.search(r"\b(?:peak|busiest)\b", str(data.get("source", "")), re.I):
-            return "the saved result must identify a peak window for its endpoints"
+            return "the saved result must identify a peak window for its endpoints; cite a result whose source names the peak window"
         rates = [row.get("requests_per_second") for row in endpoints.values() if isinstance(row, dict)]
         if (not all(name.strip() for name in endpoints) or len(rates) != len(endpoints)
                 or not all(number(rate) and rate >= 0 for rate in rates)):
-            return "every endpoint in the observed workload needs its request rate for the same window"
+            return "every endpoint in the observed workload needs its request rate for the same window; cite a result that gives each one"
         peak = sum(rates)
     else:
         workload, routes = data.get("workload"), data.get("routes")
         named_routes = isinstance(routes, dict) and routes and all(name.strip() for name in routes)
         if not (isinstance(workload, str) and workload.strip()) and not named_routes:
-            return "the saved peak result must identify the observed workload"
+            return "the saved peak result must identify the observed workload; cite a result with a workload field"
         peak = data.get("peak_requests_per_second", data.get("peak_rps"))
     if not number(peak) or peak < 0:
-        return "the saved result must identify the observed peak in requests per second"
+        return "the saved result must identify the observed peak in requests per second; cite a result with peak_requests_per_second"
     if unit.lower() not in capacity_calc.SECOND_UNITS or not math.isclose(value, peak):
-        return f"the saved result shows {peak:g} rps, the model claims {value:g} {unit}"
+        return f"the saved result shows {peak:g} rps, the model claims {value:g} {unit}: set baseline.load to {peak:g} and load_unit to rps"
     return None
 
 
@@ -442,7 +456,8 @@ def measured_baseline_error(repo, base):
     obs = base.get("observation")
     if path is None:
         return ("source is not a repo path to a traffic export or saved observation; a file in a run folder "
-                "(.scale-plan/) was written by an analysis and measures nothing")
+                "(.scale-plan/) was written by an analysis and measures nothing: cite the export in the repository, "
+                "or make the baseline user-provided with the user's words as its source")
     value = base.get("load", base.get("rps"))
     unit = base.get("load_unit", "rps")
     if value is None and isinstance(base.get("users"), dict):
@@ -453,20 +468,21 @@ def measured_baseline_error(repo, base):
             return str(error)
         value = derived.get("load")
     if not number(value) or not isinstance(unit, str) or not unit.strip():
-        return "give the observed load and its unit"
+        return "give the observed load and its unit: set baseline.load and baseline.load_unit"
     if not cite and obs is None and path.suffix.lower() == ".json":
         return summary_peak_error(path, value, unit)
     if not cite or not isinstance(obs, dict):
-        return "cite the observed value, unit, workload and time window in a traffic export or saved measurement"
+        return ("cite the observed value, unit, workload and time window in a traffic export or saved measurement: copy the "
+                "baseline block ingest_metrics.py prints, or set source to path:start-end and fill observation")
     workload = obs.get("workload")
     if not isinstance(workload, str) or not workload.strip():
-        return "identify the observed workload in the cited source"
+        return "identify the observed workload in the cited source: set observation.workload to the name the source uses"
 
     if "timestamp" in obs or path.suffix.lower() == ".csv":
         columns = {key: obs[key] for key in ("count", "rate") if key in obs}
         if (len(columns) != 1 or not all(isinstance(col, str) and col.strip()
                                          for col in (obs.get("timestamp"), *columns.values()))):
-            return "use ingest_metrics.py with the timestamp and one count or rate column"
+            return "use ingest_metrics.py with the timestamp and one count or rate column, and copy the baseline block it prints"
         try:
             result = ingest_metrics.ingest(cite[1], obs["timestamp"], obs.get("bucket_seconds"),
                                            workload=workload, root=repo, **columns)
@@ -476,32 +492,32 @@ def measured_baseline_error(repo, base):
         if measured is None:
             return result["peak_source"]["reason"]
         if measured["source"] != source:
-            return "the cited rows differ from the export's observed rows"
+            return f"the cited rows differ from the export's observed rows; set source to {measured['source']}"
         for field in ("workload", "window_start", "window_end"):
             if obs.get(field) != measured["observation"][field]:
-                return f"{field} differs from the export ({measured['observation'][field]})"
+                return f"{field} differs from the export ({measured['observation'][field]}); set observation.{field} to that"
         if unit.lower() not in capacity_calc.SECOND_UNITS or not math.isclose(value, measured["load"]):
-            return f"the export shows {measured['load']:g} rps, the model claims {value:g} {unit}"
+            return f"the export shows {measured['load']:g} rps, the model claims {value:g} {unit}: set baseline.load to {measured['load']:g} and load_unit to rps"
         return None
 
     # A saved query or log summary can report a peak directly, including non-request workloads.
     quote = obs.get("quote")
     start, end = obs.get("window_start"), obs.get("window_end")
     if not all(isinstance(field, str) and field.strip() for field in (quote, start, end)):
-        return "quote the observed peak with its unit, workload, window_start and window_end"
+        return "quote the observed peak with its unit, workload, window_start and window_end: fill those observation fields from the cited lines"
     begins, ends = ingest_metrics._time(start), ingest_metrics._time(end)
     if begins is None or ends is None or begins >= ends:
-        return "the observation needs a valid time window with its start before its end"
+        return "the observation needs a valid time window with its start before its end; copy both times from the cited lines"
     error = evidence_error(repo, {"cite": source, "quote": quote})
     if error:
         return error
     if not all(field in quote for field in (workload, start, end)):
-        return "the cited quote must identify the workload and both ends of the time window"
+        return "the cited quote must identify the workload and both ends of the time window; quote the lines that state them"
     amounts = re.findall(r"\b(?:observed|recorded|measured)\s+peak\b(?:\s+(?:traffic|load|rate))?"
                          r"[\s:=]*(?:(?:of|was|at)\s+)?"
                          r"(\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*" + re.escape(unit) + r"(?!\w)", quote, re.I)
     if not any(math.isclose(value, float(amount.replace(",", ""))) for amount in amounts):
-        return f"the cited quote must show an observed peak of {value:g} {unit}"
+        return f"the cited quote must show an observed peak of {value:g} {unit}; quote the line with that peak or set baseline.load to the quoted one"
     return None
 
 
@@ -510,17 +526,18 @@ def check_traffic(repo, model, docs):
     inputs = [("baseline", model.get("baseline", {}))]
     inputs += [(f"input '{i.get('name', '?')}'", i) for i in model.get("inputs", []) if isinstance(i, dict)]
     if not model.get("baseline", {}).get("status"):
-        failures.append("model.json baseline.status is missing (measured|user-provided|documented|assumed|unknown)")
+        failures.append("model.json baseline.status is missing (measured|user-provided|documented|assumed|unknown); set one")
     for label, item in inputs:
         status = item.get("status")
         if status and status not in PROVENANCE:
-            failures.append(f"model.json {label} status '{status}' is not one of {PROVENANCE}")
+            failures.append(f"model.json {label} status '{status}' is not one of {PROVENANCE}; set one of them")
         if label == "baseline" and status == "measured":
             error = measured_baseline_error(repo, item)
             if error:
                 failures.append(f"model.json measured baseline: {error}")
         elif status == "measured" and not source_resolves(repo, item.get("source")):
-            failures.append(f"model.json {label} is measured but source is not a repo path or http(s) URL")
+            failures.append(f"model.json {label} is measured but source is not a repo path or http(s) URL; cite the file or URL, "
+                            "or make it user-provided with the user's words as its source")
     measured = [item for _, item in inputs if item.get("status") == "measured"]
     tokens = set()
     for item in measured:
@@ -532,7 +549,8 @@ def check_traffic(repo, model, docs):
         for n, line in enumerate(text.splitlines(), 1):
             low = line.lower()
             if TRAFFIC_CLAIM.search(line) and not QUALIFIER.search(line) and not any(t and t in low for t in tokens):
-                failures.append(f"{name}:{n} describes traffic as measured without naming a measured input or its source")
+                failures.append(f"{name}:{n} describes traffic as measured without naming a measured input or its source; name the "
+                                "source on that line, or call the traffic assumed")
     return failures
 
 
@@ -545,7 +563,7 @@ def external_evidence(out, ref):
 
 def check_deployment(repo, out, deployment, plan, model):
     if deployment is None:
-        return ["deployment.json is missing"]
+        return [f"deployment.json is missing; {MAKE['deployment.json']}"]
     if not isinstance(deployment, dict):  # main() already recorded "must be a JSON object"
         deployment = {}
     failures = []
@@ -558,27 +576,27 @@ def check_deployment(repo, out, deployment, plan, model):
     if verified.get("status") == "verified":
         evidence = verified.get("evidence") or []
         if not evidence:
-            failures.append("deployment.json verified without evidence")
+            failures.append("deployment.json verified without evidence; add a URL, 'user:' statement or saved output file, or set status unverified")
         elif not any(external_evidence(out, e) for e in evidence):
             failures.append("deployment.json verified evidence has no URL, 'user:' statement or saved output file "
-                            "(repo config shows configured intent, not a live deployment)")
+                            "(repo config shows configured intent, not a live deployment); add one, or set status unverified")
         for e in evidence:
             if not repo_file(repo, e) and not external_evidence(out, e):
-                failures.append(f"deployment.json verified evidence '{e}' does not resolve")
+                failures.append(f"deployment.json verified evidence '{e}' does not resolve; cite an existing file, a URL or 'user: <words>'")
     spend = deployment.get("current_monthly_spend_usd")
     status = deployment.get("spend_status") or "unknown"
     if status not in ("unknown", "user-provided", "measured"):
-        failures.append(f"deployment.json spend_status '{status}' is not unknown|user-provided|measured")
+        failures.append(f"deployment.json spend_status '{status}' is not unknown|user-provided|measured; set one of them")
     if spend is not None and status == "unknown":
-        failures.append("deployment.json has a spend number but spend_status is unknown")
+        failures.append("deployment.json has a spend number but spend_status is unknown; set spend_status and spend_source, or the spend to null")
     if status != "unknown" and not deployment.get("spend_source"):
-        failures.append(f"deployment.json spend_status '{status}' has no spend_source")
+        failures.append(f"deployment.json spend_status '{status}' has no spend_source; add where the spend figure comes from")
     baseline = money(plan, "baseline_monthly_cost", money(model, "baseline_monthly_cost"))
     if isinstance(baseline, (int, float)) and not isinstance(baseline, bool):
         if spend is None:
-            failures.append("plan baseline_monthly_cost is set but deployment spend is unknown (null)")
+            failures.append("plan baseline_monthly_cost is set but deployment spend is unknown (null); remove baseline_monthly_cost or record the spend")
         elif baseline != spend:
-            failures.append(f"plan baseline_monthly_cost {baseline} differs from deployment spend {spend}")
+            failures.append(f"plan baseline_monthly_cost {baseline} differs from deployment spend {spend}; set it to {spend}")
     return failures
 
 
@@ -687,7 +705,7 @@ def check_coverage(repo, out, coverage, report, light=False):
     if coverage is None and light:  # a card or quick run does not review infrastructure coverage
         computed["status"] = status = "not reviewed"
     elif coverage is None:
-        failures.append("infra-coverage.json is missing")
+        failures.append("infra-coverage.json is missing; run scan_repo.py with --bootstrap --out <out> to write it")
     elif isinstance(coverage, dict):
         declared = coverage.get("declared_status", coverage.get("status")) \
             if coverage.get("computed_by") else coverage.get("status")
@@ -695,10 +713,10 @@ def check_coverage(repo, out, coverage, report, light=False):
         (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
     for n, line in enumerate(report.splitlines(), 1):
         if status != "complete" and COVERAGE_CLAIM.search(line):
-            failures.append(f"REPORT.md:{n} claims complete infrastructure coverage; computed status is {status}")
+            failures.append(f"REPORT.md:{n} claims complete infrastructure coverage; computed status is {status}: say {status}")
     if report and not (light and coverage is None) \
             and not any("coverage" in l.lower() and status in l.lower() for l in report.splitlines()):
-        failures.append(f"REPORT.md does not state the computed coverage status '{status}'")
+        failures.append(f"REPORT.md does not state the computed coverage status '{status}'; add a line: coverage {status}")
     return failures, computed
 
 
@@ -706,7 +724,7 @@ def check_plan(model, plan):
     failures = []
     for i, step in enumerate(plan.get("steps", []), 1):
         if isinstance(step, dict) and step.get("status") == "conditional" and not step.get("condition"):
-            failures.append(f"plan.json step {i} is conditional without a condition")
+            failures.append(f"plan.json step {i} is conditional without a condition; add the evidence that triggers or confirms it")
     components = {c.get("name"): c for c in model.get("components") or [] if isinstance(c, dict)}
     for i, step in enumerate(plan.get("steps", []), 1):
         if not isinstance(step, dict):
@@ -734,7 +752,8 @@ def check_plan(model, plan):
         last = (result.get("scenarios") or [{}])[-1]
         complete = not (result.get("stop_reason") == "steps_exhausted" and not last.get("covered"))
     if not complete:
-        failures.append(f"plan does not reach the largest scenario (stop_reason: {result.get('stop_reason')})")
+        failures.append(f"plan does not reach the largest scenario (stop_reason: {result.get('stop_reason')}); add a step for "
+                        "the component that still fails there, or a conditional step for what is unknown")
     return failures, {"plan_complete": complete, "stop_reason": result.get("stop_reason")}
 
 
@@ -788,7 +807,8 @@ def check_capacity(capacity, fresh):
             found.append(f"capacity.json sensitivity {why}")
         if len(saved) > len(result["scenarios"]):
             found.append(f"capacity.json has {len(saved)} scenarios; model.json gives {len(result['scenarios'])}")
-        return found
+        return [f"{f}; rerun capacity_calc.py on model.json and write its output to capacity.json, never edit it"
+                for f in found]
 
     return min((differences(result) for result in fresh), key=len)
 
@@ -850,7 +870,7 @@ def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
     if first.get("component") and headline:
         name = squash(first["component"])
         if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", squash(plain), re.I):
-            failures.append(f"{where} does not name the first modeled failure '{name}'")
+            failures.append(f"{where} does not name the first modeled failure '{name}'; name it in the headline")
         def printed(value):
             point = capacity_calc.fmt_point(value, first["break_load_unit"])
             return re.search(rf"(?<![\w.,]){re.escape(point)}(?!\w)", squash(plain), re.I)
@@ -859,15 +879,15 @@ def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
         if span.get("low") != span.get("high"):  # an assumed input drives it: the range is the headline
             if not all(printed(end) for end in (span["low"], span["high"]) if end is not None):
                 failures.append(f"{where} does not state the first failure's break point as the range capacity_calc.py "
-                                f"prints: '{capacity_calc.fmt_range(span, first['break_load_unit'])}'")
+                                f"prints: '{capacity_calc.fmt_range(span, first['break_load_unit'])}'; copy it verbatim")
         elif not printed(first["break_load"]):
             failures.append(f"{where} does not state the first failure's break point as capacity_calc.py "
-                            f"prints it: '{capacity_calc.fmt_point(first['break_load'], first['break_load_unit'])}'")
+                            f"prints it: '{capacity_calc.fmt_point(first['break_load'], first['break_load_unit'])}'; copy it verbatim")
     baseline = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
     stated = [(n, match) for n, line in enumerate(plain.splitlines(), 1) for match in USER_COUNT.finditer(line)]
     if "users" not in baseline:
         return failures + [f"{where}:{n} states a number of users ('{squash(match.group(0))}') but model.json "
-                           "has no baseline.users" for n, match in stated]
+                           "has no baseline.users; remove it, or add baseline.users" for n, match in stated]
     if not fresh:
         return failures
     results = list(fresh)
@@ -883,10 +903,10 @@ def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
         if not any(rounds_to(count, match.group(1), value) for count in counts):
             limit = "undefined" if at_break is None else f"{at_break:,.0f}"
             failures.append(f"{where}:{n} states '{squash(match.group(0))}', which does not match "
-                            f"first_failure.break_users ({limit}) or another user count in the model")
+                            f"first_failure.break_users ({limit}) or another user count in the model; use that figure or remove it")
     if at_break is not None and not named and headline:
         failures.append(f"{where} does not state the first modeled failure in active users: about {at_break:,.0f} "
-                        "(first_failure.break_users)")
+                        "(first_failure.break_users); state it")
     return failures
 
 
@@ -1207,7 +1227,8 @@ def plan_match(at, subject, component, decision, card, plan, verified=None, file
             except (TypeError, KeyError, ValueError, OverflowError):
                 pass
         if not number(given) or not math.isclose(given, limit):
-            failures.append(f"{at} Change does not give the new limit {filename} step 1 sets for '{subject}': {limit:g}")
+            failures.append(f"{at} Change does not give the new limit {filename} step 1 sets for '{subject}': {limit:g}; "
+                            f"set change.limit to {limit:g}, or change.new so the limit becomes {limit:g}")
     delta = money(step, "monthly_cost_delta")
     cur = str(plan.get("currency") or "USD").upper()
     if decision == "change a setting":
@@ -1215,13 +1236,14 @@ def plan_match(at, subject, component, decision, card, plan, verified=None, file
         delta = setting_delta(plan, component, verified or {})
         if number(delta) and number(declared) and monthly_amount(declared, cur) != monthly_amount(delta, cur):
             failures.append(f"{at} {filename} step 1 declares {monthly_amount(declared, cur)} per month, "
-                            f"but the billing evidence gives {monthly_amount(delta, cur)} per month")
+                            f"but the billing evidence gives {monthly_amount(delta, cur)} per month; set its monthly_cost_delta to {delta:g}")
     cost = card.get("cost") or {}
     amount = cost.get("amount")
     required = monthly_amount(delta, cur) if number(delta) else "unknown"
     actual = monthly_amount(amount, str(cost.get("currency"))) if number(amount) else "unknown"
     if actual != required:
-        failures.append(f"{at} Cost '{actual}' is not {filename} step 1's monthly cost: {required}")
+        failures.append(f"{at} Cost '{actual}' is not {filename} step 1's monthly cost: {required}; set cost.amount to "
+                        + (f"{delta:g}" if number(delta) else "null"))
     return failures
 
 
@@ -1499,29 +1521,31 @@ def check_measurement(at, check, repo, out, component, defaults, deciding, condi
     """Check the observation itself; numeric comparisons use only the threshold field."""
     errors = []
     if not nonempty(check.get("what")):
-        errors.append(f"{at} Check first must name one measurement and the result that would reverse the decision")
+        errors.append(f"{at} Check first must name one measurement and the result that would reverse the decision; set check_first.what and check_first.outcome")
     if not nonempty(check.get("window")):
-        errors.append(f"{at} Check first must give the observation window")
+        errors.append(f"{at} Check first must give the observation window; set check_first.window, for example \"the daily peak hour\"")
     source = check.get("source")
     if not nonempty(source):
-        errors.append(f"{at} Check first must say where to read the metric, or what to instrument")
+        errors.append(f"{at} Check first must say where to read the metric, or what to instrument; set check_first.source")
     elif APP_TELEMETRY.search(source) and not nonempty(check.get("instrument")) and not telemetry_in(repo, out):
         tool = APP_TELEMETRY.search(source).group()
         errors.append(f"{at} Check first reads '{tool}', but the repository sends nothing there; say what to instrument")
     if check.get("method", "live") not in ("live", "load_test"):
-        errors.append(f"{at} Check first method must be live or load_test")
+        errors.append(f"{at} Check first method must be live or load_test; set check_first.method")
     threshold = check.get("threshold")
     unlimited = conditional and conditional["today"] is None
     if not (threshold is None and unlimited):
         if not isinstance(threshold, dict) or not number(threshold.get("value")) or threshold.get("operator") not in (
             "above", "below", "at least", "at most", ">", ">=", "<", "<=", "="
         ) or not isinstance(threshold.get("unit"), str):
-            errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number, unit and comparison")
+            errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number, unit and comparison; "
+                          "set check_first.threshold to {\"operator\": \"above\", \"value\": <number>, \"unit\": \"<unit>\"}")
         elif conditional and conditional["today"] is not None:
             value, unit = threshold["value"], threshold["unit"]
             if not (threshold["operator"] in ("at least", ">=", "above", ">") and unit == conditional["unit"]
                     and math.isclose(value, conditional["today"], rel_tol=0.01)):
-                errors.append(f"{at} Check first must give today's measurement threshold of {conditional_points(conditional)[1]} for the relative target")
+                errors.append(f"{at} Check first must give today's measurement threshold of {conditional_points(conditional)[1]} for the relative target; "
+                              f"set check_first.threshold to at least {conditional['today']:g} {conditional['unit']}")
         elif deciding:
             value, unit = threshold["value"], threshold["unit"]
             if deciding["input"] == "hit_ratio" and unit == "%":
@@ -1529,18 +1553,20 @@ def check_measurement(at, check, repo, out, component, defaults, deciding, condi
             directions = {"above": ("above", ">", "at least", ">="), "below": ("below", "<", "at most", "<=")}
             if (threshold["operator"] not in directions.get(deciding["direction"], ())
                     or not math.isclose(value, deciding["threshold"], rel_tol=0.1) or unit != (deciding["unit"] or "")):
-                errors.append(f"{at} Check first must state the threshold that flips the decision: {deciding['direction']} {deciding['threshold']:.3g}{deciding['unit'] or ''}")
+                errors.append(f"{at} Check first must state the threshold that flips the decision: {deciding['direction']} {deciding['threshold']:.3g}{deciding['unit'] or ''}; "
+                              f"set check_first.threshold to {{\"operator\": \"{deciding['direction']}\", \"value\": {deciding['threshold']:.3g}, \"unit\": \"{deciding['unit'] or ''}\"}}")
     if deciding and check.get("input") != deciding["input"]:
-        errors.append(f"{at} Check first must measure what decides it: {deciding['input']}")
+        errors.append(f"{at} Check first must measure what decides it: {deciding['input']}; set check_first.input to {deciding['input']}")
     if component.get("type") == "cpu" and component.get("basis") != "measured" and check.get("input") not in (
         "cpu_ms", "background_cpu_ms", "background_vcpu"
     ):
-        errors.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time")
+        errors.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time; set check_first.input to cpu_ms")
     environment = check.get("environment", [])
     if not isinstance(environment, list) or not all(isinstance(v, str) for v in environment):
-        errors.append(f"{at} Check first environment must list deployed variable names")
+        errors.append(f"{at} Check first environment must list deployed variable names; set check_first.environment to a list of names")
     elif any(name not in environment for name in defaults):
-        errors.append(f"{at} Check first must read the deployed value of {', '.join(defaults)}: the limit of '{component.get('name')}' is the code's default for it")
+        errors.append(f"{at} Check first must read the deployed value of {', '.join(defaults)}: the limit of '{component.get('name')}' is the code's default for it; "
+                      f"set check_first.environment to {json.dumps(list(defaults))}")
     return errors
 
 
@@ -1583,9 +1609,9 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         return [f"{where} cards must be objects"], {}
     failures = []
     if set(document) != {"cards"}:
-        failures.append(f"{where} has fields outside the cards array")
+        failures.append(f"{where} has fields outside the cards array; move them into a card or remove them")
     if len(cards) > MAX_CARDS:
-        failures.append(f"{where} has {len(cards)} cards; at most {MAX_CARDS} (one decision, up to two further)")
+        failures.append(f"{where} has {len(cards)} cards; at most {MAX_CARDS} (one decision, up to two further): remove the last {len(cards) - MAX_CARDS}")
     computed = {"cards": [], "previous_run": None}
     try:
         normal = json.loads(json.dumps(model))
@@ -1594,7 +1620,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
     except (ValueError, KeyError, TypeError, AttributeError):
         normal, rows = None, None  # the rejected model is reported by the capacity checks
     if rows and rows[None] is None:
-        failures.append("model.json has no target; a decision card needs the load the decision is for")
+        failures.append("model.json has no target; a decision card needs the load the decision is for: set target, for example \"10x\"")
     components = {c["name"]: c for c in normal["components"]} if normal else {}
     base = normal["baseline"] if normal else {}
     target = fresh[0].get("target") if fresh else None
@@ -1611,14 +1637,14 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         try:
             rendered = decision_card.render_card(card)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
-            failures.append(f"{at} cannot be rendered: {exc}")
+            failures.append(f"{at} cannot be rendered: {exc}; give that field the type the draft has")
             continue
         before = len(failures)
         words = sum(any(ch.isalnum() or ch == "_" for ch in word) for word in rendered.split())
         if words > MAX_CARD_WORDS:
-            failures.append(f"{at} has {words} words; at most {MAX_CARD_WORDS}")
+            failures.append(f"{at} has {words} words; at most {MAX_CARD_WORDS}: cut {words - MAX_CARD_WORDS} from context, change or check_first")
         if decision not in DECISIONS:
-            failures.append(f"{at} decision '{decision}' is not one of: {', '.join(DECISIONS)}")
+            failures.append(f"{at} decision '{decision}' is not one of: {', '.join(DECISIONS)}; keep the decision the draft gives")
         subject = card.get("component")
         component = components.get(subject, {}) if isinstance(subject, str) else {}
         computed["cards"].append({"decision": decision, "component": subject, "words": words})
@@ -1627,15 +1653,16 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         if missing:
             failures.append(f"{at} missing fields: {', '.join(missing)}")
         if type(card.get("conditional", False)) is not bool:
-            failures.append(f"{at} conditional must be a boolean")
+            failures.append(f"{at} conditional must be a boolean; keep the draft's value")
         if not component:
-            failures.append(f"{at} Why does not name a modelled component by its label in model.json")
+            failures.append(f"{at} Why does not name a modelled component by its label in model.json; set component to a component name "
+                            "from model.json, as the draft does")
             continue
         if not LABEL.fullmatch(str(card.get("label", ""))) or card.get("label") != component.get("label"):
             failures.append(f"{at} Why names '{subject}' incorrectly; use its label '{component.get('label')}'")
         rate = RATE.search(rendered.replace("*", "").replace("`", "")) if counted else None
         if rate:
-            failures.append(f"{at} states a rate ('{rate.group()}'); with baseline.users a card gives break points in active users only")
+            failures.append(f"{at} states a rate ('{rate.group()}'); with baseline.users a card gives break points in active users only: remove it")
         today, low = fails_today(base, component)
         defaults = env_defaults(component)
         row = rows[None][subject] if judged else {}
@@ -1663,19 +1690,20 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             return clean == point
         if required and not any(same_point(bp, point) for point in required):
             if user_point and component["type"] != "storage":
-                failures.append(f"{at} Why does not state the break point of '{subject}' in active users as capacity_calc.py words it: '{required[0]}'")
+                failures.append(f"{at} Why does not state the break point of '{subject}' in active users as capacity_calc.py words it: '{required[0]}'; set break_point to that")
             else:
                 units = " in GB" if component["type"] == "storage" else ""
-                failures.append(f"{at} Why does not state the break point of '{subject}'{units} as capacity_calc.py prints it: '{required[0]}'")
+                failures.append(f"{at} Why does not state the break point of '{subject}'{units} as capacity_calc.py prints it: '{required[0]}'; set break_point to that")
         if component["type"] == "storage" and user_point and not same_point(card.get("break_users"), user_point):
-            failures.append(f"{at} Why does not state the break point of '{subject}' in active users as capacity_calc.py words it: '{user_point}'")
+            failures.append(f"{at} Why does not state the break point of '{subject}' in active users as capacity_calc.py words it: '{user_point}'; set break_users to that")
         if guessed and decision == "measure first" and card.get("conditional") is not True:
-            failures.append(f"{at} Why must qualify the target as conditional on today's traffic")
+            failures.append(f"{at} Why must qualify the target as conditional on today's traffic; set conditional to true")
         if subject in subjects:
-            failures.append(f"{at} is about '{subject}' again; further cards are for independent decisions")
+            failures.append(f"{at} is about '{subject}' again; further cards are for independent decisions: remove this card")
         subjects.append(subject)
         if n == 1 and first and subject not in urgent:
-            failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' or a component that can fail at the target")
+            failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' or a component that can fail at the target: "
+                            "start again from the draft capacity_calc.py --emit-card writes")
         observation = card.get("check_first") or {}
         if n == 1 and today and decision in DECISIONS:
             storage = components[subject]["type"] == "storage"
@@ -1689,7 +1717,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
                     "the decision is measure first")
             elif observation.get("method") == "load_test":
                 failures.append(f"{at} Check first must name a measurement from the running system, not a load test: "
-                                "the model cannot say the system works at today's load")
+                                "the model cannot say the system works at today's load; set check_first.method to live")
         elif guessed and decision in DECISIONS and decision != "measure first":
             failures.append(f"{at} decision '{decision}' rests on a guessed load: baseline.status is "
                             f"{base.get('status')}; the decision is measure first until a measured or user-provided "
@@ -1709,34 +1737,35 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             over = [f"{name} at {row['utilization']:.0%}" for name, row in rows[None].items() if row["status"] != "ok"]
             risky = [name for name, row in rows["low"].items() if row["status"] == "fail"]
             if decision == "keep" and n > 1:
-                failures.append(f"{at} decision 'keep' belongs on the first card only")
+                failures.append(f"{at} decision 'keep' belongs on the first card only; remove this card")
             elif decision == "keep" and (over or risky):
                 failures.append(f"{at} decision 'keep' does not match capacity.json: every modelled component must "
                                 "stay under the warn level at the target, and " + (
                                     ", ".join(over) + " of its limit" if over else
-                                    f"{', '.join(risky)} can fail there at the low end of an assumed input"))
+                                    f"{', '.join(risky)} can fail there at the low end of an assumed input")
+                                + "; keep the decision the draft gives")
             elif decision not in allowed:
                 failures.append(f"{at} decision '{decision}' does not match capacity.json: '{subject}' {reason}; "
                                 f"the decision is {' or '.join(sorted(allowed))}")
         evidence = card.get("evidence")
         basis = component.get("limit_basis", "evidence")
         if not isinstance(evidence, dict):
-            failures.append(f"{at} Why needs one citation or the basis of its limit")
+            failures.append(f"{at} Why needs one citation or the basis of its limit; keep the draft's evidence")
         elif basis == "evidence":
             if evidence.get("basis", "evidence") != "evidence" or "limit" in evidence or "url" in evidence:
-                failures.append(f"{at} Why needs evidence from the cited lines for '{subject}'")
+                failures.append(f"{at} Why needs evidence from the cited lines for '{subject}'; set evidence to one of its model.json evidence entries")
             if not nonempty(evidence.get("cite")) or not nonempty(evidence.get("quote")):
-                failures.append(f"{at} Why needs one citation: path:line and the quoted text")
+                failures.append(f"{at} Why needs one citation: path:line and the quoted text; set evidence.cite and evidence.quote from model.json")
             else:
                 error = evidence_error(repo, evidence)
                 if error:
                     failures.append(f"{at} Why: {error}")
         elif evidence.get("cite") or evidence.get("quote"):
-            failures.append(f"{at} Why cites a file, but the limit of '{subject}' is {basis}")
+            failures.append(f"{at} Why cites a file, but the limit of '{subject}' is {basis}; keep the draft's evidence")
         elif basis == "assumed" and (evidence.get("basis") != basis or evidence.get("limit") != component["limit"]):
-            failures.append(f"{at} Why must say the limit of '{subject}' is assumed")
+            failures.append(f"{at} Why must say the limit of '{subject}' is assumed; set evidence to {{\"basis\": \"assumed\", \"limit\": {component['limit']:g}}}")
         elif basis == "documented" and (evidence.get("basis") != basis or not evidence.get("url") or evidence["url"] != component.get("source_url")):
-            failures.append(f"{at} Why must give the source of the documented limit of '{subject}'")
+            failures.append(f"{at} Why must give the source of the documented limit of '{subject}'; set evidence to {{\"basis\": \"documented\", \"url\": \"{component.get('source_url')}\"}}")
         if "change" not in card:
             failures.append(f"{at} is missing Change")
         else:
@@ -1744,7 +1773,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         cost = card.get("cost")
         amount = cost.get("amount") if isinstance(cost, dict) else None
         if not isinstance(cost, dict) or "amount" not in cost or (amount is not None and not number(amount)) or not re.fullmatch("[A-Z]{3}", str(cost.get("currency", ""))):
-            failures.append(f"{at} Cost must be a monthly amount or 'unknown' with a currency")
+            failures.append(f"{at} Cost must be a monthly amount or 'unknown' with a currency; set cost to {{\"amount\": <number or null>, \"currency\": \"USD\"}}")
         elif decision == "change a setting" and amount is not None and not (n == 1 and (first_step(plan) or first_step(next_plan))):
             failures.append(f"{at} Cost needs billing evidence for this setting change in its plan step; write 'unknown'")
         elif amount and not priced:
@@ -1757,11 +1786,11 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             if not isinstance(following, str) or following not in components or not nonempty(after.get("break_point")):
                 failures.append(f"{at} Next limit after this must name a modelled component by its label and give its break point")
             elif after.get("label") != components[following].get("label"):
-                failures.append(f"{at} Next limit after this must use the label '{components[following].get('label')}'")
+                failures.append(f"{at} Next limit after this must use the label '{components[following].get('label')}'; set next_limit.label to it")
         elif after.get("status") not in ("none", "unknown") or any(after.get(k) is not None for k in ("component", "label", "break_point")):
             failures.append(f"{at} Next limit after this must name a modelled component by its label, or say none or unknown")
         if not isinstance(after.get("shortfall"), bool):
-            failures.append(f"{at} next_limit.shortfall must be a boolean")
+            failures.append(f"{at} next_limit.shortfall must be a boolean; set it to true when the target still fails after the change, else false")
         if n == 1 and decision in CHANGES:
             verified = priced if isinstance(priced, dict) else {}
             if decision == "change a setting" and not first_step(plan):
@@ -1794,9 +1823,9 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
     if previous and line:
         computed["previous_run"] = str(previous)
         if squash(line.split(":", 1)[1]).rstrip(".").lower() != squash(since).rstrip(".").lower():
-            failures.append(f"{where} card 1 needs the line compare_runs.py prints for the previous run: '{line}'")
+            failures.append(f"{where} card 1 needs the line compare_runs.py prints for the previous run: '{line}'; set since_last_run to the text after 'Since last run: '")
     elif since:
-        failures.append(f"{where} card 1 has a 'Since last run' line but there is no previous run next to this one")
+        failures.append(f"{where} card 1 has a 'Since last run' line but there is no previous run next to this one; remove since_last_run")
     return failures, computed
 
 
@@ -1914,7 +1943,7 @@ def check_cpu(model, deployment, where="model.json"):
                                              ("verify_with", str(c.get("verify_with") or "").strip())) if not ok]
             if missing:
                 failures.append(f"{at}: CPU time is not measured, so it needs {' and '.join(missing)} (the CPU "
-                                "measurement that replaces the assumption)")
+                                "measurement that replaces the assumption): add them, taking the range from limits.md")
         if c.get("quota_status") == "verified" and not live:
             failures.append(f"{at}: quota_status is verified but deployment.json does not show the live deployment "
                             "verified; use configured")
@@ -1922,7 +1951,8 @@ def check_cpu(model, deployment, where="model.json"):
 
 
 def check_contention(model, where="model.json"):
-    return [f"{where} concurrency component '{c.get('name', '?')}' is not measured and has no verify_with load test"
+    return [f"{where} concurrency component '{c.get('name', '?')}' is not measured and has no verify_with load test; "
+            "set verify_with to the measurement that would confirm its hold time"
             for c in model.get("components", [])
             if c.get("type") == "concurrency" and c.get("basis") != "measured" and not c.get("verify_with")]
 
@@ -1943,17 +1973,18 @@ def check_costs(prices, plan, pages, since):
                 and not verified.intersection(step.get("price_refs") or []) \
                 and step.get("cost_status") not in ("unverified", "unknown"):
             failures.append(f"plan.json step {i} costs {delta} but cites no verified price "
-                            "and cost_status is not unverified/unknown")
+                            "and cost_status is not unverified/unknown; add the verified price id to price_refs, or set "
+                            "cost_status to unverified")
     cited = sorted({currency[ref] for step in plan.get("steps", []) if isinstance(step, dict)
                     for ref in step.get("price_refs") or [] if isinstance(ref, str) and currency.get(ref)})
     if len(cited) > 1:
         failures.append(f"plan.json cites prices in mixed currencies ({', '.join(cited)}); "
-                        "step costs cannot be summed and are never converted")
+                        "step costs cannot be summed and are never converted: cite prices in one currency")
     plan_currency = str(plan.get("currency") or "USD").upper()
     other = [c for c in cited if c != plan_currency]
     if other:
         failures.append(f"plan.json currency {plan_currency} differs from cited price currency "
-                        f"{', '.join(other)}; costs are never converted")
+                        f"{', '.join(other)}; costs are never converted: set plan.json currency to {other[0]}")
     return failures, computed
 
 
@@ -2085,8 +2116,8 @@ def main(argv=None):
     needed = {"quick": ("model.json", "REPORT.md", "capacity.json"),
               "card": ("model.json", "capacity.json", "decision.json", "decision.md")}.get(
         args.mode, ("model.json", "plan.json", "REPORT.md", "architecture.md", "prices.json", "capacity.json"))
-    failures = [f"{n} is missing" for n in needed if art[n] is None]
-    failures += [f"{n} must be a JSON object" for n in ("model.json", "plan.json", "deployment.json",
+    failures = [f"{n} is missing; {MAKE.get(n, 'write it as full-report.md says')}" for n in needed if art[n] is None]
+    failures += [f"{n} must be a JSON object; rewrite it as one {{...}}" for n in ("model.json", "plan.json", "deployment.json",
                                                          "infra-coverage.json", "prices.json", "capacity.json")
                  if art[n] is not None and not isinstance(art[n], dict)]
     # Without a model, the checks that read it would only repeat that it is missing; the rest still run.
@@ -2113,7 +2144,7 @@ def main(argv=None):
             if modelled:
                 capacity_calc.analyze(model)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            failures.append(f"capacity_calc rejected model: {exc}")
+            failures.append(f"capacity_calc rejected model: {exc}; fix model.json, then rerun capacity_calc.py")
     else:
         plan_failures, computed_plan = check_plan(model, plan) if modelled else ([], {})
         failures += plan_failures + (check_provided(model, plan, art["prices.json"]) if modelled else [])
@@ -2126,7 +2157,7 @@ def main(argv=None):
     failures += check_price_provider(art["prices.json"], art["deployment.json"], art["REPORT.md"])
     failures += check_doc_quotes(repo, {name: value for name, value in docs.items() if name != "decision.md"})
     if quick and art["REPORT.md"] and not QUICK_RUN.search(art["REPORT.md"]):
-        failures.append("REPORT.md does not say this is a quick run (no prices, no plan)")
+        failures.append("REPORT.md does not say this is a quick run (no prices, no plan); add the words \"quick run\"")
     fresh = fresh_capacity(model, art["prices.json"])
     failures += check_capacity(art["capacity.json"], fresh)
     failures += check_report(model, plan, art["REPORT.md"], fresh)
@@ -2141,15 +2172,15 @@ def main(argv=None):
         try:
             rendered = decision_card.render(document)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
-            failures.append(f"decision.json cannot be rendered: {exc}")
+            failures.append(f"decision.json cannot be rendered: {exc}; give that field the type the draft has, then run decision_card.py")
         else:
             if art["decision.md"] != rendered and art["decision.md"] is not None:
-                failures.append("decision.md differs from decision.json; render the card again")
+                failures.append(f"decision.md differs from decision.json; {MAKE['decision.md']} again")
             failures += check_report(model, plan, rendered, fresh, "decision.md", headline=False)
             if art["decision.md"] is None and args.mode != "card":
-                failures.append("decision.md is missing")
+                failures.append(f"decision.md is missing; {MAKE['decision.md']}")
     elif art["decision.md"] is not None and args.mode != "card":
-        failures.append("decision.json is missing")
+        failures.append(f"decision.json is missing; {MAKE['decision.json']}")
     return report_failures(out, args.mode, failures, computed)
 
 

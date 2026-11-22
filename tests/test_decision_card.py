@@ -350,7 +350,8 @@ class SinceLastRunTests(CardCase):
     def test_line_is_required_when_a_previous_run_exists(self):
         code, checks, out = self.check("docker_postgres", self.with_previous(CHANGE), mode="card")
         self.assertEqual(checks["failures"], [
-            f"decision.json card 1 needs the line compare_runs.py prints for the previous run: '{self.LINE}'"])
+            f"decision.json card 1 needs the line compare_runs.py prints for the previous run: '{self.LINE}'; "
+            "set since_last_run to the text after 'Since last run: '"])
         self.assertEqual(checks["computed"]["decision"]["previous_run"], str(out.parent / "earlier"))
 
     def test_line_copied_from_compare_runs_passes(self):
@@ -1039,7 +1040,8 @@ class EnvDefaultTests(CardCase):
                                          after=following())
         self.assertEqual(code, 1)
         self.assertIn("decision.json card 1 Check first must read the deployed value of POOL_SIZE: the limit of "
-                      f"'{POOL_NAME}' is the code's default for it", checks["failures"])
+                      f"'{POOL_NAME}' is the code's default for it; set check_first.environment to [\"POOL_SIZE\"]",
+                      checks["failures"])
 
 
 class ShortfallTests(CardCase):
@@ -1185,7 +1187,8 @@ class CheckCpuTests(unittest.TestCase):
     def test_missing_telemetry_needs_a_range_and_the_measurement(self):
         failures = check_artifacts.check_cpu(self.model(ranges={}, verify_with=""), None)
         self.assertEqual(failures, [f"model.json cpu component '{CPU_NAME}': CPU time is not measured, so it needs "
-                                    "ranges.cpu_ms and verify_with (the CPU measurement that replaces the assumption)"])
+                                    "ranges.cpu_ms and verify_with (the CPU measurement that replaces the assumption): add "
+                                    "them, taking the range from limits.md"])
         measured = self.model(basis="measured", cpu_source="ops/cpu.json", ranges={}, verify_with="")
         self.assertEqual(check_artifacts.check_cpu(measured, None), [])
 

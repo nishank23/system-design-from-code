@@ -213,6 +213,25 @@ class MainTests(unittest.TestCase):
         code, out, _ = support.run_main(scan_repo.main, [str(repo), "--brief", "--kind", "timeout"])
         self.assertTrue(out.startswith("src/http.py:1 timeout=30 | client = Client(timeout=30)\n"), out)
 
+    def test_brief_ranks_the_request_path_first(self):
+        repo = make_repo(self, {"infra/main.tf": 'max_instances = 4\nallocated_storage = 20\n',
+                                "app/db.py": "engine = make(pool_size=10)\n",
+                                "Procfile": "web: gunicorn --workers 3 app:app\n"})
+        code, out, _ = support.run_main(scan_repo.main, [str(repo), "--brief"])
+        self.assertEqual([line.split(" ")[0] for line in out.strip().split("\n")[:-1]],
+                         ["Procfile:1", "app/db.py:1", "infra/main.tf:1", "infra/main.tf:2"])
+
+    def test_brief_is_capped_and_says_how_many_lines_it_left_out(self):
+        settings = "".join(f"max_instances = {n}\n" for n in range(scan_repo.BRIEF_LINES + 5))
+        repo = make_repo(self, {"infra/main.tf": settings, "app/db.py": "engine = make(pool_size=10)\n"})
+        code, out, _ = support.run_main(scan_repo.main, [str(repo), "--brief"])
+        lines = out.strip().split("\n")
+        self.assertEqual(len(lines), scan_repo.BRIEF_LINES + 1)
+        self.assertTrue(lines[0].startswith("app/db.py:1 "), lines[0])
+        self.assertIn("; 6 lower-ranked lines left out", lines[-1])
+        code, out, _ = support.run_main(scan_repo.main, [str(repo)])
+        self.assertEqual(len(json.loads(out)["candidates"]), scan_repo.BRIEF_LINES + 6)  # the JSON keeps them all
+
     def test_missing_directory_exits_2(self):
         code, out, err = support.run_main(scan_repo.main, ["/nonexistent/repo"])
         self.assertEqual((code, out), (2, ""))

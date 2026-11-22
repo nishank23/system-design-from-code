@@ -432,7 +432,8 @@ class CapacityFileTests(ArtifactCase):
     def test_missing_file_fails(self):
         checks, _ = self.assert_fails_with("terraform_lambda", lambda repo, out: (out / "capacity.json").unlink(),
                                            "capacity.json is missing")
-        self.assertEqual(checks["failures"], ["capacity.json is missing"])
+        self.assertEqual(checks["failures"], ["capacity.json is missing; run capacity_calc.py <out>/model.json "
+                                              "--format json > <out>/capacity.json"])
 
     def test_file_that_is_not_an_object_fails(self):
         self.assert_fails_with("terraform_lambda", lambda repo, out: (out / "capacity.json").write_text("[]"),
@@ -444,7 +445,7 @@ class CapacityFileTests(ArtifactCase):
             "terraform_lambda", raise_limit,
             "capacity.json first_failure differs from a fresh capacity_calc.py run on model.json")
         self.assertIn("capacity.json scenario '10x' differs from a fresh capacity_calc.py run on model.json "
-                      "(components: DynamoDB write capacity)", checks["failures"])
+                      "(components: DynamoDB write capacity); rerun capacity_calc.py on model.json and write its output to capacity.json, never edit it", checks["failures"])
         code, checks, _ = self.check("terraform_lambda", lambda repo, out: (
             raise_limit(repo, out), support.refresh_capacity(out),
             (out / "REPORT.md").write_text((out / "REPORT.md").read_text().replace("25 rps", "250 rps"))))
@@ -573,7 +574,7 @@ class ReportClaimTests(ArtifactCase):
     def test_report_must_state_the_break_point_as_printed(self):
         # The SMS share is assumed (10% to 50% of orders), so the break point is the conditional range.
         want = ("REPORT.md does not state the first failure's break point as the range capacity_calc.py prints: "
-                "'40 rps to 200 rps'")
+                "'40 rps to 200 rps'; copy it verbatim")
         for new in ("400 rps", "140 rps", "40.5 rps", "40 requests per second", "0.40 rps", "8x the baseline"):
             with self.subTest(new=new):
                 checks, _ = self.assert_fails_with("firebase_functions", replace_in_report("40 rps", new), want)
@@ -687,8 +688,8 @@ class CurrencyTests(ArtifactCase):
         checks, _ = self.assert_fails_with(
             "docker_postgres", lambda repo, out: self.add_euro_price(out),
             "plan.json cites prices in mixed currencies (EUR, USD); step costs cannot be summed and are never converted")
-        self.assertIn("plan.json currency USD differs from cited price currency EUR; costs are never converted",
-                      checks["failures"])
+        self.assertIn("plan.json currency USD differs from cited price currency EUR; costs are never converted: "
+                      "set plan.json currency to EUR", checks["failures"])
         self.assertEqual(len(checks["failures"]), 2)
         self.assertEqual(checks["computed"]["prices"]["status"], "complete")
 
@@ -793,7 +794,7 @@ class BadInputTests(ArtifactCase):
             (out / "plan.json").unlink()
 
         checks, _ = self.assert_fails_with("docker_postgres", remove, "model.json is missing")
-        self.assertIn("plan.json is missing", checks["failures"])
+        self.assertIn("plan.json is missing; write it as full-report.md says", checks["failures"])
         self.assertEqual(checks["computed"]["plan"], {})
 
     def test_without_a_model_only_the_missing_artifacts_are_reported(self):
@@ -803,7 +804,8 @@ class BadInputTests(ArtifactCase):
             (out / "decision.json").write_text('{"cards":[{"decision":"keep"}]}')
             (out / "decision.md").write_text(check_artifacts.decision_card.render({"cards": [{"decision": "keep"}]}))
         checks, _ = self.assert_fails_with("docker_postgres", remove, "model.json is missing", mode="card")
-        self.assertEqual(checks["failures"][:2], ["model.json is missing", "capacity.json is missing"])
+        self.assertEqual([f.split(";")[0] for f in checks["failures"][:2]],
+                         ["model.json is missing", "capacity.json is missing"])
         rest = checks["failures"][2:]  # what does not need the model is still reported in the same pass
         self.assertTrue(any("missing" in failure and "component" in failure for failure in rest), rest)
 
@@ -820,7 +822,7 @@ class BadInputTests(ArtifactCase):
                 checks, _ = self.assert_fails_with(
                     "docker_postgres", lambda repo, out, t=text: (out / "deployment.json").write_text(t),
                     "deployment.json must be a JSON object")
-                self.assertNotIn("deployment.json is missing", checks["failures"])
+                self.assertFalse(any(f.startswith("deployment.json is missing") for f in checks["failures"]))
 
     def test_coverage_that_is_not_an_object(self):
         for text in ("[]", '[{"path": "Dockerfile"}]', '"complete"', "3"):
@@ -828,7 +830,7 @@ class BadInputTests(ArtifactCase):
                 checks, out = self.assert_fails_with(
                     "docker_postgres", lambda repo, out, t=text: (out / "infra-coverage.json").write_text(t),
                     "infra-coverage.json must be a JSON object")
-                self.assertNotIn("infra-coverage.json is missing", checks["failures"])
+                self.assertFalse(any(f.startswith("infra-coverage.json is missing") for f in checks["failures"]))
                 self.assertEqual(checks["computed"]["coverage"]["status"], "partial")
                 self.assertEqual((out / "infra-coverage.json").read_text(), text)  # not overwritten
 
@@ -855,7 +857,7 @@ def with_range(low=20, high=80, **more):
 class RangeHeadlineTests(ArtifactCase):
     """An assumed input drives the first failure: the headline is the calculator's range."""
     WANT = ("REPORT.md does not state the first failure's break point as the range capacity_calc.py prints: "
-            "'500 rps to 2000 rps'")
+            "'500 rps to 2000 rps'; copy it verbatim")
 
     def both(self, *changes):
         return lambda repo, out: [change(repo, out) for change in changes]
@@ -997,12 +999,12 @@ class QuickModeTests(ArtifactCase):
         code, checks, _ = self.check("docker_postgres", quick_run(QUICK_LINE))
         self.assertEqual((code, checks["mode"]), (1, "full"))
         for name in OMITTED:
-            self.assertIn(f"{name} is missing", checks["failures"])
+            self.assertTrue(any(f.startswith(f"{name} is missing; ") for f in checks["failures"]), checks["failures"])
         code, checks, _ = self.check("docker_postgres")
         self.assertEqual((code, checks["mode"]), (0, "full"))
 
     def test_report_must_say_it_is_a_quick_run(self):
-        want = "REPORT.md does not say this is a quick run (no prices, no plan)"
+        want = 'REPORT.md does not say this is a quick run (no prices, no plan); add the words "quick run"'
         checks, _ = self.assert_fails_with("docker_postgres", quick_run(), want, mode="quick")
         self.assertEqual(checks["failures"], [want])
         for line in ("This was a **quick run**.", "Quick mode: capacity only."):
