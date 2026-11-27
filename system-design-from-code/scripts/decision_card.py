@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 
-INPUT_NAMES = {"hold_ms": "how long a request holds it", "cpu_ms": "CPU seconds per request",
+INPUT_NAMES = {"hold_ms": "mean hold time", "cpu_ms": "CPU seconds per request",
                "background_cpu_ms": "CPU seconds of the background work per request",
                "background_vcpu": "the background CPU draw", "per_request": "uses per request",
                "per_request_mb": "memory per request", "hit_ratio": "the cache hit ratio"}
@@ -73,6 +73,35 @@ def format_cost(cost):
     return monthly_amount(numeric(amount, "cost.amount"), text(cost.get("currency"), "cost.currency")) + " per month"
 
 
+def format_work(value):
+    work = obj(value, "work")
+    endpoint = code(text(work["endpoint"], "work.endpoint"))
+    kind = work["kind"]
+    unit = {"concurrency": "slots", "memory": "MB", "cpu": "vCPUs"}.get(kind, "units")
+    demand = f"{numeric(work['demand'], 'work.demand'):g} {unit}"
+    load = (fmt_point(work["traffic"], work["traffic_unit"]) if work.get("show_rate") else
+            f"{work['share']:.0%} of traffic")
+    growth = f" × {work['growth_factor']:g} growth factor" if work["growth_factor"] != 1 else ""
+    if "jobs_per_success" in work:
+        fanout = obj(work["jobs_per_success"], "work.jobs_per_success")
+        jobs = f"{fanout['value']:g} jobs/success"
+        if "range" in fanout:
+            span = fanout["range"]
+            jobs += f" ({span['low']:g}–{span['high']:g} assumed)"
+        rate = (f" = {work['successes_per_second']:g} successes/s, yielding {work['jobs_per_second']:g} jobs/s"
+                if work.get("show_rate") else "")
+        return (f"{endpoint} at {load} × {work['success_rate']:.0%} success{rate} with {jobs}. "
+                f"At {work['duration_ms']:g} ms/job{growth}, it uses {demand}.")
+    amount = "MB" if kind == "memory" else "uses"
+    factors = [f"{load}", f"{work['per_request']:g} {amount}/request"]
+    if work.get("duration_ms") is not None:
+        factors.append(f"{work['duration_ms']:g} ms")
+    if "miss_ratio" in work:
+        factors.append(f"{work['miss_ratio']:.0%} misses")
+    share = f" ÷ {work['instances']:g} instances" if "instances" in work else ""
+    return f"{endpoint} contributes {demand} from {' × '.join(factors)}{growth}{share}."
+
+
 def why(card):
     label = text(card.get("label"), "label")
     point = text(card.get("break_point"), "break_point")
@@ -94,7 +123,8 @@ def why(card):
         source = f"{code(text(evidence['cite'], 'evidence.cite'))} sets {code(text(evidence['quote'], 'evidence.quote'))}."
     else:
         source = ""
-    return " ".join(part for part in (opening, source) if part)
+    work = format_work(card["work"]) if card.get("work") else ""
+    return " ".join(part for part in (opening, source, work) if part)
 
 
 def format_change(card):
@@ -116,11 +146,47 @@ def format_change(card):
     return description or "<fill: the exact resource to add: type, size, count>"
 
 
+def measurement_name(measurement):
+    measurement = obj(measurement, "measurement")
+    key = text(measurement.get("input"), "measurement.input")
+    label = text(measurement.get("label"), "measurement.label")
+    if not key or not label:
+        raise ValueError("a measurement needs an input and component label")
+    if key.startswith("jobs_per_success:"):
+        return f"jobs per successful {key.split(':', 1)[1]} for {label}"
+    return f"{INPUT_NAMES.get(key, key)} for {label}"
+
+
+def format_outcome(value):
+    if not isinstance(value, dict):
+        return text(value, "check_first.outcome")
+    action = value.get("action")
+    if action == "keep":
+        return "keep the current capacity"
+    if action == "change":
+        label = text(value.get("label"), "check_first.outcome.label")
+        intervention = text(value.get("intervention"), "check_first.outcome.intervention")
+        if label and intervention:
+            return f"{intervention} for {label}"
+        raise ValueError("check_first.outcome for a change needs its component label and intervention")
+    if action == "measure first":
+        measurements = value.get("measurements")
+        if isinstance(measurements, list) and measurements:
+            names = " and ".join(map(measurement_name, measurements))
+            return f"measure {names} before choosing a change"
+        raise ValueError("check_first.outcome for measure first needs additional measurements")
+    raise ValueError("check_first.outcome.action must be keep, change or measure first")
+
+
 def format_check(check, conditional):
     check = obj(check, "check_first")
-    what, source, window, instrument, outcome = (
-        text(check.get(key), f"check_first.{key}") for key in ("what", "source", "window", "instrument", "outcome")
+    what, source, window, instrument = (
+        text(check.get(key), f"check_first.{key}") for key in ("what", "source", "window", "instrument")
     )
+    outcome = check.get("outcome")
+    structured = isinstance(outcome, dict)
+    outcome_text = format_outcome(outcome)
+    metric = obj(check["metric"], "check_first.metric") if check.get("metric") is not None else None
     environment = check.get("environment", [])
     if not isinstance(environment, list) or not all(isinstance(name, str) for name in environment):
         raise ValueError("check_first.environment must be an array of variable names")
@@ -132,12 +198,15 @@ def format_check(check, conditional):
         if threshold.get("value") is not None:
             value = numeric(threshold["value"], "check_first.threshold.value")
             unit = text(threshold.get("unit"), "check_first.threshold.unit")
-            point = (fmt_users(value) if unit == "active users" else
-                     fmt_point(value, unit).strip())
+            if structured:
+                point = f"{str(value).removesuffix('.0')} {unit}".strip()
+            else:
+                point = fmt_users(value) if unit == "active users" else fmt_point(value, unit).strip()
             operator = text(threshold.get("operator"), "check_first.threshold.operator")
             when = f"{operator} {point}".strip()
 
-    if not (what and source and window) or (not when and not conditional):
+    requires_threshold = not conditional and not (structured and outcome.get("action") == "measure first")
+    if not (what and source and window) or requires_threshold and not when:
         if environment_text:
             hint = environment_text + (f", a limit under {value:g} fails at the target" if when else "")
         elif check.get("input") == "cpu_ms":
@@ -153,6 +222,20 @@ def format_check(check, conditional):
         return f"<fill: {hint}>"
 
     parts = [f"{what} from {source} over {window}."]
+    if metric is not None:
+        name = code(text(metric.get("name"), "check_first.metric.name"))
+        flags = metric.get("flags", [])
+        if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+            raise ValueError("check_first.metric.flags must be an array of variable names")
+        fallback = text(metric.get("fallback"), "check_first.metric.fallback")
+        if flags:
+            condition = ", ".join(code(flag) for flag in flags)
+            verb = "permits" if len(flags) == 1 else "permit"
+            parts[0] = f"For {what}, use {name} at {source} over {window} if {condition} {verb} it and the exporter serves it."
+        else:
+            parts[0] = f"For {what}, use {name} from {source} over {window}."
+        if fallback:
+            parts.append(f"If unavailable, {fallback.rstrip('.')}.")
     if instrument:
         parts.append(f"If needed, instrument {instrument}.")
     if environment_text:
@@ -161,9 +244,9 @@ def format_check(check, conditional):
         if conditional and operator == "at least":
             parts.append(f"Today's threshold is {point}.")
             when = "at or above it"
-        parts.append((when[:1].upper() + when[1:] + (f", {outcome}" if outcome else "")).rstrip(".") + ".")
-    elif outcome:
-        parts.append(outcome.rstrip(".") + ".")
+        parts.append((when[:1].upper() + when[1:] + (f", {outcome_text}" if outcome_text else "")).rstrip(".") + ".")
+    elif outcome_text:
+        parts.append((outcome_text[:1].upper() + outcome_text[1:] if structured else outcome_text).rstrip(".") + ".")
     return " ".join(parts)
 
 

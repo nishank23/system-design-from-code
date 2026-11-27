@@ -1,0 +1,21 @@
+{
+ "name": "shop-web, Next.js on Vercel (fixture)",
+ "baseline": {"load": 50, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+              "status": "user-provided", "source": "user reported 50 API requests per second at peak"},
+ "scenarios": [1, 10, 100],
+ "target": "10x",
+ "warn_at": 0.7,
+ "components": [
+  {"name": "postgres connections", "label": "database connection limit", "type": "concurrency",
+   "limit": 100, "limit_basis": "evidence",
+   "limit_source": "DATABASE_MAX_CONNECTIONS=100 on the direct endpoint (.env.example:3); each function instance opens its own pool of up to 10, and Vercel adds instances with traffic, so the pools do not bound it",
+   "per_request": 1, "hold_ms": 80, "basis": "assumed", "verify_with": "connections in use from pg_stat_activity at the daily peak",
+   "evidence": [{"cite": ".env.example:3", "quote": "DATABASE_MAX_CONNECTIONS=100"},
+                {"cite": "lib/db.ts:4", "quote": "new Pool({ connectionString: process.env.DATABASE_URL, max: 10 })"}]},
+  {"name": "vercel function concurrency", "label": "serverless function instances", "type": "concurrency",
+   "limit": 1000, "limit_basis": "assumed",
+   "limit_source": "assumed account concurrency; each request runs up to maxDuration 10 s (vercel.json:3)",
+   "per_request": 1, "hold_ms": 300, "basis": "assumed", "verify_with": "concurrent executions on the Vercel usage page at the daily peak",
+   "evidence": [{"cite": "vercel.json:3", "quote": "\"maxDuration\": 10, \"memory\": 1024"}]}
+ ]
+}

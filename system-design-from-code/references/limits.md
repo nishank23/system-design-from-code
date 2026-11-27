@@ -20,6 +20,49 @@ Read when choosing component limits in Stage 3. These are starting points, not f
 | Google Workspace sending | 2,000 messages per day per user | Lower for trial accounts. |
 | Amazon SES sandbox | 200 messages per 24 hours, 1 per second | Request production access before cutting over. |
 
+## Managed database and cache limits by size
+
+Use these with `limit_basis: documented`: `source_url` is the linked page and `checked` its date, 2026-11-27. The size comes from the infrastructure (`instance_class`, `node_type`, `tier`: `scan_repo.py` lists them as `instance_size`). A parameter group or database flag that sets `max_connections` overrides the default; cite it as evidence instead.
+
+Formulas, from their sources:
+
+- RDS for PostgreSQL and Aurora PostgreSQL: `LEAST({DBInstanceClassMemory/9531392}, 5000)`. RDS for MySQL: `{DBInstanceClassMemory/12582880}`, about one connection per 12 MB. `DBInstanceClassMemory` is in bytes and is less than the class's memory, because the operating system and RDS reserve some: the table's values use the full memory, so they are upper bounds, and the running default is lower (AWS gives about 60 for MySQL on `db.t3.micro`, against 85 from 1 GiB). Read the deployed value with `SHOW max_connections;` before a card relies on it.
+- Aurora MySQL publishes a value per class instead of a formula; the table quotes it.
+- ElastiCache for Redis OSS and Valkey: `maxclients` is 65,000 except on the small types the page lists; `maxmemory`, the bytes available for data, is fixed per node type.
+- Cloud SQL for PostgreSQL sets the default from the memory of the largest instance in the chain of primaries: 25 at about 0.5 GB, 50 at about 1.7 GB, 100 from 3.75 to under 6 GB, 200 from 6 to under 7.5 GB, 400 from 7.5 to under 15 GB, 500 from 15 to under 30 GB, 600 from 30 to under 60 GB, 800 from 60 to under 120 GB, and 1,000 at 120 GB or more.
+
+| Service | Size | Memory | Default limit | Source |
+| --- | --- | --- | --- | --- |
+| RDS for PostgreSQL | `db.t4g.micro` | 1 GiB | at most 112 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for PostgreSQL | `db.t4g.small` | 2 GiB | at most 225 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for PostgreSQL | `db.t4g.medium` | 4 GiB | at most 450 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for PostgreSQL | `db.t4g.large` | 8 GiB | at most 901 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for PostgreSQL | `db.m6g.large` | 8 GiB | at most 901 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for PostgreSQL | `db.m6g.xlarge` | 16 GiB | at most 1,802 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for PostgreSQL | `db.r6g.large` | 16 GiB | at most 1,802 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for MySQL | `db.t4g.micro` | 1 GiB | at most 85 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for MySQL | `db.t4g.medium` | 4 GiB | at most 341 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for MySQL | `db.m6g.large` | 8 GiB | at most 682 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| RDS for MySQL | `db.r6g.large` | 16 GiB | at most 1,365 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| Aurora PostgreSQL | `db.t4g.medium` | 4 GiB | at most 450 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Managing.html#AuroraPostgreSQL.Managing.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| Aurora PostgreSQL | `db.r6g.large` | 16 GiB | at most 1,802 | [formula](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Managing.html#AuroraPostgreSQL.Managing.MaxConnections), [memory](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Summary.html) |
+| Aurora MySQL | `db.t4g.medium` | 4 GiB | 90 | [table](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.Managing.Performance.html#AuroraMySQL.Managing.MaxConnections) |
+| Aurora MySQL | `db.t4g.large` | 8 GiB | 135 | [table](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.Managing.Performance.html#AuroraMySQL.Managing.MaxConnections) |
+| Aurora MySQL | `db.r6g.large` | 16 GiB | 1,000 | [table](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.Managing.Performance.html#AuroraMySQL.Managing.MaxConnections) |
+| Aurora MySQL | `db.r6g.xlarge` | 32 GiB | 2,000 | [table](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.Managing.Performance.html#AuroraMySQL.Managing.MaxConnections) |
+| ElastiCache for Redis OSS or Valkey | `cache.t3.micro` | 0.5 GiB (536,870,912 bytes) `maxmemory` | 20,000 `maxclients` | [node-type parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) |
+| ElastiCache for Redis OSS or Valkey | `cache.t4g.micro` | 0.5 GiB (536,870,912 bytes) `maxmemory` | 20,000 `maxclients` | [node-type parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) |
+| ElastiCache for Redis OSS or Valkey | `cache.t3.small` | 1.37 GiB (1,471,026,299 bytes) `maxmemory` | 46,000 `maxclients` | [node-type parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) |
+| ElastiCache for Redis OSS or Valkey | `cache.t3.medium` | 3.09 GiB (3,317,862,236 bytes) `maxmemory` | 46,000 `maxclients` | [node-type parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) |
+| ElastiCache for Redis OSS or Valkey | `cache.m6g.large` | 6.38 GiB (6,854,542,746 bytes) `maxmemory` | 65,000 `maxclients` | [node-type parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) |
+| ElastiCache for Redis OSS or Valkey | `cache.r6g.large` | 13.07 GiB (14,037,181,030 bytes) `maxmemory` | 65,000 `maxclients` | [node-type parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) |
+| Cloud SQL for PostgreSQL | `db-f1-micro` | 0.6 GB | 25 | [max_connections by memory](https://docs.cloud.google.com/sql/docs/postgres/flags) |
+| Cloud SQL for PostgreSQL | `db-g1-small` | 1.7 GB | 50 | [max_connections by memory](https://docs.cloud.google.com/sql/docs/postgres/flags) |
+| Cloud SQL for PostgreSQL | `db-custom-1-3840` | 3.75 GB | 100 | [max_connections by memory](https://docs.cloud.google.com/sql/docs/postgres/flags) |
+| Cloud SQL for PostgreSQL | `db-custom-2-7680` | 7.5 GB | 400 | [max_connections by memory](https://docs.cloud.google.com/sql/docs/postgres/flags) |
+| Cloud SQL for PostgreSQL | `db-custom-4-15360` | 15 GB | 500 | [max_connections by memory](https://docs.cloud.google.com/sql/docs/postgres/flags) |
+| Cloud SQL for MySQL | any tier | from the tier | not published per tier | [flags](https://docs.cloud.google.com/sql/docs/mysql/flags): read `SHOW VARIABLES LIKE "max_connections";` |
+
 ## Threads and workers per vCPU
 
 Starting points for `provided_by.units_per_host` when a plan step raises a thread, worker or connection limit and nothing in the repository or a measurement says what one host can carry. These are assumptions, not measurements: common practice for the runtime, not a provider's limit. Label a number taken from here `assumed`, give it a range, and name the measurement that replaces it (CPU and memory per process at peak, queue latency).

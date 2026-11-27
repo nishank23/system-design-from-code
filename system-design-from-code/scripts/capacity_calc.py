@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from decision_card import fmt_point, fmt_users  # noqa: E402  shared with the card renderer
+from decision_card import fmt_point, fmt_users, format_work  # noqa: E402  shared with the card renderer
 
 TYPES = ("throughput", "concurrency", "storage", "memory", "cache", "cpu")
 LOAD_TYPES = ("throughput", "cache")  # driven by baseline.load
@@ -46,7 +46,7 @@ RANGE_BASES = ("assumed", "theoretical")
 SENSITIVITY_INPUTS = ("limit", "per_request", "per_request_mb", "per_gb", "hold_ms", "hit_ratio", "cpu_ms",
                       "background_cpu_ms", "background_vcpu")
 SENSITIVITY_FACTORS = (0.5, 2)
-ENDPOINT_FIELDS = ("per_request", "per_request_mb", "hold_ms", "cpu_ms")  # what an endpoint may say about a component
+ENDPOINT_FIELDS = ("per_request", "per_request_mb", "hold_ms", "cpu_ms", "jobs_per_success")
 QUEUEING_MODELS = ("mmc",)
 LATENCY_CURVE = (0.7, 0.8, 0.9, 0.95)  # utilizations at which the p95 latency multiplier is reported
 P95_TAIL = 0.05
@@ -171,6 +171,7 @@ def validate_component(c, where):
             fail(f"{where} '{c['name']}'.queueing applies only to concurrency components")
         if c["limit"] < 1:
             fail(f"{where} '{c['name']}'.queueing needs a limit of at least 1 (the number of servers)")
+    _validate_replica_factor(c, where)
     ranges = c.get("ranges")
     if ranges is not None:
         if not isinstance(ranges, dict):
@@ -191,6 +192,37 @@ def validate_component(c, where):
 
 
 TIMED = {"concurrency": "hold_ms", "memory": "hold_ms", "cpu": "cpu_ms"}  # the time an endpoint's use costs
+
+
+def _job_fanout(value, where):
+    if not isinstance(value, dict) or set(value) - {"value", "basis", "range", "source"}:
+        fail(f"{where} needs a jobs-per-success value and either measurement evidence or an assumption range")
+    jobs = _number(value.get("value"), f"{where}.value")
+    if value.get("basis") == "measured":
+        _text(value.get("source"), f"{where}.source")
+        if "range" in value:
+            fail(f"{where}: measured fan-out uses its observed value without an assumption range")
+    else:
+        span = value.get("range")
+        if (value.get("basis") != "assumed" or not isinstance(span, dict) or set(span) != {"low", "high"}):
+            fail(f"{where}: unmeasured fan-out needs basis assumed and a non-flat assumption range")
+        low, high = (_number(span[end], f"{where}.range.{end}") for end in ("low", "high"))
+        if not low <= jobs <= high or low == high:
+            fail(f"{where}: unmeasured fan-out needs a non-flat assumption range containing the stated value")
+    return value
+
+
+def _endpoint_rollup(kind, rows):
+    field = "per_request_mb" if kind == "memory" else "per_request"
+    uses = [row["share"] * row["per_request"] for row in rows]
+    weights = [count * (row["duration_ms"] if kind in TIMED else 1) for count, row in zip(uses, rows)]
+    total_uses, work = sum(uses), sum(weights)
+    fields = {field: total_uses}
+    if kind in TIMED:
+        fields[TIMED[kind]] = work / total_uses if total_uses else 0.0
+    drivers = sorted(({"endpoint": row["endpoint"], "share_of_demand": weight / work if work else 0.0}
+                      for row, weight in zip(rows, weights)), key=lambda d: (-d["share_of_demand"], d["endpoint"]))
+    return fields, drivers
 
 
 def _compile_endpoints(model):
@@ -218,6 +250,9 @@ def _compile_endpoints(model):
         if share > 1:
             fail(f"{at} '{name}'.share must be at most 1 (a fraction of baseline.load)")
         total += share
+        success = e.get("success_rate")
+        if "success_rate" in e and _number(success, f"{at}.success_rate") > 1:
+            fail(f"{at}.success_rate must be at most 1")
         uses = e.get("components")
         if not isinstance(uses, dict) or not uses:
             fail(f"{at} '{name}'.components must map component names to their per-request use")
@@ -231,7 +266,15 @@ def _compile_endpoints(model):
             if not isinstance(use, dict) or set(use) - set(ENDPOINT_FIELDS):
                 fail(f"{where} must be an object of {ENDPOINT_FIELDS}")
             field = "per_request_mb" if kind == "memory" else "per_request"
-            per = _number(use.get(field, 1 if kind != "memory" else None), f"{where}.{field}")
+            jobs = None
+            if "jobs_per_success" in use:
+                if kind != "concurrency" or "per_request" in use or success is None or not _load_is_arrival(model["baseline"]):
+                    fail(f"{where}.jobs_per_success needs per-second endpoint traffic with success_rate and a concurrency resource; "
+                         "omit per_request so the fan-out determines it")
+                jobs = _job_fanout(use["jobs_per_success"], f"{where}.jobs_per_success")
+                per = success * jobs["value"]
+            else:
+                per = _number(use.get(field, 1 if kind != "memory" else None), f"{where}.{field}")
             hold, timed = None, TIMED.get(kind)
             if kind == "cpu" and "hold_ms" in use:
                 fail(f"{where}: a cpu component takes cpu_ms (CPU time), not hold_ms (wall time)")
@@ -241,26 +284,23 @@ def _compile_endpoints(model):
                 hold = _number(use[timed], f"{where}.{timed}")
             elif "hold_ms" in use or "cpu_ms" in use:
                 fail(f"{where}: hold_ms applies only to concurrency and memory components, cpu_ms only to cpu")
-            parts.setdefault(comp, []).append((name, share, per, hold))
+            row = {"endpoint": name, "share": share, "per_request": per, "duration_ms": hold}
+            if jobs is not None:
+                row.update(success_rate=success, jobs_per_success=jobs)
+            parts.setdefault(comp, []).append(row)
     if total > 1 + 1e-9:
         fail(f"endpoint shares add up to {total:g}; they are fractions of baseline.load and may total at most 1")
     for comp, rows in parts.items():
-        c, field = comps[comp], "per_request_mb" if comps[comp]["type"] == "memory" else "per_request"
-        weights = [share * per * (hold if hold is not None else 1) for _, share, per, hold in rows]
-        compiled = {field: sum(share * per for _, share, per, _ in rows)}
-        if c["type"] in TIMED:
-            # hold_ms (cpu_ms) weighted by each endpoint's uses, so per_request x time is the summed demand
-            checkouts = compiled[field]
-            compiled[TIMED[c["type"]]] = sum(w for w in weights) / checkouts if checkouts else 0.0
+        c = comps[comp]
+        if any("jobs_per_success" in row for row in rows) and "per_request" in (c.get("ranges") or {}):
+            fail(f"component '{comp}' has a per_request range as well as jobs_per_success; put fan-out uncertainty on the endpoint")
+        compiled, drivers = _endpoint_rollup(c["type"], rows)
         for key, value in compiled.items():
             if key in c and not math.isclose(c[key], value, rel_tol=1e-9, abs_tol=1e-12):
                 fail(f"component '{comp}'.{key} is {c[key]:g} but its endpoints give {value:g}; "
                      "leave it out and let the endpoints set it")
             c[key] = value
-        whole = sum(weights)
-        c["drivers"] = sorted(({"endpoint": name, "share_of_demand": (w / whole) if whole else 0.0}
-                               for (name, *_), w in zip(rows, weights)),
-                              key=lambda d: (-d["share_of_demand"], d["endpoint"]))
+        c.update(drivers=drivers, endpoint_work=rows)
 
 
 def _erlang_c(servers, offered):
@@ -618,10 +658,44 @@ def _rank(c, base):
     return math.inf
 
 
+def _fanout_input(row):
+    return f"jobs_per_success:{row['endpoint']}"
+
+
+def ranged_inputs(c):
+    """Stated values and plausible ranges, including each producing endpoint's own jobs-per-success count."""
+    inputs = {key: (c[key], span) for key, span in (c.get("ranges") or {}).items()}
+    for row in c.get("endpoint_work", ()):
+        fanout = row.get("jobs_per_success", {})
+        if "range" in fanout:
+            inputs[_fanout_input(row)] = (fanout["value"], fanout["range"])
+    return inputs
+
+
+def _with_inputs(c, values):
+    updated = c.copy()
+    if any(key.startswith("jobs_per_success:") for key in values):
+        rows = []
+        for row in c["endpoint_work"]:
+            key = _fanout_input(row)
+            if key in values:
+                jobs = {**row["jobs_per_success"], "value": values[key]}
+                row = {**row, "jobs_per_success": jobs, "per_request": row["success_rate"] * jobs["value"]}
+            rows.append(row)
+        prior, _ = _endpoint_rollup(c["type"], c["endpoint_work"])
+        fields, drivers = _endpoint_rollup(c["type"], rows)
+        # Keep an independently varied or planned aggregate hold time when recomputing the endpoint mix.
+        updated.update({key: value for key, value in fields.items() if c[key] == prior[key]})
+        updated.update(endpoint_work=rows, drivers=drivers)
+    updated.update({key: value for key, value in values.items() if key in c})
+    return updated
+
+
 def _variant(c, end):
     """c with each ranged input at the value that breaks earliest (end "low") or latest ("high")."""
     flip = {"low": "high", "high": "low"}
-    return {**c, **{k: span[end if k == "hit_ratio" else flip[end]] for k, span in (c.get("ranges") or {}).items()}}
+    return _with_inputs(c, {key: span[end if key == "hit_ratio" else flip[end]]
+                            for key, (_, span) in ranged_inputs(c).items()})
 
 
 def _spread(c, fn):
@@ -704,12 +778,12 @@ def _failure(components, base, threshold):
     out.update(component=c["name"], break_load=key)
     if c.get("drivers"):
         out["top_driver"] = c["drivers"][0]
-    if any(x.get("ranges") for x in components):
+    if any(ranged_inputs(x) for x in components):
         # Ranges only when the model has any, so a model without them gives the output it always did.
         spans = [(x, _spread(x, lambda v: _rank(v, base))) for x in sorted(components, key=lambda x: _rank(x, base))]
         mine = next(span for x, span in spans if x is c)
         edge = math.inf if mine["high"] is None else mine["high"]
-        out.update(break_load_range=mine, assumed_inputs=sorted(c.get("ranges") or {}),
+        out.update(break_load_range=mine, assumed_inputs=sorted(ranged_inputs(c)),
                    possible_first_failures=[{"component": x["name"], "break_load": span} for x, span in spans
                                             if span["low"] is not None and span["low"] <= edge])
         if "users" in base and not zero:
@@ -827,6 +901,50 @@ def _factors(model):
     return None
 
 
+def replica_factor(c):
+    """The component's replica bound from limit_factors, {"replicas", "max_replicas", "cite", "quote"}, or None."""
+    return next((f for f in c.get("limit_factors") or [] if isinstance(f, dict)), None)
+
+
+def _validate_replica_factor(c, where):
+    """A limit_factors entry may cite a replica bound: {"replicas": the count the limit uses, "max_replicas": the
+    bound the infrastructure lets it scale to (default replicas), "cite": "path:line", "quote": "..."}. Then the
+    limit is the product of the factors, so per replica it is limit / replicas."""
+    bounds = [f for f in c.get("limit_factors") or [] if isinstance(f, dict)]
+    if not bounds:
+        return
+    at = f"{where} '{c['name']}'.limit_factors"
+    if len(bounds) > 1:
+        fail(f"{at}: give one replica bound; multiply the others into it")
+    bound = bounds[0]
+    replicas = _number(bound.get("replicas"), f"{at} replica bound .replicas", positive=True)
+    if _number(bound.get("max_replicas", replicas), f"{at} replica bound .max_replicas", positive=True) < replicas:
+        fail(f"{at}: max_replicas must be at least replicas")
+    for key in ("cite", "quote"):
+        _text(bound.get(key), f"{at} replica bound .{key}")
+    values = [bound["replicas"] if isinstance(f, dict) else f for f in c["limit_factors"]]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in values) \
+            or not math.isclose(math.prod(values), c["limit"], rel_tol=1e-9):
+        product = math.prod(v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool))
+        fail(f"{at}: the factors, with the replica bound as its replicas, multiply to {product:g}, not the limit "
+             f"{c['limit']:g}; set limit to {product:g} or correct the factors")
+
+
+def shared_limit(components, name):
+    """The limit every replica of `name` shares, when its per-replica limit times its max_replicas exceeds it: a
+    component of the same type with no replica bound and a lower limit than that (the lowest one), else None.
+    Scaling out multiplies the replicated pool, not the limit they all draw on."""
+    comps = {c["name"]: c for c in components}
+    bound = replica_factor(comps.get(name) or {})
+    if not bound:
+        return None
+    pool = comps[name]
+    at_max = pool["limit"] / bound["replicas"] * bound.get("max_replicas", bound["replicas"])
+    shared = [c for c in components if c["name"] != name and c["type"] == pool["type"] and not replica_factor(c)
+              and c["limit"] < at_max]
+    return min(shared, key=lambda c: c["limit"])["name"] if shared else None
+
+
 def target_subject(scenario, overall_first):
     """The resource closest to or furthest over its limit at this target. Preserve the growth ranking on ties."""
     row = max(scenario["components"], key=lambda r: (r["utilization"], r["name"] == overall_first))
@@ -838,7 +956,7 @@ def _action(model, target):
     otherwise a change to the component at highest utilization there, by cutting the demand of an
     endpoint that drives at least DRIVER_SHARE of it, or by raising its limit."""
     base, comps = model["baseline"], {c["name"]: c for c in model["components"]}
-    scenario = _scenario_result(model, target)
+    scenario = _scenario_result(model, target, include_endpoint_work=False)
     first = min(model["components"], key=lambda c: _rank(c, base))["name"]
     if all(r["status"] == "ok" for r in scenario["components"]):
         return {"first_failure": first, "target_ready": scenario["ready"], "action": "keep", "component": None,
@@ -854,14 +972,24 @@ def _plan_of(entry):
     return entry["action"], entry["component"], entry["intervention"]
 
 
+def _contender_cases(least, most):
+    """At a fixed target, each component is most competitive at its highest demand and its rivals' lowest."""
+    for i, component in enumerate(most):
+        if component != least[i]:
+            yield (f"{component['name']} at its highest demand, others at their lowest",
+                   least[:i] + [component] + least[i + 1:])
+
+
+def _measurement(component, key):
+    return {"component": component["name"], "label": component.get("label") or component["name"], "input": key}
+
+
 def robustness(model, target):
     """Whether the assumed ranges can change what the target asks for. None without a target or ranges.
-    Works out the action for the stated inputs, every range at its earliest and at its latest break, and each ranged input
-    alone at its low and high (the sensitivity cases). Reports whether the first failure, target_ready or the
-    action changes; the deciding input, the first one that changes the action on its own; and the threshold:
-    the value of that input, between its stated value and the end that changes the action, where it changes."""
+    Find a threshold with the other inputs at their stated values. Check its outcome over the crossed interval
+    and the remaining ranges before recommending an action."""
     comps = model["components"]
-    ranged = [(i, key, span) for i, c in enumerate(comps) for key, span in (c.get("ranges") or {}).items()]
+    ranged = [(i, key, value, span) for i, c in enumerate(comps) for key, (value, span) in ranged_inputs(c).items()]
     if target is None or not ranged:
         return None
 
@@ -869,34 +997,90 @@ def robustness(model, target):
         return _action({**model, "components": components}, target)
 
     def one(i, key, value):
-        return [{**c, key: value} if j == i else c for j, c in enumerate(comps)]
+        return comps[:i] + [_with_inputs(comps[i], {key: value})] + comps[i + 1:]
+
+    def measurements(plans, measured=None):
+        contenders = {component for _, component, _ in plans}
+        pending = [_measurement(comps[i], key) for i, key, _, span in ranged
+                   if (i, key) != measured and span["low"] != span["high"]]
+        relevant = [item for item in pending if item["component"] in contenders]
+        return relevant if len(relevant) >= (1 if measured else 2) else pending
+
+    most, least = ([_variant(c, end) for c in comps] for end in ("low", "high"))
     cases = [("stated inputs", comps),
-             ("every assumed input at its earliest break", [_variant(c, "low") for c in comps]),
-             ("every assumed input at its latest break", [_variant(c, "high") for c in comps])]
+             ("every assumed input at its earliest break", most),
+             ("every assumed input at its latest break", least)]
     cases += [(f"{comps[i]['name']} {key} {span[end]:g}", one(i, key, span[end]))
-              for i, key, span in ranged for end in ("low", "high") if span[end] != comps[i][key]]
+              for i, key, stated_value, span in ranged for end in ("low", "high") if span[end] != stated_value]
+    if sum(a != b for a, b in zip(least, most)) > 1:
+        cases.extend(_contender_cases(least, most))
     rows = [{"case": name, **judge(components)} for name, components in cases]
     stated = rows[0]
+    plans = {_plan_of(r) for r in rows}
     out = {"cases": rows,
            "first_failure_changes": len({r["first_failure"] for r in rows}) > 1,
            "target_ready_changes": len({r["target_ready"] for r in rows}) > 1,
            "intervention_changes": len({(r["component"], r["intervention"]) for r in rows if r["action"] == "change"}) > 1,
-           "action_changes": len({_plan_of(r) for r in rows}) > 1, "deciding_input": None}
-    for i, key, span in ranged:
+           "action_changes": len(plans) > 1, "deciding_input": None}
+    if not out["action_changes"]:
+        return out
+    for i, key, stated_value, span in ranged:
         for end in ("low", "high"):
             value = span[end]
-            if value == comps[i][key] or _plan_of(judge(one(i, key, value))) == _plan_of(stated):
+            if value == stated_value:
                 continue
-            same, other = comps[i][key], value  # bisect for where the action stops being the stated one
+            changed = judge(one(i, key, value))
+            plan = _plan_of(changed)
+            if plan == _plan_of(stated):
+                continue
+            same, other = stated_value, value  # bisect for the start of the changed action at the range end
             for _ in range(60):
-                middle = (same + other) / 2
-                same, other = (middle, other) if _plan_of(judge(one(i, key, middle))) == _plan_of(stated) \
-                    else (same, middle)
-            out["deciding_input"] = {"component": comps[i]["name"], "input": key, "stated": comps[i][key],
-                                     "threshold": round(other, 6), "unit": INPUT_UNITS.get(key, ""),
-                                     "direction": "above" if value > comps[i][key] else "below",
-                                     "changes_to": judge(one(i, key, value))}
+                middle = same + (other - same) / 2
+                if middle in (same, other):
+                    break
+                if _plan_of(judge(one(i, key, middle))) == plan:
+                    other = middle
+                else:
+                    same = middle
+            above = end == "high"
+            direction = "above" if above else "below"
+            threshold = round(other, 6)
+            inside = math.nextafter(threshold, math.inf if above else -math.inf)
+            if not span["low"] <= inside <= span["high"]:
+                # The plausible interval may reach the changed action only at its endpoint.
+                threshold, inside = other, other
+                direction = "at least" if above else "at most"
+            elif _plan_of(judge(one(i, key, inside))) != plan:
+                # Arithmetic on utilization can tie a few floats at the crossing. Keep the readable threshold
+                # when rounding only removes that noise, and use the verified endpoint for the range check.
+                if abs(threshold - other) > 4 * math.ulp(threshold):
+                    threshold = math.nextafter(other, same)
+                inside = other
+
+            # Restrict the measured input to values that satisfy the comparison. Demand is monotonic
+            # over each component's ranges, so include both ends and stress each contender against its rivals.
+            branch_least, branch_most = least.copy(), most.copy()
+            for corner in (branch_least, branch_most):
+                edge, _ = ranged_inputs(corner[i])[key]
+                bound = max(edge, inside) if above else min(edge, inside)
+                corner[i] = _with_inputs(corner[i], {key: bound})
+            branch = {plan, _plan_of(judge(branch_least)), _plan_of(judge(branch_most))}
+            branch.update(_plan_of(judge(case)) for _, case in _contender_cases(branch_least, branch_most))
+            if len(branch) > 1:
+                outcome = {"action": "measure first", "measurements": measurements(branch, (i, key))}
+            else:
+                action, subject, intervention = plan
+                outcome = {"action": action}
+                if subject is not None:
+                    component = next(c for c in comps if c["name"] == subject)
+                    outcome.update(component=subject, label=component.get("label") or subject, intervention=intervention)
+            unit = "jobs per success" if key.startswith("jobs_per_success:") else INPUT_UNITS.get(key, "")
+            out["deciding_input"] = {**_measurement(comps[i], key), "stated": stated_value,
+                                     "threshold": threshold, "unit": unit,
+                                     "direction": direction, "outcome": outcome,
+                                     "changes_to": changed if len(branch) == 1 else None}
             return out
+    out["measurements"] = measurements(plans)
     return out
 
 
@@ -905,14 +1089,15 @@ def _sensitivity(model, factors):
     each factor. first_failure is the component that fails first with that one change."""
     base, comps, rows = model["baseline"], model["components"], []
     for i, c in enumerate(comps):
-        for key in (k for k in SENSITIVITY_INPUTS if k in c):
-            span = (c.get("ranges") or {}).get(key)
+        inputs = ranged_inputs(c)
+        for key in dict.fromkeys([k for k in SENSITIVITY_INPUTS if k in c] + list(inputs)):
+            _, span = inputs.get(key, (None, None))
             cases = [("low", span["low"]), ("high", span["high"])] if span else \
                 [(f"x{f:g}", _number(c[key] * f, f"sensitivity value for '{c['name']}'.{key}")) for f in factors]
             for case, value in cases:
                 if key == "hit_ratio" and value > 1:
                     continue
-                changed = {**c, key: value}
+                changed = _with_inputs(c, {key: value})
                 first = min(comps[:i] + [changed] + comps[i + 1:], key=lambda x: _rank(x, base))
                 rank, m = _rank(changed, base), break_multiplier(changed, base)
                 rows.append({"component": c["name"], "input": key, "case": case, "value": value,
@@ -923,7 +1108,36 @@ def _sensitivity(model, factors):
     return rows
 
 
-def _scenario_result(model, scenario, prices=None):
+def _endpoint_demand(c, load, rate, factor, unit):
+    rows = c.get("endpoint_work") or []
+    if not rows:
+        return []
+    kind = c["type"]
+    compiled, _ = _endpoint_rollup(kind, rows)
+    if any(c[key] != value for key, value in compiled.items()):
+        return []  # An aggregate plan change cannot be attributed to individual endpoints.
+    field = "per_request_mb" if kind == "memory" else "per_request"
+    result = []
+    for row in rows:
+        share = row["share"]
+        traffic = (rate if rate is not None else load) * share
+        use = {**c, field: row["per_request"], "background_cpu_ms": 0, "background_vcpu": 0}
+        if kind in TIMED:
+            use[TIMED[kind]] = row["duration_ms"]
+        item = {**row, "traffic": traffic, "traffic_unit": unit, "growth_factor": factor,
+                "demand": demand(use, load * share, 0, traffic, factor)}
+        if kind == "cache":
+            item["miss_ratio"] = 1 - c["hit_ratio"]
+        if kind in ("cpu", "memory") and c.get("instances", 1) != 1:
+            item["instances"] = c["instances"]
+        if "jobs_per_success" in row:
+            successes = traffic * row["success_rate"]
+            item.update(successes_per_second=successes, jobs_per_second=successes * row["jobs_per_success"]["value"])
+        result.append(item)
+    return result
+
+
+def _scenario_result(model, scenario, prices=None, *, include_endpoint_work=True):
     base = model["baseline"]
     warn = model.get("warn_at", 0.7)
     threshold = model.get("headroom_threshold", warn)
@@ -937,6 +1151,8 @@ def _scenario_result(model, scenario, prices=None):
         factor = curve_factor(c, scenario)
         d = demand(c, load, data if data is not None else 0, rate, factor)
         u = _number(d / c["limit"], f"utilization for '{c['name']}'")
+        unit = "arrivals/s" if rate is not None and not _load_is_arrival(base) else base["load_unit"]
+        work = _endpoint_demand(c, load, rate, factor, unit) if include_endpoint_work else []
         m = break_multiplier(c, base)
         m = None if m is None or math.isinf(m) else m
         rows.append({"name": c["name"], **({"label": c["label"]} if isinstance(c.get("label"), str) else {}),
@@ -950,9 +1166,10 @@ def _scenario_result(model, scenario, prices=None):
                      BREAK_KEYS[c["type"]]: break_point(c, base),
                      **({"break_range": _spread(c, lambda v: break_point(v, base)),
                          **({"break_users_range": _spread(c, lambda v: _users_at(v, base))} if "users" in base else {})}
-                        if c.get("ranges") else {}),
+                        if ranged_inputs(c) else {}),
                      "evidence": c.get("evidence", []), "basis": c.get("basis"),
                      "verify_with": c.get("verify_with"),
+                     **({"endpoint_work": work} if work else {}),
                      **({"top_driver": c["drivers"][0], "drivers": c["drivers"]} if c.get("drivers") else {}),
                      **({"latency": queueing(c, u)} if c.get("queueing") else {}),
                      **({"cpu_ms": c["cpu_ms"], "cpu_basis": c.get("basis") or "unknown",
@@ -1278,6 +1495,12 @@ def _render_scenarios(result):
         out.append(f"| {c['name']} | {c['type']} | {c['limit']:g} | " + " | ".join(cells) +
                    f" | {fmt_range(c['break_range'], units[c['type']]) if 'break_range' in c else fmt_point(c[BREAK_KEYS[c['type']]], units[c['type']])}"
                    + (f" / {c['break_multiplier']:.2f}x" if c["break_multiplier"] is not None else "") + " |")
+    target = result.get("target") or result["scenarios"][0]
+    work = [(c, item) for c in target["components"] for item in c.get("endpoint_work", [])]
+    if work:
+        out += ["", f"## Endpoint work at {target['name']}", ""]
+        out.extend(f"- **{c.get('label') or c['name']}**. {format_work({**item, 'kind': c['type'], 'show_rate': True})}"
+                   for c, item in work)
     failure = result["first_failure"]
     out.extend(["", (f"First to fail: **{failure['component']}** at {_fmt_failure(failure)}."
                      if failure["component"] else f"All components: {failure['status']}.")])

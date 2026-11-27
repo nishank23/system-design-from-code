@@ -6,11 +6,11 @@ Read when writing the final artifacts. The default run ends in a decision card (
 
 In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) a default run writes `model.json`, `capacity.json`, `decision.json`, `decision.md` and, through the checker, `checks.json`. A full report also writes `architecture.md`, `infra-coverage.json`, `deployment.json`, `model.json`, `capacity.json`, `prices.json` (with saved pages under `pages/`), `plan.json` and `REPORT.md`. If a stage cannot produce a valid artifact, record its absence and reason. `capacity.json` is the calculator's output for the final `model.json`, never edited by hand. `python3 "<skill>/scripts/check_artifacts.py" --repo <target> --out <out>` then writes `<out>/checks.json`. Pass it the run directory itself as `--out`: given a parent folder it exits 2 and names the newest run.
 
-Use the skill's scripts for every calculation, check and rendering step (`stage.py`, `scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `compare_runs.py`, `decision_card.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
+Use the skill's scripts for every calculation, check and rendering step (`card_run.py`, `stage.py`, `scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `compare_runs.py`, `decision_card.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
 
 ## Decision card
 
-Author cards in `decision.json`. Start from the draft `capacity_calc.py --emit-card <out>/decision.draft.json` writes. Fill in the proposed change, the live measurement and the next limit as described in SKILL.md step 4. Run `python3 "<skill>/scripts/decision_card.py" <out>/decision.json` after editing. The checker validates the fields and requires an exact match with the rendered Markdown. For a manual card, follow the JSON example in SKILL.md. Each card is at most 150 words, in exactly this shape:
+Author cards in `decision.json` using the draft from `card_run.py draft`. For the standalone workflow, `capacity_calc.py --emit-card <out>/decision.draft.json` writes the same draft, and `python3 "<skill>/scripts/decision_card.py" <out>/decision.json` renders it after editing. The checker validates the fields and requires an exact match with the rendered Markdown. Each card is at most 150 words, in exactly this shape:
 
 ```markdown
 ## Decision: change a setting
@@ -44,15 +44,38 @@ The last two rows mean the model cannot choose the fix: the system may not work 
 - **Change:** for `change a setting`, the `path:line`, the `setting`, its `old value` and the `new value`, each in backticks; the old value must be on that line. For `add capacity`, the exact resource to add (type, size, count). For `change the code`, the `path:line` of the code to change, in backticks, and what changes there ("move the payment call out of the transaction"). For `keep`, `none`.
 - **Cost:** for a setting change, calculate the difference between the monthly bills at the current and proposed unit counts. Use the changed component's `provided_by` and its verified `price_ref` in `plan.json` or `next.json`. Report `unknown` if the quantities or applicable rate lack evidence. A verified zero rate for those units or enough capacity on already-paid hosts can establish zero. Fetch a price only when the user wants the cost.
 - **With a plan:** when `plan.json` exists, the first card and step 1 are the same change: the same component, the new limit step 1 sets (for a setting, the limit its new value gives), and step 1's monthly cost. A card that says "free" beside a plan that buys a host fails.
-- **Check first:** one measurement, how to get it, and the result that would reverse the decision. For `measure first`, all of: the single most useful metric (the input `robustness.deciding_input` names: hold time, CPU per request, calls per request, hit ratio); where to read it, or, when nothing records it, what to instrument (a timer, counter or log line around the code that decides it); the observation window ("over the daily peak hour", "over 7 days"); and the threshold that flips the decision, `deciding_input.threshold` ("below 32 ms the database connection limit fails first"). Naming an application metrics tool (Prometheus, Datadog, OpenTelemetry) that the repository sends nothing to fails unless the card says what to instrument. For a `cpu` component whose CPU time is assumed, the CPU measurement that replaces it (container CPU seconds per request at peak).
+- **Check first** names the measurement, its source or instrumentation, the observation window, and the threshold when the model can calculate one. Keep the draft's structured `outcome` when ranges affect the decision. The checker recalculates it and verifies any action or additional measurements required after crossing the threshold. Joint changes without a single threshold leave it null. Name what to instrument if the repository sends nothing to the named metrics tool. For assumed CPU time, use the measurement that replaces it, such as container CPU seconds per request at peak.
+- When reading an exporter or dashboard, `check_first.metric` gives `name`, the exact published series or family, and `evidence`, the repository `{ "cite": "path:line", "quote": "..." }` entries for the registration or enabled collector and any cited scrape route and port. Include the configured prefix in the name. For unverified feature flags, list them in `flags` and describe how to collect the same measurement in `fallback`. For Mastodon request timings, cite the detailed web collector, check `MASTODON_PROMETHEUS_EXPORTER_ENABLED` and `MASTODON_PROMETHEUS_EXPORTER_WEB_DETAILED_METRICS`, and check `MASTODON_PROMETHEUS_EXPORTER_LOCAL` when using the in-process server. Timing Rack request entry and exit in logs is a fallback.
 - **Next limit after this:** the component that fails first once the change is made, with its break point. To find it, write the change as a one-step plan in `<out>/next.json` and run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`. For `keep`, the first failure itself. When a component still fails at the target after the change, the card says so ("not enough for the target") or a further card takes it on; the checker applies `next.json`, or reads the component named here, to tell.
 - **Driving endpoint:** with `endpoints` in the model, when one endpoint has at least half of the card's component's demand (`top_driver`), the card names it and weighs cutting its demand (hold time, calls per request) against raising the limit. A slow call held inside a transaction is usually cheaper to move than the pool is to grow: `change the code`.
+- Keep the draft's `work` in **Why**. It shows one endpoint's contribution to the card's resource. The capacity output includes the target breakdown across all modeled resources.
 - **Since last run:** only when an earlier run sits next to this one: the line `python3 "<skill>/scripts/compare_runs.py" <out>` prints, copied as it is. It exits 1 when there is no earlier run; then leave the line out. When the target changed, the line starts with the edit ("target 10x (200 rps) -> 100x (2000 rps)") and says whether capacity at the new target is unchanged; when the runs measure load differently it says they are not comparable.
 - **Sign-off against an approved run:** `python3 "<skill>/scripts/compare_runs.py" --baseline <approved run> <out> --format json` checks that both runs measure the same workload (`load_kind`, `load_unit`, `rate_basis`), reports a target edit apart from capacity changes (each component's status at each run's own target, and both models at the new target as the same absolute load), and lists the evidence gaps that block sign-off. It exits 3 when the runs are not comparable and 1 when a component got worse at the agreed target; `sign_off_ready` is true only with no regression and no gap.
 
 Add up to two further cards, ranked, only for independent decisions about other components; never a second card for the same component, and never a further `keep`. State a number of users only when `baseline.users` supplies one.
 
 `check_artifacts.py` checks every card: the decision against `capacity.json`, the break point and its wording against the calculator, the label, the quote against the cited lines, the old value against the cited line, the cost against the verified prices, the first card against plan step 1, a change that leaves the target unmet, the driving endpoint, the "Since last run" line against `compare_runs.py`, and the 150 words.
+
+### Manual card example
+
+```json
+{
+  "cards": [{
+    "decision": "change a setting", "component": "app DB connection pool",
+    "label": "database connection pool", "break_point": "1000 rps",
+    "conditional": false, "context": "the target is 2000 rps.",
+    "evidence": {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"},
+    "change": {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25},
+    "cost": {"amount": null, "currency": "USD"},
+    "check_first": {"what": "active connections per worker", "source": "pool metrics",
+      "window": "the daily peak hour", "method": "live",
+      "threshold": {"operator": "above", "value": 8, "unit": "connections"},
+      "outcome": "increase the pool", "environment": []},
+    "next_limit": {"status": "known", "component": "Postgres max_connections",
+      "label": "database connection limit", "break_point": "1250 rps", "shortfall": true}
+  }]
+}
+```
 
 ## REPORT.md
 

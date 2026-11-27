@@ -30,3 +30,19 @@ jobs:
       - name: Trigger runner
         if: matrix.python-version == '3.12'
         run: python -m unittest discover -s evals/trigger
+
+  demo:
+    # The one-minute try in README.md: the demo must print the checked card.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: card_run.py --demo
+        run: |
+          python system-design-from-code/scripts/card_run.py --demo | tee demo.txt
+          grep -qxF '## Decision: change a setting' demo.txt
+          grep -qF 'database connection pool breaks first at 1000 rps; the target is 2000 rps' demo.txt
+          grep -qF '`app/db.py:6` `pool_size` from `10` to `25`' demo.txt
+          grep -qF 'checks: pass (0 failures)' demo.txt

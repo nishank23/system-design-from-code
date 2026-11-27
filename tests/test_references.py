@@ -15,6 +15,12 @@ def text(path):
     return " ".join(path.read_text().split())
 
 
+def manual_card():
+    raw = (SKILL / "references" / "reporting.md").read_text()
+    example = raw.split("### Manual card example", 1)[1]
+    return json.loads(example.split("```json\n", 1)[1].split("```", 1)[0])
+
+
 class RunDirectoryTests(unittest.TestCase):
     def test_skill_and_readme_define_the_run_directory(self):
         for path in (SKILL / "SKILL.md", SKILL.parent / "README.md", SKILL / "references" / "reporting.md"):
@@ -62,11 +68,10 @@ class RangeAndTierTests(unittest.TestCase):
 class SpeedTests(unittest.TestCase):
     def test_skill_records_stage_times(self):
         skill = text(SKILL / "SKILL.md")
-        self.assertIn("Record when each stage starts and ends, in UTC, in `<out>/run.json`", skill)
+        self.assertIn("It records stage starts and ends in UTC in `<out>/run.json`", skill)
+        self.assertIn('python3 "<skill>/scripts/card_run.py" traffic --repo <target> --out <out>', skill)
         self.assertIn('python3 "<skill>/scripts/stage.py" start "<stage>" --out <out>', skill)
-        self.assertIn('python3 "<skill>/scripts/stage.py" end "<stage>" --out <out>', skill)
-        self.assertIn("no time is written by hand", skill)
-        self.assertIn('{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z"', skill)
+        self.assertIn("same command with `end`", skill)
 
     def test_stage_1_runs_the_scan_first_and_treats_it_as_candidates(self):
         full = (SKILL / "references" / "full-report.md").read_text()
@@ -77,12 +82,10 @@ class SpeedTests(unittest.TestCase):
 
     def test_default_run_is_a_decision_card_and_the_report_is_on_request(self):
         skill, reporting = text(SKILL / "SKILL.md"), text(SKILL / "references" / "reporting.md")
-        self.assertIn("Unless the user asks for the full report or a costed plan, run stages 1 to 3 only and answer "
-                      "with a decision card", skill)
-        self.assertIn("--mode card", skill)
-        self.assertIn("Every rule on evidence, provenance and ranges still applies", skill)
-        self.assertIn('python3 "<skill>/scripts/compare_runs.py" <out>', skill)
-        self.assertIn("For the full report, a costed plan or a scaling roadmap, read [full-report.md]", skill)
+        self.assertIn("## Default run: one decision card", skill)
+        self.assertIn("`finish` runs the artifact checker once on the completed card", skill)
+        self.assertIn("This renders `decision.md`, checks all evidence and prints the card on success", skill)
+        self.assertIn("For a full report, costed plan or scaling roadmap, follow [full-report.md]", skill)
         full = text(SKILL / "references" / "full-report.md")
         for heading in ("## 4. Fetch live prices (full report only)", "## Report (full report only)",
                         "## 5. Produce an ordered plan with cost per step (full report only)"):
@@ -108,8 +111,7 @@ class SpeedTests(unittest.TestCase):
         from pathlib import Path
         import check_artifacts
         import decision_card
-        raw = (SKILL / "SKILL.md").read_text()
-        document = json.loads(raw.rsplit("```json\n", 1)[1].split("```")[0])
+        document = manual_card()
         example = decision_card.render(document)
         self.assertEqual(document["cards"][0]["check_first"]["method"], "live")
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,22 +228,19 @@ class FastPathTests(unittest.TestCase):
         self.assertEqual(check_artifacts.check_labels(model), [])
 
     def test_card_template_is_six_lines_in_the_checker_order(self):
-        section = self.section()
         import decision_card
-        document = json.loads(section.rsplit("```json\n", 1)[1].split("```")[0])
-        lines = decision_card.render(document).splitlines()
+        lines = decision_card.render(manual_card()).splitlines()
         self.assertEqual(lines[0], "## Decision: change a setting")
         self.assertEqual([line.partition(":**")[0] for line in lines[1:]],
                          ["- **Why", "- **Change", "- **Cost", "- **Check first", "- **Next limit after this"])
 
     def test_default_run_starts_from_the_bootstrap_and_the_draft(self):
         section = " ".join(self.section().split())
-        self.assertIn('python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap --brief', section)
-        self.assertIn("--emit-card <out>/decision.draft.json > <out>/capacity.json", section)
-        self.assertIn('python3 "<skill>/scripts/decision_card.py" <out>/decision.json', section)
-        self.assertIn("--plan <out>/next.json", section)
+        for action in ("start", "draft", "finish"):
+            self.assertIn(f'python3 "<skill>/scripts/card_run.py" {action} --repo <target> --out <out>', section)
+        self.assertIn("For `measure first`, keep `next_limit` unknown and skip `next.json`", section)
         reporting = text(SKILL / "references" / "reporting.md")
-        self.assertIn("Start from the draft `capacity_calc.py --emit-card <out>/decision.draft.json` writes", reporting)
+        self.assertIn("using the draft from `card_run.py draft`", reporting)
         self.assertIn("requires an exact match with the rendered Markdown", reporting)
 
     def test_default_run_reads_the_long_references_only_when_needed(self):

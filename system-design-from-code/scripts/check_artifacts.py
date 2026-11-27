@@ -103,8 +103,17 @@ LABEL = re.compile(r"[A-Za-z]+(?:[ '-][A-Za-z]+){0,4}")
 # With baseline.users a card counts people; a rate is the model's unit, not the owner's.
 RATE = re.compile(r"\d[\d,.]*\s*(?:rps|qps|req(?:uest)?s?\s*(?:/|per)\s*s(?:ec(?:ond)?)?|arrivals\s*/\s*s)\b", re.I)
 # Application telemetry a card may name, and the code that would send to it.
-APP_TELEMETRY = re.compile(r"\b(prometheus|grafana|datadog|new ?relic|opentelemetry|otel|statsd|honeycomb|sentry|"
+APP_TELEMETRY = re.compile(r"\b(prometheus(?:_exporter)?|grafana|datadog|new ?relic|opentelemetry|otel|statsd|honeycomb|sentry|"
                            r"apm|cloudwatch metrics?|application insights)\b", re.I)
+SCRAPE_ENDPOINT = re.compile(r"(?::(?P<port>\d+))?/metrics\b(?![/.])", re.I)
+METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
+METRIC_CONSTRUCTOR = r"(?i:\b(?:new_?|create_)?(?:histogram|summary|counter|gauge)(?:\.new)?\s*\(\s*)"
+EXPORTER_PREFIX = re.compile(r"""--prefix(?:=|\s+)(?:'([\w:]*)'|"([\w:]*)"|([\w:]+))""")
+EXPORTER_ENABLED = "MASTODON_PROMETHEUS_EXPORTER_ENABLED"
+EXPORTER_LOCAL = "MASTODON_PROMETHEUS_EXPORTER_LOCAL"
+WEB_TIMINGS = "MASTODON_PROMETHEUS_EXPORTER_WEB_DETAILED_METRICS"
+WEB_METRIC_HOOK = "Rails.application.middleware.unshift PrometheusExporter::Middleware"
+WEB_METRICS = {"http_request_duration_seconds", "http_requests_total"}
 TELEMETRY_CODE = re.compile(r"prometheus_client|prom-client|prometheus|opentelemetry|@opentelemetry|ddtrace|datadog|"
                             r"newrelic|statsd|sentry_sdk|@sentry|honeycomb|micrometer|applicationinsights|"
                             r"aws-embedded-metrics|put_metric_data", re.I)
@@ -225,6 +234,11 @@ def check_citations(repo, model, where="model.json", required=True):
         else:
             errors = (evidence_error(repo, entry) for entry in evidence)
             failures += [f"{where} component '{name}': {error}" for error in errors if error]
+        bound = capacity_calc.replica_factor(c)
+        if bound:
+            error = evidence_error(repo, bound)
+            if error:
+                failures.append(f"{where} component '{name}' replica bound: {error}")
     return failures
 
 
@@ -291,7 +305,17 @@ def limit_error(component):
         return None if known(limit) else (
             f"limit {limit:g} is not a number in its evidence quotes; declare limit_factors (numbers from the quotes "
             f"whose product is {limit:g}), or set limit_basis to documented or assumed")
-    if not isinstance(factors, list) or not factors or not all(number(f) and f > 0 for f in factors):
+    if not isinstance(factors, list) or not factors:
+        return "limit_factors must be a list of positive numbers; list the numbers from the quotes whose product is the limit"
+    bound = capacity_calc.replica_factor(component)
+    if bound:
+        cited = {float(re.sub(r"[_,]", "", n)) for n in QUOTE_NUMBER.findall(str(bound.get("quote") or ""))}
+        if not any(math.isclose(bound.get("replicas") or 0, n) for n in cited):
+            return (f"limit_factors replica bound {bound.get('replicas')} is not a number in its own quote; quote the "
+                    "line that sets the replica count, such as minReplicas or desired_count")
+        factors = [bound.get("replicas") if f is bound else f for f in factors]
+        found |= cited
+    if not all(number(f) and f > 0 for f in factors):
         return "limit_factors must be a list of positive numbers; list the numbers from the quotes whose product is the limit"
     if not math.isclose(math.prod(factors), limit, rel_tol=1e-9):
         return (f"limit_factors {json.dumps(factors)} multiply to {math.prod(factors):g}, not the limit {limit:g}; set limit "
@@ -413,6 +437,13 @@ def source_resolves(repo, source):
     return bool(re.match(r"https?://\S+$", str(source or ""))) or repo_file(repo, source)
 
 
+def dated_window(window):
+    start, _, end = str(window or "").partition("/")
+    begins, ends = ingest_metrics._time(start), ingest_metrics._time(end)
+    duration = re.fullmatch(r"PT(\d+(?:\.\d+)?)[HMS]", end)
+    return begins is not None and ((ends and ends > begins) or (duration and float(duration[1]) > 0))
+
+
 def summary_peak_error(path, value, unit):
     """Check a saved peak-window JSON result, including rates split by endpoint."""
     try:
@@ -421,10 +452,7 @@ def summary_peak_error(path, value, unit):
         return f"cannot read the saved traffic result: {error}; cite a readable JSON file"
     if not isinstance(data, dict):
         return "use ingest_metrics.py for a timestamped JSON series and copy its baseline block"
-    start, _, end = str(data.get("window", "")).partition("/")
-    begins, ends = ingest_metrics._time(start), ingest_metrics._time(end)
-    duration = re.fullmatch(r"PT(\d+(?:\.\d+)?)[HMS]", end)
-    if begins is None or not ((ends and ends > begins) or (duration and float(duration[1]) > 0)):
+    if not dated_window(data.get("window")):
         return "the saved peak result needs a dated window with an end or positive duration; cite a result with \"window\": \"<start>/<end>\""
     endpoints = data.get("endpoints")
     if isinstance(endpoints, dict) and endpoints:
@@ -686,7 +714,14 @@ def module_sources(text):
             yield match
 
 
-def check_coverage(repo, out, coverage, report, light=False):
+# The component type a scan_repo.py candidate kind sets a limit for; timeouts and queues set none.
+KIND_TYPES = {"pool": "concurrency", "workers": "concurrency", "concurrency": "concurrency", "instances": "concurrency",
+              "rate_limit": "throughput", "cpu": "cpu", "memory": "memory", "storage": "storage"}
+
+
+def check_coverage(repo, out, coverage, report, light=False, card_model=None):
+    """Infrastructure coverage. In a card run (card_model is its model.json), an unread infrastructure file that
+    holds a candidate setting for a component type the model has fails; other unread files are warnings."""
     discovered, refs = discover_infra(repo, out)
     known = coverage if isinstance(coverage, dict) else {}  # main() records a non-object file as a failure
     listed = {f.get("path"): f for f in known.get("files", []) if isinstance(f, dict)}
@@ -709,6 +744,19 @@ def check_coverage(repo, out, coverage, report, light=False):
     elif isinstance(coverage, dict):
         declared = coverage.get("declared_status", coverage.get("status")) \
             if coverage.get("computed_by") else coverage.get("status")
+        if isinstance(card_model, dict) and unread:
+            import scan_repo  # imported here: scan_repo imports this module
+            types = {c.get("type") for c in card_model.get("components") or [] if isinstance(c, dict)}
+            settings = {}
+            for c in scan_repo.scan(repo, out)["candidates"]:
+                if c["path"] in unread and KIND_TYPES.get(c["kind"]) in types:
+                    settings.setdefault(c["path"], c)
+            for path, c in settings.items():
+                failures.append(f"infra-coverage.json lists {path} unread, but {path}:{c['line']} sets "
+                                f"{c['setting']}={c['value']}, a {KIND_TYPES[c['kind']]} limit model.json has "
+                                f"components for; read it, then set its read_status to complete")
+            computed["warnings"] = [f"{path} is unread; it holds no setting for a modelled component type"
+                                    for path in unread if path not in settings]
         coverage.update(computed, declared_status=declared, computed_by="check_artifacts.py")
         (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
     for n, line in enumerate(report.splitlines(), 1):
@@ -805,6 +853,11 @@ def check_capacity(capacity, fresh):
                          + (f" (components: {', '.join(stale)})" if stale else ""))
         if "sensitivity" in result and not same(capacity.get("sensitivity"), result["sensitivity"]):
             found.append(f"capacity.json sensitivity {why}")
+        if "robustness" in result and not same(capacity.get("robustness"), result["robustness"]):
+            found.append(f"capacity.json robustness {why}")
+        target = result.get("target")
+        if target and any(row.get("endpoint_work") for row in target["components"]) and not same(capacity.get("target"), target):
+            found.append(f"capacity.json target endpoint work {why}")
         if len(saved) > len(result["scenarios"]):
             found.append(f"capacity.json has {len(saved)} scenarios; model.json gives {len(result['scenarios'])}")
         return [f"{f}; rerun capacity_calc.py on model.json and write its output to capacity.json, never edit it"
@@ -910,6 +963,68 @@ def check_report(model, plan, report, fresh, where="REPORT.md", headline=True):
     return failures
 
 
+def measured_fanout(model):
+    endpoints = model.get("endpoints")
+    for endpoint in endpoints if isinstance(endpoints, list) else []:
+        uses = endpoint.get("components") if isinstance(endpoint, dict) else None
+        if not isinstance(uses, dict):
+            continue
+        for component, use in uses.items():
+            jobs = use.get("jobs_per_success") if isinstance(use, dict) else None
+            if isinstance(jobs, dict) and jobs.get("basis") == "measured":
+                yield endpoint.get("name"), component, jobs
+
+
+def check_mastodon_post_work(repo, model):
+    base = model.get("baseline")
+    if not isinstance(base, dict) or str(base.get("load_unit", "rps")).lower() not in capacity_calc.SECOND_UNITS:
+        return []
+    source = resolve(repo, "app/services/post_status_service.rb")
+    post_code = source.read_text(errors="replace") if source else ""
+    if not all(marker in post_code for marker in ("class PostStatusService", "ActivityPub::DistributionWorker.perform_async")):
+        return []
+    routes = model.get("endpoints")
+    posts = next((route for route in (routes if isinstance(routes, list) else [])
+                  if isinstance(route, dict) and route.get("name") == "POST /api/v1/statuses"), {})
+    uses = posts.get("components") if isinstance(posts.get("components"), dict) else {}
+    failures = []
+    for component in model.get("components") or []:
+        if not isinstance(component, dict) or component.get("type") != "concurrency":
+            continue
+        name = component.get("name")
+        limit = f"{component.get('limit_source')} {component.get('evidence')}".lower()
+        if not isinstance(name, str) or not ("config/sidekiq.yml" in limit or "sidekiq_concurrency" in limit
+                                               or re.search(r"\bsidekiq(?: (?:jobs?|workers?|threads?|concurrency))?$", name, re.I)):
+            continue
+        use = uses.get(name, {})
+        if not isinstance(use, dict) or "jobs_per_success" not in use:
+            failures.append(f"model.json '{name}' has a fixed jobs-per-request estimate for Sidekiq. "
+                            "Model POST /api/v1/statuses with success_rate, jobs_per_success and hold_ms")
+    return failures
+
+
+def check_fanout_sources(repo, model):
+    failures = check_mastodon_post_work(repo, model)
+    for endpoint, component, jobs in measured_fanout(model):
+        label = f"model.json jobs_per_success for '{endpoint}' on '{component}'"
+        path = resolve(repo, str(jobs.get("source") or ""))
+        try:
+            record = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+        except (OSError, ValueError):
+            record = None
+        if not isinstance(record, dict) or (record.get("endpoint"), record.get("component")) != (endpoint, component) \
+                or not dated_window(record.get("window")):
+            failures.append(f"{label} needs a saved JSON observation for that endpoint and component with a dated window; "
+                            "otherwise use an assumption range")
+            continue
+        successes, enqueued = record.get("successful_requests"), record.get("jobs_enqueued")
+        if type(successes) is not int or successes <= 0 or type(enqueued) is not int or enqueued < 0 \
+                or not number(jobs.get("value")) or not math.isclose(jobs["value"], enqueued / successes):
+            failures.append(f"{label} must match jobs_enqueued divided by successful_requests in the observation; "
+                            "correct the value or use an assumption range")
+    return failures
+
+
 def measured_sources(model, deployment):
     """(label, source) for every input that claims status or basis measured, in model.json and deployment.json."""
     base = model.get("baseline") if isinstance(model.get("baseline"), dict) else {}
@@ -919,6 +1034,8 @@ def measured_sources(model, deployment):
     rows = [(label, item.get("source")) for label, item in found if item.get("status") == "measured"]
     rows += [(f"component '{c.get('name', '?')}' cpu_source", c.get("cpu_source"))
              for c in model.get("components") or [] if isinstance(c, dict) and c.get("basis") == "measured"]
+    rows += [(f"jobs_per_success for '{endpoint}' on '{component}'", jobs.get("source"))
+             for endpoint, component, jobs in measured_fanout(model)]
     if isinstance(deployment, dict) and deployment.get("spend_status") == "measured":
         rows.append(("deployment.json spend_source", deployment.get("spend_source")))
     return rows
@@ -1046,6 +1163,20 @@ def conditional_points(limit):
 def unfinished_measurement():
     return {"what": None, "source": None, "window": None, "threshold": None, "input": None,
             "instrument": None, "method": "live", "environment": [], "outcome": None}
+
+
+def ranged_measurement(robust):
+    """Check first fields whose values the calculator determines from the input ranges."""
+    primary = robust["deciding_input"]
+    if primary:
+        threshold = {"operator": primary["direction"], "value": primary["threshold"], "unit": primary["unit"]}
+        outcome = primary["outcome"]
+    else:
+        primary, *additional = robust["measurements"]
+        threshold = None
+        outcome = {"action": "measure first", "measurements": additional}
+    return {"what": decision_card.measurement_name(primary), "component": primary["component"], "input": primary["input"],
+            "threshold": threshold, "outcome": outcome}
 
 
 def traffic_check(limit, component):
@@ -1296,7 +1427,7 @@ def guessed_load(base, repo=None, out=None):
 
 def fails_today(base, component):
     """Check the selected component's earliest break against today's data or traffic in the same units."""
-    if not component or component.get("basis") == "measured" or guessed_load(base):
+    if not component or guessed_load(base) or (component.get("basis") == "measured" and not capacity_calc.ranged_inputs(component)):
         return False, None
     earliest = capacity_calc._variant(component, "low")
     if component["type"] == "storage":
@@ -1343,12 +1474,34 @@ def flip_reason(robust, components):
     d = robust.get("deciding_input")
     if d:
         unit = f" {d['unit']}" if d["unit"] else ""
-        return (f"with '{name(d['component'])}' {d['input']} {d['direction']} {d['threshold']:g}{unit} the action is "
-                f"{plan(d['changes_to'])}, not {plan(robust['cases'][0])}")
+        crossing = f"with '{name(d['component'])}' {d['input']} {d['direction']} {d['threshold']:g}{unit}"
+        if d["changes_to"] is None:
+            return f"{crossing}, the action still varies. The next step is to {decision_card.format_outcome(d['outcome'])}"
+        return f"{crossing} the action is {plan(d['changes_to'])}, not {plan(robust['cases'][0])}"
     what = [w for w, k in (("the first failure", "first_failure_changes"), ("whether the target is met",
                                                                             "target_ready_changes"),
                            ("the best fix", "intervention_changes")) if robust.get(k)]
     return " and ".join(what or ["the action"]) + " changes across the assumed ranges"
+
+
+def card_work(row, base):
+    """One contributor fits on a card. The target rows in capacity.json keep the full breakdown."""
+    work = row.get("endpoint_work")
+    if not work:
+        return None
+    top = max(work, key=lambda item: ("jobs_per_success" in item, item["demand"]))
+    return {**top, "kind": row["type"], "show_rate": "users" not in base}
+
+
+def card_break_point(component, base, row, target):
+    if target["load_factor"] != target["data_factor"]:
+        return conditional_points(row["conditional_limit"])[0]
+    options = break_points(component, base)
+    if component["type"] == "storage":
+        return " to ".join(options[1])
+    if "users" in base and row.get("break_users") is not None:
+        return capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
+    return " to ".join(options[0] or options[1])
 
 
 def card_document(model, result, out=None, plan=None, prices=None, repo=None):
@@ -1362,6 +1515,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     first = capacity_calc.target_subject(target, result["first_failure"].get("component"))
     if not first:
         raise ValueError("no first failure is modelled; write the card by hand")
+    first = capacity_calc.shared_limit(normal["components"], first) or first
     component = next(c for c in normal["components"] if c["name"] == first)
     label = component.get("label")
     if not (isinstance(label, str) and label.strip()):
@@ -1398,17 +1552,8 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         else:
             raise ValueError(f"'{first}' {reason}, but another component is over the warn level at the target; "
                              "write the card by hand")
-    # The break point exactly as check_card compares it.
-    options = break_points(component, base)
     split = target["load_factor"] != target["data_factor"]
-    if split:
-        phrase, _ = conditional_points(row["conditional_limit"])
-    elif component["type"] == "storage":
-        phrase = " to ".join(options[1])
-    elif counted and row.get("break_users") is not None:
-        phrase = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
-    else:
-        phrase = " to ".join(options[0] or options[1])
+    phrase = card_break_point(component, base, row, target)
     goal = target["name"] if counted else capacity_calc.fmt_point(target["load"], target["load_unit"])
     if not counted and base["status"] in ("measured", "user-provided"):
         peak = capacity_calc.fmt_point(base["load"], base["load_unit"])
@@ -1431,7 +1576,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     deciding = (robust or {}).get("deciding_input") if flips else None
     comps = {c["name"]: c for c in normal["components"]}
     decides = ""
-    if deciding:
+    if deciding and deciding["changes_to"] is not None and not deciding["input"].startswith("jobs_per_success:"):
         unit = f" {deciding['unit']}" if deciding["unit"] else ""
         owner = comps[deciding["component"]].get("label") or deciding["component"]
         decides = (f" The assumed {deciding['input']} of {owner} decides it: {deciding['direction']} "
@@ -1471,12 +1616,8 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         change = {"path": None, "description": None, "endpoint": driver[0] if driver else None}
     check = traffic_check(conditional, component) if guessed else unfinished_measurement()
     if not guessed:
-        if deciding:
-            key = deciding["input"]
-            owner = comps[deciding["component"]].get("label") or deciding["component"]
-            check.update(what=f"{decision_card.INPUT_NAMES.get(key, key)} for {owner}", input=key,
-                         threshold={"operator": deciding["direction"], "value": deciding["threshold"],
-                                    "unit": deciding["unit"] or ""}, outcome="the action changes")
+        if flips:
+            check.update(ranged_measurement(robust))
         elif component["type"] == "cpu" and component.get("basis") != "measured":
             check.update(what="container CPU seconds per request at peak", input="cpu_ms")
     if defaults:
@@ -1487,7 +1628,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
                          threshold={"operator": "below", "value": component["limit"] * row["utilization"],
                                     "unit": "units"}, outcome="the target fails")
     after = next_limit("known", component, phrase) if decision == "keep" else next_limit()
-    if guessed:
+    if decision == "measure first":
         after = next_limit("unknown")
     if decision == "add capacity":
         proposal = proposed_capacity_fields(normal, step or first_step(read_next_plan(out)), component, target)
@@ -1497,6 +1638,9 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
             "context": context, "conditional": guessed, "evidence": source, "change": change,
             "cost": {"currency": currency, "amount": delta if number(delta) else None},
             "check_first": check, "next_limit": after}
+    work = card_work(row, base)
+    if work:
+        card["work"] = work
     if component["type"] == "storage" and counted and row.get("break_users") is not None:
         card["break_users"] = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
     document = {"cards": [card]}
@@ -1517,8 +1661,93 @@ def nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def check_measurement(at, check, repo, out, component, defaults, deciding, conditional):
-    """Check the observation itself; numeric comparisons use only the threshold field."""
+def metric_flags(lines):
+    """Find telemetry environment flags in the producer's configuration, separate from host and port settings."""
+    return {next(group for group in lookup.groups() if group) for line in lines.splitlines()
+            if re.search(r"\b(?:if|unless|when)\b", line) and not line.lstrip().startswith(("#", "//"))
+            for lookup in ENV_LOOKUP.finditer(line)
+            if re.search(r"METRICS?|TELEMETRY|PROMETHEUS|EXPORTER|OTEL", lookup.group(), re.I)}
+
+
+def check_metric_source(at, check, repo):
+    source = check.get("source") or ""
+    claimed = f"{source} {check.get('what') or ''}"
+    scrape = SCRAPE_ENDPOINT.search(claimed)
+    metric = check.get("metric")
+    if metric is None:
+        if not scrape and not APP_TELEMETRY.search(claimed):
+            return []
+        config = resolve(repo, "config/initializers/prometheus_exporter.rb")
+        flags = metric_flags(config.read_text(errors="replace")) if config else set()
+        needs = ""
+        if {EXPORTER_ENABLED, WEB_TIMINGS} <= flags:
+            needs = f" Web request timings require {EXPORTER_ENABLED} and {WEB_TIMINGS}; name the flags and give a measurement fallback."
+            if EXPORTER_LOCAL in flags and scrape:
+                needs += f" An in-process exporter also requires {EXPORTER_LOCAL}."
+        return [f"{at} Check first reads '{source}' without citing a producer for the exact metric; "
+                f"set check_first.metric with its name and configuration evidence, or measure from logs.{needs}"]
+    if not isinstance(metric, dict) or not METRIC_NAME.fullmatch(str(metric.get("name") or "")):
+        return [f"{at} Check first metric needs its exact published name in check_first.metric.name"]
+    name, evidence = metric["name"], metric.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return [f"{at} Check first metric '{name}' needs configuration evidence with path:line and a quote"]
+    flags = metric.get("flags", [])
+    if not isinstance(flags, list) or not all(isinstance(flag, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]*", flag) for flag in flags):
+        return [f"{at} Check first metric.flags must list environment flag names"]
+
+    errors, snippets = [], []
+    for entry in evidence:
+        error = evidence_error(repo, entry)
+        if error:
+            errors.append(f"{at} Check first metric evidence: {error}")
+            continue
+        _, lines = cited_text(repo, entry["cite"])
+        code = squash("\n".join(line for line in lines.splitlines() if not line.lstrip().startswith(("#", "//"))))
+        path = resolve(repo, CITATION.fullmatch(entry["cite"])[1])
+        snippets.append((path, code))
+
+    collected = " ".join(code for _, code in snippets)
+    prefixes = {next(group for group in match.groups() if group is not None)
+                for _, code in snippets if "bin/prometheus_exporter" in code for match in EXPORTER_PREFIX.finditer(code)}
+    if len(prefixes) > 1:
+        errors.append(f"{at} Check first cites more than one exporter prefix; cite the exporter serving this metric")
+    prefix = next(iter(prefixes), "")
+    if not name.startswith(prefix):
+        errors.append(f"{at} Check first metric '{name}' needs the configured exporter prefix '{prefix}'")
+    family = name.removeprefix(prefix)
+    literal = rf"(?:['\"]{re.escape(family)}['\"]|:{re.escape(family)}\b)"
+    definition = re.compile(rf"{METRIC_CONSTRUCTOR}(?:{literal}|[^)]{{0,120}}\b(?i:name)\s*[:=]\s*{literal})")
+    producer_files = {path for path, code in snippets if definition.search(code)
+                      or (family in WEB_METRICS and WEB_METRIC_HOOK in code)}
+    if not producer_files:
+        errors.append(f"{at} Check first configuration does not provide '{name}'; cite its metric registration or collector")
+    required = set()
+    for path in producer_files:
+        required.update(metric_flags(path.read_text(errors="replace")) - {EXPORTER_LOCAL})
+    if "MASTODON_PROMETHEUS_EXPORTER_PORT" in collected or re.search(r"\b(?:in-process|local exporter)\b", source, re.I):
+        if EXPORTER_ENABLED in required:
+            required.add(EXPORTER_LOCAL)
+    if scrape:
+        port = scrape["port"]
+        serving = ("/metrics" in collected or "start_http_server(" in collected or
+                   "MASTODON_PROMETHEUS_EXPORTER_PORT" in collected or "bin/prometheus_exporter" in collected)
+        if not serving or (port and not re.search(rf"\b{port}\b", collected)):
+            errors.append(f"{at} Check first has no configuration evidence for '{scrape.group()}'; cite the exporter route and port")
+    missing = sorted(required - set(flags))
+    if missing:
+        errors.append(f"{at} Check first metric '{name}' depends on unverified flags {', '.join(missing)}; "
+                      "name them in check_first.metric.flags")
+    fallback = metric.get("fallback")
+    if (required or flags) and (not nonempty(fallback) or SCRAPE_ENDPOINT.search(fallback) or not re.search(
+        r"\b(?:time|measure|count|instrument|sample|record|logs?)\b", fallback, re.I
+    )):
+        errors.append(f"{at} Check first needs a measurement fallback when the exporter or its flags are unverified; "
+                      "set check_first.metric.fallback to a way to collect the same input")
+    return errors
+
+
+def check_measurement(at, check, repo, out, component, defaults, calculated, conditional):
+    """Check the observation and any outcome implied by the calculator's threshold."""
     errors = []
     if not nonempty(check.get("what")):
         errors.append(f"{at} Check first must name one measurement and the result that would reverse the decision; set check_first.what and check_first.outcome")
@@ -1527,14 +1756,16 @@ def check_measurement(at, check, repo, out, component, defaults, deciding, condi
     source = check.get("source")
     if not nonempty(source):
         errors.append(f"{at} Check first must say where to read the metric, or what to instrument; set check_first.source")
-    elif APP_TELEMETRY.search(source) and not nonempty(check.get("instrument")) and not telemetry_in(repo, out):
-        tool = APP_TELEMETRY.search(source).group()
-        errors.append(f"{at} Check first reads '{tool}', but the repository sends nothing there; say what to instrument")
+    else:
+        errors += check_metric_source(at, check, repo)
     if check.get("method", "live") not in ("live", "load_test"):
         errors.append(f"{at} Check first method must be live or load_test; set check_first.method")
     threshold = check.get("threshold")
     unlimited = conditional and conditional["today"] is None
-    if not (threshold is None and unlimited):
+    joint = calculated and calculated["threshold"] is None
+    if joint and threshold is not None:
+        errors.append(f"{at} Check first needs several measurements; keep check_first.threshold null")
+    elif not (threshold is None and (unlimited or joint)):
         if not isinstance(threshold, dict) or not number(threshold.get("value")) or threshold.get("operator") not in (
             "above", "below", "at least", "at most", ">", ">=", "<", "<=", "="
         ) or not isinstance(threshold.get("unit"), str):
@@ -1546,18 +1777,30 @@ def check_measurement(at, check, repo, out, component, defaults, deciding, condi
                     and math.isclose(value, conditional["today"], rel_tol=0.01)):
                 errors.append(f"{at} Check first must give today's measurement threshold of {conditional_points(conditional)[1]} for the relative target; "
                               f"set check_first.threshold to at least {conditional['today']:g} {conditional['unit']}")
-        elif deciding:
+        elif calculated:
+            cutoff = calculated["threshold"]
             value, unit = threshold["value"], threshold["unit"]
-            if deciding["input"] == "hit_ratio" and unit == "%":
+            if calculated["input"] == "hit_ratio" and unit == "%":
                 value, unit = value / 100, ""
-            directions = {"above": ("above", ">", "at least", ">="), "below": ("below", "<", "at most", "<=")}
-            if (threshold["operator"] not in directions.get(deciding["direction"], ())
-                    or not math.isclose(value, deciding["threshold"], rel_tol=0.1) or unit != (deciding["unit"] or "")):
-                errors.append(f"{at} Check first must state the threshold that flips the decision: {deciding['direction']} {deciding['threshold']:.3g}{deciding['unit'] or ''}; "
-                              f"set check_first.threshold to {{\"operator\": \"{deciding['direction']}\", \"value\": {deciding['threshold']:.3g}, \"unit\": \"{deciding['unit'] or ''}\"}}")
-    if deciding and check.get("input") != deciding["input"]:
-        errors.append(f"{at} Check first must measure what decides it: {deciding['input']}; set check_first.input to {deciding['input']}")
-    if component.get("type") == "cpu" and component.get("basis") != "measured" and check.get("input") not in (
+            operators = {">": "above", "<": "below", ">=": "at least", "<=": "at most"}
+            operator = operators.get(threshold["operator"], threshold["operator"])
+            if (operator, value, unit) != (cutoff["operator"], cutoff["value"], cutoff["unit"]):
+                errors.append(f"{at} Check first must state the threshold that flips the decision; "
+                              f"set check_first.threshold to {json.dumps(cutoff)}")
+    if calculated:
+        owner, key = calculated["component"], calculated["input"]
+        what = check.get("what")
+        if ((check.get("component"), check.get("input")) != (owner, key)
+                or (nonempty(what) and squash(what) != calculated["what"])):
+            errors.append(f"{at} Check first must measure what decides it: {key} for '{owner}'; "
+                          "keep check_first.what, check_first.component and check_first.input from the draft")
+        if check.get("outcome") != calculated["outcome"]:
+            errors.append(f"{at} Check first outcome does not follow across the assumed ranges; "
+                          f"set check_first.outcome to {json.dumps(calculated['outcome'])}")
+    elif isinstance(check.get("outcome"), dict):
+        errors.append(f"{at} Check first has a structured outcome without a computed decision threshold or ranges; "
+                      "use the check_first fields from the draft")
+    if not calculated and component.get("type") == "cpu" and component.get("basis") != "measured" and check.get("input") not in (
         "cpu_ms", "background_cpu_ms", "background_vcpu"
     ):
         errors.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time; set check_first.input to cpu_ms")
@@ -1594,8 +1837,8 @@ def check_change(at, repo, decision, change):
             return [f"{at} Change: {error}"]
         if not nonempty(change.get("description")) or len(change["description"].split()) < 3:
             return [f"{at} Change must say what the code change does, not only where"]
-    elif decision == "keep" and change is not None:
-        return [f"{at} decision 'keep' changes nothing; Change must be 'none'"]
+    elif decision in ("keep", "measure first") and change is not None:
+        return [f"{at} decision '{decision}' changes nothing; Change must be 'none'"]
     return []
 
 
@@ -1625,6 +1868,9 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
     base = normal["baseline"] if normal else {}
     target = fresh[0].get("target") if fresh else None
     first = capacity_calc.target_subject(target, fresh[0]["first_failure"].get("component")) if target else None
+    replicated = first if first and normal and capacity_calc.shared_limit(normal["components"], first) else None
+    if replicated:
+        first = capacity_calc.shared_limit(normal["components"], first)
     counted = "users" in base
     judged = bool(rows and rows[None])
     robust = fresh[0].get("robustness") if fresh else None
@@ -1666,6 +1912,9 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         today, low = fails_today(base, component)
         defaults = env_defaults(component)
         row = rows[None][subject] if judged else {}
+        work = card_work(row, base)
+        if ("work" in card or (work and "jobs_per_success" in work)) and not same(card.get("work"), work):
+            failures.append(f"{at} Why endpoint work differs from the modeled target; keep work from the draft")
         target_limit = row.get("conditional_limit")
         bp = card.get("break_point")
         options = break_points(component, base)
@@ -1701,7 +1950,15 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         if subject in subjects:
             failures.append(f"{at} is about '{subject}' again; further cards are for independent decisions: remove this card")
         subjects.append(subject)
-        if n == 1 and first and subject not in urgent:
+        if n == 1 and replicated and subject == replicated:
+            pool, shared = components[replicated], components[first]
+            bound = capacity_calc.replica_factor(pool)
+            most = bound.get("max_replicas", bound["replicas"])
+            failures.append(f"{at} is about '{replicated}', but its {pool['limit'] / bound['replicas']:g} per replica x "
+                            f"{most:g} replicas = {pool['limit'] / bound['replicas'] * most:g} exceeds the "
+                            f"{shared['limit']:g} of '{first}', which every replica shares: make the card about "
+                            f"'{first}', labelled '{shared.get('label')}'")
+        elif n == 1 and first and subject not in urgent:
             failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' or a component that can fail at the target: "
                             "start again from the draft capacity_calc.py --emit-card writes")
         observation = card.get("check_first") or {}
@@ -1728,10 +1985,10 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
                                 f"the code falls back to when {', '.join(defaults)} "
                                 f"{'is' if len(defaults) == 1 else 'are'} not set, and the deployment may set another; "
                                 "the decision is measure first, and Check first reads their deployed values")
-        elif n == 1 and subject and robust and robust["action_changes"] and decision in DECISIONS \
-                and decision != "measure first":
-            failures.append(f"{at} decision '{decision}' does not hold across the assumed ranges: "
-                            f"{flip_reason(robust, components)}; the decision is measure first")
+        elif n == 1 and subject and robust and robust["action_changes"] and decision in DECISIONS:
+            if decision != "measure first":
+                failures.append(f"{at} decision '{decision}' does not hold across the assumed ranges: "
+                                f"{flip_reason(robust, components)}; the decision is measure first")
         elif subject and judged and decision in DECISIONS:
             allowed, reason = decision_for(subject, rows, base.get("status"))
             over = [f"{name} at {row['utilization']:.0%}" for name, row in rows[None].items() if row["status"] != "ok"]
@@ -1778,8 +2035,11 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} Cost needs billing evidence for this setting change in its plan step; write 'unknown'")
         elif amount and not priced:
             failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; write 'unknown'")
-        deciding = (robust or {}).get("deciding_input") if n == 1 and decision == "measure first" and not guessed else None
-        failures += check_measurement(at, observation, repo, out, component, defaults if n == 1 else [], deciding, target_limit if guessed else None)
+        calculated = None
+        if n == 1 and not guessed and robust and robust["action_changes"]:
+            if decision == "measure first" or isinstance(observation.get("outcome"), dict):
+                calculated = ranged_measurement(robust)
+        failures += check_measurement(at, observation, repo, out, component, defaults if n == 1 else [], calculated, target_limit if guessed else None)
         after = card.get("next_limit") or {}
         following = after.get("component")
         if after.get("status") == "known":
@@ -2127,6 +2387,7 @@ def main(argv=None):
     docs = {n: art[n] for n in ("REPORT.md", "architecture.md", "decision.md") if art[n]}
     if modelled:
         failures += check_citations(repo, model) + check_limits(model) + check_labels(model)
+        failures += check_fanout_sources(repo, model)
         failures += check_cpu(model, art["deployment.json"]) + check_cpu_limits(repo, out, model)
         failures += check_outbound_holds(repo, out, model)
         failures += check_guessed_ranges(model, repo, out)
@@ -2136,7 +2397,8 @@ def main(argv=None):
     if not (light and art["deployment.json"] is None):
         failures += check_deployment(repo, out, art["deployment.json"], plan, model)
     coverage_failures, computed_coverage = check_coverage(repo, out, art["infra-coverage.json"],
-                                                          art["REPORT.md"] or "", light)
+                                                          art["REPORT.md"] or "", light,
+                                                          model if args.mode == "card" and modelled else None)
     failures += coverage_failures
     if light and art["plan.json"] is None:
         computed_plan = {"skipped": f"{args.mode} mode"}

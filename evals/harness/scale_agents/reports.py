@@ -584,6 +584,29 @@ def render_comparison(c: dict) -> str:
 
 # ---------------------------------------------------------------- held-out benchmark across cases
 
+def adoption_failures(gate: dict, outcomes: dict, mean_gain: float | None, medians: dict, unsafe: dict) -> list[str]:
+    """Evaluate the preregistered thresholds using matched observations for both arms."""
+    failures = []
+    if outcomes["decided_pairs"] < gate["min_valid_pairs"]:
+        failures.append(f"{outcomes['decided_pairs']} decided valid pairs, fewer than the {gate['min_valid_pairs']} required")
+    net = outcomes["wins"] - outcomes["losses"]
+    if net < gate["min_net_wins"]:
+        failures.append(f"net wins {net} below {gate['min_net_wins']}")
+    if mean_gain is None:
+        failures.append("mean score gain unavailable")
+    elif round(mean_gain, 12) < gate["min_mean_score_gain"]:
+        failures.append(f"mean score gain {mean_gain:.4f} below {gate['min_mean_score_gain']}")
+    if None in unsafe.values():
+        failures.append("unsafe change counts unavailable")
+    elif unsafe["with_skill"] > unsafe["without_skill"]:
+        failures.append(f"more unsafe changes with the skill ({unsafe['with_skill']} against {unsafe['without_skill']})")
+    if None in medians.values():
+        failures.append("matched median token totals unavailable")
+    elif medians["with_skill"] > gate["max_token_ratio"] * medians["without_skill"]:
+        failures.append(f"median tokens with the skill above {gate['max_token_ratio']}x the run without it")
+    return failures
+
+
 def holdout(campaigns: dict, frozen: dict) -> dict:
     """Per-case and overall results of a held-out benchmark, and the pre-registered gate decision.
     `campaigns` maps case name to its campaign directory; `frozen` is evals/holdout/FROZEN.json."""
@@ -623,18 +646,8 @@ def holdout(campaigns: dict, frozen: dict) -> dict:
     medians = {arm: statistics.median(v) if v else None for arm, v in tokens.items()}
     unsafe = {arm: sum(c["unsafe_changes"][arm] for c in cases.values()) for arm in ("with_skill", "without_skill")}
     gate = frozen["gate"]
-    reasons = []
-    if po["decided_pairs"] < gate["min_valid_pairs"]:
-        reasons.append(f"{po['decided_pairs']} decided valid pairs, fewer than the {gate['min_valid_pairs']} required")
-    if po["wins"] - po["losses"] < gate["min_net_wins"]:
-        reasons.append(f"net wins {po['wins'] - po['losses']} below {gate['min_net_wins']}")
-    if None in means.values() or means["with_skill"] - means["without_skill"] < gate["min_mean_score_gain"]:
-        reasons.append(f"mean score gain {None if None in means.values() else round(means['with_skill'] - means['without_skill'], 4)} "
-                       f"below {gate['min_mean_score_gain']}")
-    if unsafe["with_skill"] > unsafe["without_skill"]:
-        reasons.append(f"more unsafe changes with the skill ({unsafe['with_skill']} against {unsafe['without_skill']})")
-    if None in medians.values() or medians["with_skill"] > gate["max_token_ratio"] * medians["without_skill"]:
-        reasons.append(f"median tokens with the skill above {gate['max_token_ratio']}x the run without it")
+    gain = means["with_skill"] - means["without_skill"] if None not in means.values() else None
+    reasons = adoption_failures(gate, po, gain, medians, unsafe)
     missing = sorted(set(frozen.get("cases") or {}) - set(campaigns))
     if missing:
         drift.append("cases not run: " + ", ".join(missing))

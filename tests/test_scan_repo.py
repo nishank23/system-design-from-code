@@ -43,7 +43,8 @@ FILES = {
     # Terraform
     "infra/main.tf": 'resource "aws_lambda_function" "f" {\n  memory_size = 256\n  timeout = 10\n'
                      "  reserved_concurrent_executions = var.reserved\n}\n"
-                     'resource "aws_db_instance" "db" {\n  allocated_storage = 100\n  iops = 3000\n}\n'
+                     'resource "aws_db_instance" "db" {\n  allocated_storage = 100\n  iops = 3000\n'
+                     '  instance_class = "db.t4g.micro"\n}\n'
                      'resource "aws_dynamodb_table" "t" {\n  read_capacity = 5\n  write_capacity = 25\n}\n',
     # Helm values, nginx
     "chart/values.yaml": "replicaCount: 2\nautoscaling:\n  minReplicas: 1\n  maxReplicas: 10\nresources:\n"
@@ -84,6 +85,7 @@ WANT = {
     ("infra/main.tf", "memory_size", "256", "memory"), ("infra/main.tf", "timeout", "10", "timeout"),
     ("infra/main.tf", "reserved_concurrent_executions", "var.reserved", "concurrency"),
     ("infra/main.tf", "allocated_storage", "100", "storage"), ("infra/main.tf", "iops", "3000", "storage"),
+    ("infra/main.tf", "instance_class", "db.t4g.micro", "instance_size"),
     ("infra/main.tf", "read_capacity", "5", "rate_limit"), ("infra/main.tf", "write_capacity", "25", "rate_limit"),
     ("chart/values.yaml", "replicaCount", "2", "instances"), ("chart/values.yaml", "minReplicas", "1", "instances"),
     ("chart/values.yaml", "maxReplicas", "10", "instances"), ("chart/values.yaml", "cpu", "500m", "cpu"),
@@ -231,6 +233,43 @@ class MainTests(unittest.TestCase):
         self.assertIn("; 6 lower-ranked lines left out", lines[-1])
         code, out, _ = support.run_main(scan_repo.main, [str(repo)])
         self.assertEqual(len(json.loads(out)["candidates"]), scan_repo.BRIEF_LINES + 6)  # the JSON keeps them all
+
+    def test_instance_and_node_sizes_are_an_instance_size_kind(self):
+        repo = make_repo(self, {"infra/db.tf": 'resource "aws_db_instance" "db" {\n  instance_class = "db.t4g.micro"\n}\n',
+                                "infra/cache.tf": 'node_type = "cache.t3.micro"\n',
+                                "infra/gke.tf": 'machine_type = "n2-standard-4"\ninstance_type = var.instance_type\n',
+                                "infra/sql.tf": 'settings {\n  tier = "db-custom-2-7680"\n}\nprice_tier = 3\n',
+                                "infra/azure.json": '{"vm_size": "Standard_D2s_v3", "sku_name": "B_Gen5_1"}\n'})
+        found = sorted((c["setting"], c["value"]) for c in scan_repo.scan(repo)["candidates"]
+                       if c["kind"] == "instance_size")
+        self.assertEqual(found, [("instance_class", "db.t4g.micro"), ("instance_type", "var.instance_type"),
+                                 ("machine_type", "n2-standard-4"), ("node_type", "cache.t3.micro"),
+                                 ("sku_name", "B_Gen5_1"), ("tier", "db-custom-2-7680"),
+                                 ("vm_size", "Standard_D2s_v3")])
+
+    def candidates(self, path, text):
+        return [(c["setting"], c["value"], c["kind"]) for c in scan_repo.scan(make_repo(self, {path: text}))["candidates"]]
+
+    def test_node_postgres_pool_max_is_a_pool(self):  # Next.js: pg sizes its pool with a bare `max`
+        self.assertEqual(self.candidates("lib/db.ts", "export const pool = new Pool({ connectionString: "
+                                         "process.env.DATABASE_URL, max: 10 });\n"), [("max", "10", "pool")])
+
+    def test_vercel_max_duration_is_a_timeout(self):
+        self.assertEqual(self.candidates("vercel.json", '{"functions": {"api/*.ts": {"maxDuration": 10}}}\n'),
+                         [("maxDuration", "10", "timeout")])
+
+    def test_redis_maxclients_is_a_pool(self):  # Django with Celery: the Redis broker's client limit
+        self.assertEqual(self.candidates("docker-compose.yml", "    command: redis-server --maxclients 200\n"),
+                         [("maxclients", "200", "pool")])
+
+    def test_php_fpm_max_children_and_supervisor_numprocs_are_workers(self):  # Laravel
+        self.assertEqual(self.candidates("docker/www.conf", "pm.max_children = 10\n"),
+                         [("pm.max_children", "10", "workers")])
+        self.assertEqual(self.candidates("docker/supervisord.conf", "numprocs=4\n"), [("numprocs", "4", "workers")])
+
+    def test_a_constructed_object_is_not_a_setting_value(self):
+        self.assertEqual(self.candidates("db.js", "const pool = new Pool({ connectionString: process.env.DB });\n"), [])
+        self.assertEqual(self.candidates("db.rb", "pool = ENV['DB_POOL']\n"), [("pool", "ENV['DB_POOL']", "pool")])
 
     def test_missing_directory_exits_2(self):
         code, out, err = support.run_main(scan_repo.main, ["/nonexistent/repo"])

@@ -13,10 +13,7 @@ import unittest
 from pathlib import Path
 
 import support
-import capacity_calc
-import check_artifacts
-import scan_repo
-import decision_card
+import card_run as workflow
 
 SKILL = support.SCRIPTS.parent
 # Measured with read_words() on the skill before the default run was compacted (2026-11-20).
@@ -44,60 +41,47 @@ def must_read_references(skill_text):
     return sorted(name for name in found if (SKILL / "references" / name).is_file())
 
 
-def scan_flags(skill_text):
-    """The scan_repo.py flags the fast-path gives, after `<target>`."""
-    command = re.search(r'scripts/scan_repo\.py" <target>([^`\n]*)', default_section(skill_text)).group(1)
-    return [flag for flag in command.split() if flag != "<out>"]
-
-
 def card_run(skill_text):
-    """Run the fast-path on the docker_postgres fixture at 100x and return {source: text the agent reads}."""
+    """Run the documented fast path and return the text each command exposes."""
     read = {}
+    commands = re.findall(r'scripts/card_run\.py" (\w+) --repo <target> --out <out>', default_section(skill_text))
+    assert commands == ["start", "traffic", "draft", "finish"], commands
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp).resolve() / "repo"
         shutil.copytree(support.FIXTURES / "docker_postgres" / "repo", repo)
         out = repo / ".scale-plan" / "20261120T090000Z"
-        out.mkdir(parents=True)
-        flags = scan_flags(skill_text)
-        argv = [str(repo)] + sum(([flag, str(out)] if flag == "--out" else [flag] for flag in flags), [])
-        if "--out" not in flags:
-            argv += ["--out", str(out)]
-        code, text, err = support.run_main(scan_repo.main, argv)
-        assert code == 0, err
-        read["scan_repo.py"] = text
+
+        def run(command):
+            code, stdout, stderr = support.run_main(workflow.main, [command, "--repo", str(repo), "--out", str(out)])
+            assert code == 0, stdout + stderr
+            read[f"card_run.py {command}"] = stdout + stderr
+
+        run("start")
+        run("traffic")
         model = support.artifact("docker_postgres", "model.json")
         model["target"] = "100x"
         (out / "model.json").write_text(json.dumps(model))
-        code, text, err = support.run_main(capacity_calc.main, [str(out / "model.json"), "--format", "json",
-                                                                "--emit-card", str(out / "decision.draft.json")])
-        assert code == 0, err
-        (out / "capacity.json").write_text(text)  # redirected to the file: not read
-        read["capacity_calc.py --emit-card"] = err
-        draft = (out / "decision.draft.json").read_text()
-        read["decision.draft.json"] = draft
-        (out / "next.json").write_text(json.dumps({"steps": [{"step": 1, "title": "raise the pool",
+        run("draft")
+        (out / "next.json").write_text(json.dumps({"steps": [{"title": "raise the pool",
                                                               "changes": {"app DB connection pool": {"limit": 100}},
-                                                              "monthly_cost_delta": 0}]}))
-        code, text, err = support.run_main(capacity_calc.main, [str(out / "model.json"), "--plan",
-                                                                str(out / "next.json")])
-        assert code == 0, err
-        read["capacity_calc.py --plan"] = text
-        document = json.loads(draft)
+                                                              "monthly_cost_delta": None, "cost_status": "unknown"}]}))
+        document = json.loads((out / "decision.draft.json").read_text())
         card = document["cards"][0]
         card["change"] = {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25}
         card["check_first"].update(what="connections in use", source="pg_stat_activity", window="the daily peak",
                                    threshold={"operator": "above", "value": 35, "unit": "connections"})
-        card["next_limit"] = {"component": "Postgres max_connections", "label": "database connection limit",
-                              "status": "known", "break_point": "1250 rps", "shortfall": True}
         path = out / "decision.json"
         path.write_text(json.dumps(document))
-        code, text, err = support.run_main(decision_card.main, [str(path)])
-        assert code == 0, err
-        read["decision_card.py"] = text + err
-        code, text, err = support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out),
-                                                                  "--mode", "card"])
-        assert code == 0, text + err
-        read["check_artifacts.py"] = text + err
+        coverage = json.loads((out / "infra-coverage.json").read_text())
+        for entry in coverage["files"]:  # the agent read the files its model cites
+            entry["read_status"] = "complete"
+        (out / "infra-coverage.json").write_text(json.dumps(coverage))
+        run("finish")
+        following = json.loads(path.read_text())["cards"][0]["next_limit"]
+        assert (following["component"], following["break_point"], following["shortfall"]) == (
+            "Postgres max_connections", "1250 rps", True), following
+        stages = json.loads((out / "run.json").read_text())["stages"]
+        assert [row["stage"] for row in stages if row.get("end")] == ["1 read", "2 traffic", "3 calculate"], stages
     return read
 
 

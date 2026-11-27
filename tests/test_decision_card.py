@@ -15,6 +15,7 @@ from pathlib import Path
 
 import support
 import capacity_calc
+import card_run as card_workflow
 import check_artifacts
 import decision_card
 from test_check_artifacts import ArtifactCase
@@ -37,7 +38,9 @@ def measurement(what="mean connection hold time", source="database logs", window
 
 
 CHECK = measurement()
-CHECK32 = measurement(source="pg_stat_statements", value=32, operator="below")
+CHECK32 = measurement(f"mean hold time for {POOL}", source="pg_stat_statements", value=32, operator="below",
+                      component=POOL_NAME, outcome={"action": "change", "component": POSTGRES_NAME,
+                                                    "label": POSTGRES, "intervention": "raise the limit"})
 LIVE_CHECK = measurement("connections in use", "pg_stat_activity", value=35, unit="connections", input=None)
 
 
@@ -800,6 +803,81 @@ class MeasuredRoutesCommandTests(CardCommands, unittest.TestCase):
         self.assertEqual(self.emit(self.out)["decision"], "change the code")
 
 
+class ManagedDatabaseCommandTests(CardCommands, unittest.TestCase):
+    """rds_micro: 4 workers x pool 30 = 120 connections against db.t4g.micro's documented default of at most 112."""
+
+    def test_the_card_names_the_database_connection_limit_first(self):
+        model = support.artifact("rds_micro", "model.json")
+        repo, out = self.run_directory("rds_micro", model)
+        draft = self.emit(out)
+        capacity = json.loads((out / "capacity.json").read_text())
+        self.assertEqual(capacity["first_failure"]["component"], "RDS max_connections")
+        self.assertEqual((draft["component"], draft["label"]), ("RDS max_connections", "database connection limit"))
+        self.assertEqual(draft["evidence"], {"basis": "documented", "url": model["components"][1]["source_url"]})
+        failures = self.check(repo, out, draft, success=False)  # the draft's change and check are still to fill
+        self.assertEqual([f for f in failures if f.startswith("model.json")], [])
+
+
+class ReplicaBoundCommandTests(CardCommands, unittest.TestCase):
+    """k8s_hpa: a pool of 10 per pod on 2 to 6 replicas against Postgres max_connections 50. At 2 replicas the pool
+    breaks first, but scaled out to 6 its 60 connections exceed the 50 every replica shares."""
+
+    def test_the_card_names_the_shared_limit_not_the_replicated_pool(self):
+        model = support.artifact("k8s_hpa", "model.json")
+        repo, out = self.run_directory("k8s_hpa", model)
+        draft = self.emit(out)
+        capacity = json.loads((out / "capacity.json").read_text())
+        self.assertEqual(capacity["first_failure"]["component"], "app db pool")
+        self.assertEqual((draft["component"], draft["label"]), ("Postgres max_connections", "database connection limit"))
+        failures = self.check(repo, out, draft, success=False)  # the change and check are still to fill
+        self.assertEqual([f for f in failures if f.startswith("model.json")], [])
+        pool = {**draft, "component": "app db pool", "label": "database connection pool", "break_point": "400 rps",
+                "evidence": {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"}}
+        failures = self.check(repo, out, pool, success=False)
+        self.assertIn("decision.json card 1 is about 'app db pool', but its 10 per replica x 6 replicas = 60 exceeds "
+                      "the 50 of 'Postgres max_connections', which every replica shares: make the card about "
+                      "'Postgres max_connections', labelled 'database connection limit'", failures)
+
+    def test_a_replica_bound_must_quote_its_count_and_multiply_into_the_limit(self):
+        model = support.artifact("k8s_hpa", "model.json")
+        bound = model["components"][0]["limit_factors"][1]
+        self.assertEqual(capacity_calc.shared_limit(model["components"], "app db pool"), "Postgres max_connections")
+        with self.assertRaisesRegex(ValueError, "multiply to 20, not the limit 30; set limit to 20"):
+            capacity_calc.analyze({**model, "components": [{**model["components"][0], "limit": 30},
+                                                           model["components"][1]]})
+        with self.assertRaisesRegex(ValueError, "max_replicas must be at least replicas"):
+            capacity_calc.analyze({**model, "components": [{**model["components"][0], "limit_factors": [
+                10, {**bound, "max_replicas": 1}]}, model["components"][1]]})
+        quiet = {**model["components"][0], "limit_factors": [10, {**bound, "quote": "maxReplicas: 6"}]}
+        self.assertIn("replica bound 2 is not a number in its own quote", check_artifacts.limit_error(quiet))
+        self.assertIsNone(check_artifacts.limit_error(model["components"][0]))
+
+
+class UnreadInfrastructureCommandTests(CardCommands, unittest.TestCase):
+    """A card run fails while an infrastructure file that sets a limit of a modelled component type is unread."""
+
+    def test_the_card_fails_until_the_file_with_a_modelled_limit_is_read(self):
+        model = support.artifact("terraform_lambda", "model.json")
+        model["target"] = "10x"
+        repo, out = self.run_directory("terraform_lambda", model)
+        subprocess.run([sys.executable, "-B", support.SCRIPTS / "scan_repo.py", repo, "--out", out, "--bootstrap",
+                        "--brief"], cwd=repo, check=True, capture_output=True)
+        draft = self.emit(out)
+        failures = self.check(repo, out, draft, success=False)
+        self.assertEqual(failures, ["infra-coverage.json lists infra/main.tf unread, but infra/main.tf:18 sets "
+                                    "reserved_concurrent_executions=50, a concurrency limit model.json has components "
+                                    "for; read it, then set its read_status to complete"])
+        coverage = json.loads((out / "infra-coverage.json").read_text())
+        for entry in coverage["files"]:
+            if entry["path"] == "infra/main.tf":
+                entry["read_status"] = "complete"
+        (out / "infra-coverage.json").write_text(json.dumps(coverage))
+        self.check(repo, out, draft)
+        checks = json.loads((out / "checks.json").read_text())
+        self.assertEqual(checks["computed"]["coverage"]["warnings"],
+                         ["infra/variables.tf is unread; it holds no setting for a modelled component type"])
+
+
 class MeasuredSourceCommandTests(CardCommands, unittest.TestCase):
     """A measured input read from a repository file holds only when that file predates the analysis: committed and
     unchanged in a git work tree, otherwise modified before the '1 read' stage. Limit evidence is not restricted."""
@@ -1238,6 +1316,12 @@ class RobustnessTests(CardCase):
         self.assertEqual(robust["cases"][0]["case"], "stated inputs")
         self.assertNotIn("robustness", capacity_calc.analyze(support.artifact("docker_postgres", "model.json")))
 
+    def test_threshold_at_the_only_changing_range_endpoint_includes_that_endpoint(self):
+        _, result = self.capacity("10x", {"hold_ms": {"low": 20, "high": 140}})
+        deciding = result["robustness"]["deciding_input"]
+        self.assertEqual((deciding["direction"], deciding["threshold"]), ("at least", 140))
+        self.assertEqual(deciding["outcome"]["component"], POOL_NAME)
+
     def test_a_bottleneck_flip_forces_measure_first_and_the_draft_drafts_it(self):
         self.assert_card_fails("decision 'change a setting' does not hold across the assumed ranges", 50,
                                {**MEASURE, "decision":"change a setting", "change":SETTING}, HOLD)
@@ -1285,9 +1369,10 @@ class RobustnessTests(CardCase):
         self.assertEqual(self.run_card(50,{**MEASURE,"check_first":INSTRUMENTED},HOLD)[0],0)
 
         def instrumented(repo, out):
-            (repo / "app" / "metrics.py").write_text("from prometheus_client import Histogram\n"
-                                                     "CHECKOUT = Histogram('pool_checkout_seconds', 'checkout')\n")
-            card_run(50, {**MEASURE,"check_first":prometheus}, HOLD)(repo, out)
+            definition = "CHECKOUT = Histogram('pool_checkout_seconds', 'checkout')"
+            (repo / "app" / "metrics.py").write_text(f"from prometheus_client import Histogram\n{definition}\n")
+            metric = {"name": "pool_checkout_seconds", "evidence": [{"cite": "app/metrics.py:2", "quote": definition}]}
+            card_run(50, {**MEASURE, "check_first": {**prometheus, "metric": metric}}, HOLD)(repo, out)
         code, checks, _ = self.check("docker_postgres", instrumented, mode="card")
         self.assertEqual((code, checks["failures"]), (0, []))
 
@@ -1309,6 +1394,238 @@ class RobustnessTests(CardCase):
     def test_card_limit_still_150_words(self):
         long = {**MEASURE,"check_first":{**INSTRUMENTED,"outcome":"Read it again each week. " * 28}}
         self.assert_card_fails("words; at most 150", 50, long, HOLD, only=False)
+
+
+class MastodonDecisionTests(CardCommands, unittest.TestCase):
+    POST = "POST /api/v1/statuses"
+
+    def setUp(self):
+        self.model = {
+            "name": "Mastodon", "target": "10x",
+            "baseline": {"load": 20, "load_unit": "rps", "status": "user-provided"},
+            "components": [
+                self.worker("Puma", "Puma requests", 10, 60, 35, 80, "config/puma.rb", "threads 10, 10"),
+                self.worker("Sidekiq", "Sidekiq jobs", 5, 25, 15, 35, "config/sidekiq.yml", ":concurrency: 5"),
+            ],
+        }
+        self.repo, self.out = self.run_directory("docker_postgres", self.model)
+        (self.repo / "config").mkdir()
+        for component in self.model["components"]:
+            (evidence,) = component["evidence"]
+            path, _ = evidence["cite"].split(":")
+            (self.repo / path).write_text(evidence["quote"] + "\n")
+
+    @staticmethod
+    def worker(name, label, limit, hold, low, high, path, quote):
+        return {"name": name, "label": label, "type": "concurrency", "limit": limit, "limit_source": path,
+                "basis": "assumed", "per_request": 1, "hold_ms": hold, "ranges": {"hold_ms": {"low": low, "high": high}},
+                "verify_with": f"mean hold time for {label}", "evidence": [{"cite": f"{path}:1", "quote": quote}]}
+
+    def complete_measurement(self, draft):
+        return fill(draft, check={**draft["check_first"], "source": "request and job logs",
+                                   "window": "the daily peak hour"}, after=UNKNOWN_NEXT)
+
+    def check(self, repo, out, card, success=True):
+        (out / "decision.json").write_text(json.dumps(document(card)))
+        code, stdout, stderr = support.run_main(card_workflow.main, ["finish", "--repo", str(repo), "--out", str(out)])
+        self.assertEqual(code, 0 if success else 1, stdout + stderr)
+        return json.loads((out / "checks.json").read_text())["failures"]
+
+    def endpoint_model(self, *, puma_ms=40):
+        for component in self.model["components"]:
+            for key in ("per_request", "hold_ms", "ranges"):
+                del component[key]
+            component["basis"] = "measured"
+        jobs = {"basis": "assumed", "value": 5, "range": {"low": 2, "high": 10}}
+        self.model["endpoints"] = [
+            {"name": self.POST, "share": 0.25, "success_rate": 0.8, "components": {
+                "Puma": {"hold_ms": puma_ms}, "Sidekiq": {"jobs_per_success": jobs, "hold_ms": 15},
+            }},
+            {"name": "Other web requests", "share": 0.75, "components": {"Puma": {"hold_ms": puma_ms}}},
+        ]
+        (self.out / "model.json").write_text(json.dumps(self.model))
+        return jobs
+
+    def test_sidekiq_work_uses_successful_posts_and_ranged_jobs_per_post(self):
+        self.endpoint_model(puma_ms=25)
+        draft = self.complete_measurement(self.emit(self.out))
+        result = json.loads((self.out / "capacity.json").read_text())
+        puma, sidekiq = result["target"]["components"]
+        self.assertEqual(result["target"]["load"], 200)
+        self.assertEqual([item["traffic"] for item in puma["endpoint_work"]], [50, 150])
+        self.assertAlmostEqual(sum(item["demand"] for item in puma["endpoint_work"]), puma["demand"])
+        (posts,) = sidekiq["endpoint_work"]
+        self.assertEqual((posts["successes_per_second"], posts["jobs_per_second"], posts["duration_ms"]), (40, 200, 15))
+        self.assertAlmostEqual(sidekiq["utilization"], 0.60)
+        self.assertAlmostEqual(sidekiq["break_range"]["low"], 200 * 5 / 6)
+        self.assertEqual((draft["decision"], draft["component"]), ("measure first", "Sidekiq"))
+        self.assertEqual(draft["check_first"]["input"], f"jobs_per_success:{self.POST}")
+        self.check(self.repo, self.out, draft)
+        rendered = (self.out / "decision.md").read_text()
+        self.assertIn("40 successes/s, yielding 200 jobs/s with 5 jobs/success (2–10 assumed)", rendered)
+        self.assertIn("At 15 ms/job, it uses 3 slots.", rendered)
+        changed = {**draft, "work": {**draft["work"], "successes_per_second": 50}}
+        failures = self.check(self.repo, self.out, changed, success=False)
+        self.assertTrue(any("endpoint work differs" in f for f in failures), failures)
+
+    def test_fixed_unmeasured_fanout_is_rejected(self):
+        posts = self.repo / "app" / "services" / "post_status_service.rb"
+        posts.parent.mkdir()
+        posts.write_text("class PostStatusService\n  def distribute\n    ActivityPub::DistributionWorker.perform_async(status.id)\n  end\nend\n")
+        flat = self.complete_measurement(self.emit(self.out))
+        failures = self.check(self.repo, self.out, flat, success=False)
+        self.assertTrue(any("fixed jobs-per-request estimate" in f for f in failures), failures)
+
+        jobs = self.endpoint_model()
+        self.check(self.repo, self.out, self.complete_measurement(self.emit(self.out)))
+        for span in (None, {"low": 5, "high": 5}):
+            with self.subTest(span=span), self.assertRaisesRegex(ValueError, "non-flat assumption range"):
+                if span is None:
+                    jobs.pop("range")
+                else:
+                    jobs["range"] = span
+                capacity_calc.analyze(self.model)
+
+    def test_fanout_marked_measured_needs_scoped_counts(self):
+        jobs = self.endpoint_model()
+        jobs.update(basis="measured", source="config/sidekiq.yml")
+        del jobs["range"]
+        self.assertIn("saved JSON observation", check_artifacts.check_fanout_sources(self.repo, self.model)[0])
+        jobs["source"] = "fanout.json"
+        record = {"endpoint": self.POST, "component": "Sidekiq", "window": "2026-11-21T10:00:00Z/PT1H",
+                  "successful_requests": 40, "jobs_enqueued": 200}
+        (self.repo / jobs["source"]).write_text(json.dumps(record))
+        self.assertEqual(check_artifacts.check_fanout_sources(self.repo, self.model), [])
+        jobs["value"] = 6
+        self.assertIn("jobs_enqueued divided by successful_requests", check_artifacts.check_fanout_sources(self.repo, self.model)[0])
+
+    def test_mastodon_request_timings_need_exporter_flags_and_fallback(self):
+        path = "config/initializers/prometheus_exporter.rb"
+        config = self.repo / path
+        config.parent.mkdir()
+        config.write_text(
+            "if ENV['MASTODON_PROMETHEUS_EXPORTER_ENABLED'] == 'true'\n"
+            "  if ENV['MASTODON_PROMETHEUS_EXPORTER_LOCAL'] == 'true'\n"
+            "    LocalServer.port = ENV.fetch('MASTODON_PROMETHEUS_EXPORTER_PORT', '9394').to_i\n"
+            "  end\n"
+            "  if ENV['MASTODON_PROMETHEUS_EXPORTER_WEB_DETAILED_METRICS'] == 'true'\n"
+            "    Rails.application.middleware.unshift PrometheusExporter::Middleware\n"
+            "  else\n"
+            "    Rails.application.middleware.unshift Mastodon::Middleware::PrometheusQueueTime, instrument: false\n"
+            "  end\nend\n"
+        )
+        draft = self.complete_measurement(self.emit(self.out))
+        check = {**draft["check_first"], "source": ":9394/metrics"}
+        failures = self.check(self.repo, self.out, fill(draft, check=check), success=False)
+        self.assertTrue(any("without citing a producer" in f and "WEB_DETAILED_METRICS" in f for f in failures), failures)
+        port = {"cite": f"{path}:3", "quote": "ENV.fetch('MASTODON_PROMETHEUS_EXPORTER_PORT', '9394')"}
+        detailed = {"cite": f"{path}:6", "quote": "Rails.application.middleware.unshift PrometheusExporter::Middleware"}
+        queue = {"cite": f"{path}:8", "quote": "Mastodon::Middleware::PrometheusQueueTime, instrument: false"}
+        flags = ["MASTODON_PROMETHEUS_EXPORTER_ENABLED", "MASTODON_PROMETHEUS_EXPORTER_LOCAL",
+                 "MASTODON_PROMETHEUS_EXPORTER_WEB_DETAILED_METRICS"]
+        metric = {"name": "http_request_duration_seconds", "evidence": [detailed, port], "flags": flags,
+                  "fallback": "time Rack request handling with a start and end timer in Rails logs"}
+        for change, diagnostic in (({"evidence": [queue, port]}, "does not provide 'http_request_duration_seconds'"),
+                                   ({"flags": flags[:2]}, "unverified flags MASTODON_PROMETHEUS_EXPORTER_WEB_DETAILED_METRICS"),
+                                   ({"fallback": None}, "needs a measurement fallback")):
+            with self.subTest(change=change):
+                failures = self.check(self.repo, self.out, fill(draft, check={**check, "metric": {**metric, **change}}),
+                                      success=False)
+                self.assertTrue(any(diagnostic in f for f in failures), failures)
+        self.check(self.repo, self.out, fill(draft, check={**check, "metric": metric}))
+        rendered = (self.out / "decision.md").read_text()
+        self.assertIn("if `MASTODON_PROMETHEUS_EXPORTER_ENABLED`", rendered)
+        self.assertIn("If unavailable, time Rack request handling", rendered)
+
+        service = "dist/mastodon-prometheus-exporter.service"
+        (self.repo / "dist").mkdir()
+        command = "ExecStart=bundle exec bin/prometheus_exporter -p 9394 --prefix 'mastodon_'"
+        (self.repo / service).write_text(command + "\n")
+        external = {**metric, "evidence": [detailed, {"cite": f"{service}:1", "quote": command}],
+                    "flags": [flags[0], flags[2]]}
+        failures = self.check(self.repo, self.out, fill(draft, check={**check, "metric": external}), success=False)
+        self.assertTrue(any("needs the configured exporter prefix 'mastodon_'" in f for f in failures), failures)
+        external["name"] = "mastodon_http_request_duration_seconds"
+        self.check(self.repo, self.out, fill(draft, check={**check, "metric": external}))
+
+    def test_crossing_puma_threshold_still_requires_sidekiq_job_time(self):
+        draft = self.complete_measurement(self.emit(self.out))
+        check = draft["check_first"]
+        self.assertEqual(draft["decision"], "measure first")
+        self.assertEqual((check["component"], check["input"]), ("Puma", "hold_ms"))
+        self.assertEqual(check["threshold"], {"operator": "below", "value": 50, "unit": "ms"})
+        self.assertEqual(check["outcome"], {"action": "measure first", "measurements": [
+            {"component": "Sidekiq", "label": "Sidekiq jobs", "input": "hold_ms"},
+        ]})
+        self.check(self.repo, self.out, draft)
+        self.assertIn("Below 50 ms, measure mean hold time for Sidekiq jobs before choosing a change.",
+                      (self.out / "decision.md").read_text())
+
+        for outcome in (
+            "scale Sidekiq",
+            {"action": "change", "component": "Sidekiq", "label": "Sidekiq jobs", "intervention": "raise the limit"},
+            {"action": "measure first", "measurements": [
+                {"component": "Puma", "label": "Puma requests", "input": "hold_ms"},
+            ]},
+        ):
+            with self.subTest(outcome=outcome):
+                unsupported = fill(draft, check={**check, "outcome": outcome})
+                failures = self.check(self.repo, self.out, unsupported, success=False)
+                self.assertTrue(any("Check first outcome does not follow" in f for f in failures), failures)
+
+        an_inclusive_threshold = {**check["threshold"], "operator": "at most"}
+        failures = self.check(self.repo, self.out, fill(draft, check={**check, "threshold": an_inclusive_threshold}),
+                              success=False)
+        self.assertTrue(any("Check first must state the threshold" in f for f in failures), failures)
+
+    def test_threshold_checks_the_whole_crossed_interval(self):
+        # At 20 ms, Sidekiq is the top resource at every job time. Closer to 50 ms, Puma can still be the top one.
+        self.model["warn_at"] = 0.5
+        self.model["components"][0]["ranges"]["hold_ms"]["low"] = 20
+        (self.out / "model.json").write_text(json.dumps(self.model))
+        draft = self.complete_measurement(self.emit(self.out))
+        self.assertEqual(draft["check_first"]["outcome"]["action"], "measure first")
+        self.check(self.repo, self.out, draft)
+
+    def test_observed_request_and_job_times_support_a_concrete_puma_change(self):
+        for component, hold in zip(self.model["components"], (40, 15)):
+            component.update(hold_ms=hold, basis="measured")
+            del component["ranges"]
+        (self.out / "model.json").write_text(json.dumps(self.model))
+        draft = self.emit(self.out)
+        target = json.loads((self.out / "capacity.json").read_text())["target"]
+        self.assertEqual(target["load"], 200)
+        utilization = {row["name"]: row["utilization"] for row in target["components"]}
+        self.assertAlmostEqual(utilization["Puma"], 0.80)
+        self.assertAlmostEqual(utilization["Sidekiq"], 0.60)
+        self.assertEqual((draft["decision"], draft["component"]), ("change a setting", "Puma"))
+        self.check(self.repo, self.out, fill(draft, after=UNKNOWN_NEXT,
+                   change={"path": "config/puma.rb:1", "setting": "threads", "old": 10, "new": 15},
+                   check=measurement("Puma threads in use", "Puma stats", value=7, unit="threads", input=None)))
+
+    def test_measured_sidekiq_time_can_make_the_threshold_outcome_concrete(self):
+        sidekiq = self.model["components"][1]
+        sidekiq["basis"] = "measured"
+        del sidekiq["ranges"]
+        (self.out / "model.json").write_text(json.dumps(self.model))
+        draft = self.complete_measurement(self.emit(self.out))
+        self.assertEqual(draft["check_first"]["outcome"], {"action": "change", "component": "Sidekiq",
+                                                        "label": "Sidekiq jobs", "intervention": "raise the limit"})
+        self.check(self.repo, self.out, draft)
+        self.assertIn("Below 50 ms, raise the limit for Sidekiq jobs.", (self.out / "decision.md").read_text())
+
+    def test_joint_range_changes_can_require_both_measurements_without_one_threshold(self):
+        puma, sidekiq = self.model["components"]
+        puma.update(hold_ms=50, ranges={"hold_ms": {"low": 45, "high": 55}})
+        sidekiq.update(hold_ms=20, ranges={"hold_ms": {"low": 15, "high": 24}})
+        (self.out / "model.json").write_text(json.dumps(self.model))
+        draft = self.complete_measurement(self.emit(self.out))
+        self.assertEqual(draft["decision"], "measure first")
+        self.assertIsNone(draft["check_first"]["threshold"])
+        self.check(self.repo, self.out, draft)
+        rendered = (self.out / "decision.md").read_text()
+        self.assertIn("mean hold time for Puma requests", rendered)
+        self.assertIn("Measure mean hold time for Sidekiq jobs before choosing a change.", rendered)
 
 
 # ---------------------------------------------------------------- a guessed load and no telemetry

@@ -1,0 +1,23 @@
+{
+ "name": "items-api on RDS db.t4g.micro (fixture)",
+ "baseline": {"load": 100, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+              "status": "user-provided", "source": "user reported 100 requests per second at peak"},
+ "scenarios": [1, 10],
+ "target": "10x",
+ "warn_at": 0.7,
+ "components": [
+  {"name": "app db pool", "label": "database connection pool", "type": "concurrency",
+   "limit": 120, "limit_basis": "evidence", "limit_factors": [4, 30],
+   "limit_source": "4 gunicorn workers x pool_size 30 (Dockerfile:6, app/db.py:6)",
+   "per_request": 1, "hold_ms": 100, "basis": "assumed", "verify_with": "pool checkout time per request at peak",
+   "evidence": [{"cite": "Dockerfile:6", "quote": "\"--workers\", \"4\""},
+                {"cite": "app/db.py:6", "quote": "pool_size=30, max_overflow=0"}]},
+  {"name": "RDS max_connections", "label": "database connection limit", "type": "concurrency",
+   "limit": 112, "limit_basis": "documented",
+   "source_url": "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html#RDS_Limits.MaxConnections",
+   "checked": "2026-11-27",
+   "limit_source": "LEAST({DBInstanceClassMemory/9531392}, 5000) on db.t4g.micro (1 GiB): at most 112",
+   "per_request": 1, "hold_ms": 100, "basis": "assumed", "verify_with": "SHOW max_connections on the instance",
+   "evidence": [{"cite": "infra/main.tf:5", "quote": "instance_class    = \"db.t4g.micro\""}]}
+ ]
+}

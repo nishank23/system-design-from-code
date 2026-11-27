@@ -3,6 +3,7 @@ import json
 import re
 import tempfile
 import unittest
+from pathlib import Path
 
 import support
 import capacity_calc
@@ -401,3 +402,46 @@ class DecisionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CardPageTests(unittest.TestCase):
+    """render_report.py --card: decision.json as one small, self-contained page."""
+
+    def render(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = support.FIXTURES / "firebase_functions" / "repo"
+        out = Path(tmp.name) / "repo" / ".scale-plan" / "20261127T090000Z"
+        out.mkdir(parents=True)
+        model = support.artifact("firebase_functions", "model.json")
+        model["target"] = "10x"
+        (out / "model.json").write_text(json.dumps(model))
+        code, text, err = support.run_main(capacity_calc.main, [str(out / "model.json"), "--format", "json",
+                                                                "--emit-card", str(out / "decision.json")])
+        self.assertEqual(code, 0, err)
+        (out / "capacity.json").write_text(text)
+        code, _, err = support.run_main(render_report.main, [str(out), "--card", "--repo", str(repo)])
+        self.assertEqual(code, 0, err)
+        return (out / "card.html").read_text(), out, repo
+
+    def test_firebase_card_shows_the_range_and_its_assumption(self):
+        page, _, _ = self.render()
+        self.assertIn("Measure first", page)
+        self.assertIn('<b>Breaks at:</b> <span class="num">40 rps to 200 rps</span><span class="label">'
+                      '<span class="tag">assumed</span>', page)
+        self.assertIn("text message sending", page)  # one utilisation bar per component, by label
+        self.assertIn("function instances", page)
+        self.assertEqual(page.count('class="bar"'), 2)
+        self.assertIn('<span class="tag">from the code</span>', page)  # each limit carries its own label
+
+    def test_card_page_is_self_contained_small_and_dark_aware(self):
+        page, out, repo = self.render()
+        self.assertLess(len(page.encode()), 50_000)
+        self.assertIn("@media (prefers-color-scheme:dark)", page)
+        self.assertNotRegex(page, r"<script|<link|<img|<iframe|\bsrc=|url\(|@import|href=\"https?:")
+        links = re.findall(r'href="([^"]+)"', page)
+        self.assertIn("functions/index.js#L6-L7", [link.split("repo/")[-1] for link in links])
+        for link in links:  # each source link is relative and lands on a file in the repository
+            self.assertFalse(link.startswith("/"), link)
+            self.assertTrue((out / link.split("#")[0]).resolve().is_file(), link)
+        self.assertTrue(all((repo / "functions/index.js").samefile(out / link.split("#")[0]) for link in links))

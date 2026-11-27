@@ -8,7 +8,8 @@ Walks SOURCE_ROOT with the same exclusions as check_artifacts.py and prints JSON
 {"root", "files_scanned", "counts": {kind: n}, "candidates": [...]}. Each candidate has
 "path", "line", "quote" (the line as written, without surrounding spaces), "setting" (the
 name matched), "value" (the number, or the expression that supplies it) and "kind":
-pool, workers, concurrency, timeout, instances, memory, cpu, queue, rate_limit or storage.
+pool, workers, concurrency, timeout, instance_size (a host, node or database size name), instances, memory,
+cpu, queue, rate_limit or storage.
 
 It reads names, not meaning: a candidate is a place to look, not a finding. Read the code
 around each one, follow overrides to the effective value, and cite the lines yourself.
@@ -48,13 +49,15 @@ MAX_LINE = 400  # a longer line is minified or generated
 # First match wins, tested on the name in snake_case: maxInstances, max-instances and MAX_INSTANCES are all
 # max_instances. timeout comes first so pool_timeout is a timeout; workers before pool for thread pools.
 KINDS = (
-    ("timeout", r"timeout|keepalive|time_limit|deadline"),
+    ("timeout", r"timeout|keepalive|time_limit|deadline|max_duration"),
+    # The size of a host, node or managed database: its documented limits follow from it (see limits.md).
+    ("instance_size", r"instance_class$|node_type$|machine_type$|instance_type$|vm_size$|sku_name$|^tier$"),
     ("workers", r"(?:^|_)workers?(?:_processes|_connections|_count|_num)?$|(?:^|_)processes$|(?:^|_)threads?$"
                 r"|thread_count|threads_(?:max|min)|(?:thread|core)_pool_size|web_concurrency|gomaxprocs"
-                r"|uv_threadpool_size|num_workers"),
+                r"|uv_threadpool_size|num_workers|max_children$|^numprocs$"),
     ("pool", r"(?:^|_)pool(?:_size|_max|_min)?$|max_overflow|connection_limit|max(?:imum)?_pool_size"
              r"|min(?:imum)?_idle|max_(?:open|idle)_conn(?:ection)?s|max_conn(?:ection)?s|max_client_conn"
-             r"|default_pool_size|(?:^|_)db_pool(?:_|$)"),
+             r"|default_pool_size|(?:^|_)db_pool(?:_|$)|maxclients$"),
     ("instances", r"(?:min|max)(?:imum)?_instances?(?:_count)?$|(?:min|max)_replicas|(?:^|_)replicas$"
                   r"|replica_count|(?:min|max|desired)_capacity|desired_count|(?:^|_)(?:min|max)_size$"
                   r"|^instances$|instance_count|num_instances|min_machines_running|(?:min|max)_scale"),
@@ -80,7 +83,11 @@ SEPARATOR = re.compile(r"""["']?\s*(?:=>|:=|\|\||\?\?|[=:(,]|\s)\s*["'(\[{]*\s*"
 NUMBER = re.compile(r"-?\d[\d_]*(?:\.\d+)?(?:%|[A-Za-z]{1,7}\b)?")
 # A value that is supplied from elsewhere: an environment variable, a Terraform or Helm reference.
 REFERENCE = re.compile(r"ENV\b|environ|[Gg]etenv|process\.env|\$\{|\$[A-Z_]{2,}|\bvar\.|\blocal\.|\{\{|<%=")
+# A size name such as db.t4g.micro, n2-standard-4, Standard_D2s_v3 or db-custom-2-7680: it holds a digit.
+SIZE = re.compile(r"[A-Za-z][\w.\-]*\d[\w.\-]*")
 JVM_HEAP = re.compile(r"-(Xm[xs])(\d+[kKmMgG]?)\b")
+# node-postgres sizes its pool with a bare `max`, a name too common to match anywhere else.
+PG_POOL_MAX = re.compile(r"\bnew\s+(?:pg\.)?Pool\s*\(\s*\{[^}]*?\bmax\s*:\s*(\d+)")
 COMMENT = re.compile(r"\s*(?:#|//|/\*|\*|;|<!--)")
 
 
@@ -95,17 +102,18 @@ def kind_of(name):
     return next((kind for kind, pattern in KINDS if pattern.search(key)), None)
 
 
-def value_after(line, end):
-    """The value that follows a name ending at `end`: a number with its unit, or the expression that
-    supplies it when that is a reference; None when the name is not being given a value here."""
+def value_after(line, end, kind=None):
+    """The value that follows a name ending at `end`: a number with its unit (a size name for instance_size),
+    or the expression that supplies it when that is a reference; None when the name is not given a value here."""
     gap = SEPARATOR.match(line, end)
     if not gap or gap.end() == end:
         return None
-    number = NUMBER.match(line, gap.end())
+    number = (SIZE if kind == "instance_size" else NUMBER).match(line, gap.end())
     if number:
         return number.group(0).strip()
     rest = line[gap.end():].strip().rstrip(",;")
-    return rest[:120] if rest and REFERENCE.search(rest) else None
+    # An object being constructed (`pool = new Pool({...})`) is not the setting's value, even if it reads one.
+    return rest[:120] if rest and REFERENCE.search(rest) and not re.match(r"new\b", rest) else None
 
 
 def line_candidates(line):
@@ -113,12 +121,14 @@ def line_candidates(line):
     found, seen = [], set()
     for match in JVM_HEAP.finditer(line):  # -Xmx512m: the value is part of the flag
         found.append((match.group(1), match.group(2), "memory"))
+    for match in PG_POOL_MAX.finditer(line):
+        found.append(("max", match.group(1), "pool"))
     for match in NAME.finditer(line):
         name = match.group(0)
         kind = kind_of(name)
-        if kind is None or name in seen:
+        if kind is None or name in seen or re.search(r"\bnew\s+$", line[:match.start()]):  # a class, not a setting
             continue
-        value = value_after(line, match.end())
+        value = value_after(line, match.end(), kind)
         if value is not None:
             seen.add(name)
             found.append((name, value, kind))

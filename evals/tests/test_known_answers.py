@@ -118,6 +118,7 @@ class PromptParityTests(unittest.TestCase):
     def test_arms_differ_only_by_skill_activation(self):
         """The baseline prompt must equal the skill prompt minus the activation prefix, for every role."""
         fake = mock.MagicMock()
+        fake.matched_card = False
         fake.task_prompt = "Plan scaling for this repository."
         fake.inventory = {"files": [{"path": "infra/main.tf"}, {"path": "app.py"}]}
         for role, task_id in (("draft", "draft-a1"), ("integration", "integration-a1"), ("worker", "worker-a-a1"),

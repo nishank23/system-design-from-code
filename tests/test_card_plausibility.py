@@ -224,7 +224,9 @@ class FailingTodayTests(CardCase):
     """3. The model said the first limit may already be passed at today's load, and the card proposed a fix."""
     # Hold time assumed between 20 ms and 3 s: the pool breaks somewhere between 13.33 rps and 2000 rps; today is 20.
     WIDE = {"hold_ms": {"low": 20, "high": 3000}}
-    LIVE = measurement(value=140, source="pg_stat_statements")
+    LIVE = measurement(f"mean hold time for {POOL_LABEL}", value=140, source="pg_stat_statements", component=POOL,
+                       outcome={"action": "change", "component": POOL, "label": POOL_LABEL,
+                                "intervention": "raise the limit"})
 
     def measure(self, check=LIVE, decision="measure first", change=None):
         return card(decision,break_point="13.33 rps to 2000 rps",context="today's load is 20 rps.",change=change,check=check)

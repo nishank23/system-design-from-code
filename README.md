@@ -1,5 +1,13 @@
 # system-design-from-code
 
+```bash
+git clone https://github.com/nishank23/system-design-from-code.git && cd system-design-from-code && ./install.sh --claude
+```
+
+Use `--codex` for Codex or `--opencode <project>` for OpenCode. Try it without an agent: `python3 system-design-from-code/scripts/card_run.py --demo`.
+
+![The demo prints a decision card for a small Flask and Postgres API at 100x its traffic](docs/demo.gif)
+
 A skill for coding agents (Claude Code, Codex, OpenCode) that answers one question about a project you already have: **what breaks first when traffic grows?**
 
 It reads the code and infrastructure files, works out where each part runs out, and gives one decision:
@@ -42,19 +50,15 @@ git clone https://github.com/nishank23/system-design-from-code.git
 cd system-design-from-code
 ```
 
-Copy the inner `system-design-from-code/` folder (the one with `SKILL.md`) into your agent's skills folder:
+Install the inner `system-design-from-code/` folder (the one with `SKILL.md`) into your agent's skills folder:
 
 ```bash
-cp -R system-design-from-code ~/.claude/skills/     # Claude Code
-cp -R system-design-from-code ~/.codex/skills/      # Codex
+./install.sh --claude              # ~/.claude/skills
+./install.sh --codex               # ~/.codex/skills
+./install.sh --opencode <project>  # <project>/.opencode/skills: OpenCode loads skills per project
 ```
 
-OpenCode loads skills per project:
-
-```bash
-mkdir -p <project>/.opencode/skills
-cp -R system-design-from-code <project>/.opencode/skills/
-```
+Rerunning it updates a copy it installed. It refuses to overwrite a copy whose files have changed since, or one it did not install that differs from this checkout: move that copy aside first.
 
 ## Use
 

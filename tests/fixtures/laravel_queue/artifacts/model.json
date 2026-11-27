@@ -1,0 +1,25 @@
+{
+ "name": "shop, Laravel with a Redis queue (fixture)",
+ "baseline": {"load": 2, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+              "status": "user-provided", "source": "user reported 2 orders per second at peak"},
+ "scenarios": [1, 10],
+ "target": "10x",
+ "warn_at": 0.7,
+ "components": [
+  {"name": "php-fpm workers", "label": "web workers", "type": "concurrency",
+   "limit": 10, "limit_basis": "evidence", "limit_source": "pm = static, pm.max_children = 10 (docker/www.conf:5)",
+   "per_request": 1, "hold_ms": 120, "basis": "assumed", "verify_with": "request duration at the daily peak",
+   "evidence": [{"cite": "docker/www.conf:5", "quote": "pm.max_children = 10"}]},
+  {"name": "queue workers", "label": "invoice workers", "type": "concurrency",
+   "limit": 4, "limit_basis": "evidence", "limit_source": "numprocs=4 queue:work processes (docker/supervisord.conf:3)",
+   "per_request": 1, "hold_ms": 1500, "basis": "assumed",
+   "ranges": {"hold_ms": {"low": 800, "high": 4000}},
+   "verify_with": "GenerateInvoicePdf job duration from the queue worker log",
+   "evidence": [{"cite": "docker/supervisord.conf:3", "quote": "numprocs=4"},
+                {"cite": "app/Http/Controllers/OrderController.php:14", "quote": "GenerateInvoicePdf::dispatch($order);"}]},
+  {"name": "mysql max_connections", "label": "database connection limit", "type": "concurrency",
+   "limit": 151, "limit_basis": "evidence", "limit_source": "--max-connections=151 (docker-compose.yml:9)",
+   "per_request": 2, "hold_ms": 100, "basis": "assumed", "verify_with": "Threads_connected at the daily peak",
+   "evidence": [{"cite": "docker-compose.yml:9", "quote": "command: --max-connections=151"}]}
+ ]
+}

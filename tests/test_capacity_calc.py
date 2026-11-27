@@ -24,6 +24,14 @@ WANT = {
                          "stop": "steps_exhausted", "steps": 1, "delta": 37.5},
     "rails_sidekiq": {"first": "sidekiq job threads", "break_load": 40, "multiplier": 10, "range": (20, 80),
                       "stop": "steps_exhausted", "steps": 2, "delta": 75},
+    # Stacks people often ask about; each has a model but no plan. Checked by hand: break = limit / (per_request x
+    # hold_s). Vercel: 100 connections / 0.08 s = 1,250 rps, 25x 50 rps (each instance's pool of 10 scales out).
+    "nextjs_vercel": {"first": "postgres connections", "break_load": 1250, "multiplier": 25},
+    # Celery: 8 / (0.3 receipts per order x 1.5 s) = 17.78 rps; 0.5 and 0.1 receipts give 10.67 and 53.33.
+    "django_celery": {"first": "celery workers", "break_load": 8 / (0.3 * 1.5), "multiplier": 8 / (0.3 * 1.5) / 5,
+                      "range": (8 / (0.5 * 1.5), 8 / (0.1 * 1.5))},
+    # Laravel: 4 queue workers / 1.5 s per invoice = 2.67 rps; 4 s and 0.8 s give 1 and 5 rps.
+    "laravel_queue": {"first": "queue workers", "break_load": 4 / 1.5, "multiplier": 4 / 1.5 / 2, "range": (1, 5)},
 }
 
 
@@ -55,7 +63,7 @@ class PassTests(unittest.TestCase):
                             self.assertAlmostEqual(got, expected)
 
     def test_fixture_plan_makes_every_scenario_ready(self):
-        for name, want in WANT.items():
+        for name, want in ((n, w) for n, w in WANT.items() if "stop" in w):  # the fixtures that have a plan.json
             with self.subTest(fixture=name):
                 plan = capacity_calc.analyze(support.artifact(name, "model.json"),
                                              support.artifact(name, "plan.json"))["plan"]

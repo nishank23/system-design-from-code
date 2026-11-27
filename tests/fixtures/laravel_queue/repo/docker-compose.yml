@@ -1,0 +1,9 @@
+services:
+  app:
+    build: .
+  queue:
+    build: .
+    command: supervisord -c /etc/supervisor/supervisord.conf
+  mysql:
+    image: mysql:8.4
+    command: --max-connections=151

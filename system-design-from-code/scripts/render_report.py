@@ -3,6 +3,7 @@
 
 Usage:
   render_report.py OUTPUT_DIR
+  render_report.py OUTPUT_DIR --card [--repo SOURCE_ROOT]
 
 Reads capacity.json, plan.json, prices.json and checks.json from OUTPUT_DIR and writes
 OUTPUT_DIR/report.html: inline CSS, no scripts, no external requests, light and dark, no
@@ -14,8 +15,13 @@ Two optional inputs: the "For the owner" section of REPORT.md is copied to the t
 exists, and the state after each plan step (first to fail, usage cost) is the "plan" block
 of capacity.json or, when capacity_calc.py was run without --plan, that same calculator's
 result for model.json, plan.json and prices.json. Without either it is "unknown".
+--card writes OUTPUT_DIR/card.html instead: decision.json's first card as one self-contained page (inline CSS, no
+scripts or external requests, light and dark) with a utilisation bar per component at the target from capacity.json,
+each cited source line as a link relative to SOURCE_ROOT (default: the folder that holds .scale-plan/), and a
+measured, user-provided, documented or assumed label on each number.
 Exit 0 written, 2 unreadable input. Standard library only.
 """
+import os
 import argparse
 import html
 import json
@@ -435,14 +441,116 @@ def render(capacity, plan, prices, checks, report=None, plan_check=None, decisio
             + '</main></body></html>\n')
 
 
+CITE = re.compile(r"(.+?):(\d+)(?:-(\d+))?")
+# Weakest first: a number takes the label of its weakest input.
+PROVENANCE = ("unknown", "assumed", "theoretical", "user-provided", "documented", "measured")
+CARD_CSS = """
+.decision{font-size:1.5rem;font-weight:700;margin:4px 0}code{font:.9em ui-monospace,Menlo,monospace;
+background:var(--tag);border-radius:4px;padding:0 4px}a{color:inherit}.label{margin-left:6px}
+"""
+
+
+def weakest(*labels):
+    known = [label if label in PROVENANCE else "unknown" for label in labels]
+    return min(known, key=PROVENANCE.index)
+
+
+def source_link(cite, repo, out):
+    """A path:line citation as a link to that file, relative to the page; plain text without a repository."""
+    match = CITE.fullmatch(str(cite or ""))
+    if not match:
+        return esc(cite or UNKNOWN)
+    if repo is None:
+        return f"<code>{esc(cite)}</code>"
+    href = os.path.relpath(repo / match.group(1), out).replace(os.sep, "/") + f"#L{match.group(2)}"
+    href += f"-L{match.group(3)}" if match.group(3) else ""
+    return f'<a href="{esc(href)}"><code>{esc(cite)}</code></a>'
+
+
+def code_spans(text):
+    """Markdown `code` in a card field as <code>; everything else escaped."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", esc(text).replace("**", ""))
+
+
+def card_bar(row, component, base, warn_at, repo, out):
+    """One component at the target: a utilisation bar, its demand and limit, each with its label, and its sources."""
+    demand = weakest(base.get("status"), "measured" if component.get("basis") == "measured" else
+                     component.get("basis") or "unknown")
+    limit = {"evidence": "from the code", "documented": "documented", "assumed": "assumed"}.get(
+        component.get("limit_basis", "evidence"), "unknown")
+    status = row.get("status") if row.get("status") in ("ok", "warn", "fail") else UNKNOWN
+    util = row.get("utilization")
+    fill = (f'<span class="fill {status}" style="width:{min(max(util, 0), 1) * 100:.1f}%"></span>'
+            if is_num(util) and status != UNKNOWN else "")
+    mark = f'<i class="mark" style="left:{warn_at * 100:.1f}%"></i>' if is_num(warn_at) and 0 < warn_at < 1 else ""
+    unit = "vCPU" if row.get("type") == "cpu" else ""
+    sources = " ".join(source_link(e.get("cite"), repo, out) for e in items(component.get("evidence")))
+    return (f'<div class="card comp"><div class="row"><span class="name">{esc(component.get("label") or row.get("name"))}'
+            f'</span><span>{figure(percent(util))}<span class="label">{tag(demand)}</span> {badge(status)}</span></div>'
+            f'<div class="bar" role="img" aria-label="utilisation {esc(percent(util))} at the target, {esc(status)}">'
+            f'{fill}{mark}</div><div class="facts">demand {figure(num(row.get("demand"), unit))}'
+            f'<span class="label">{tag(demand)}</span> · limit {figure(num(row.get("limit"), unit))}'
+            f'<span class="label">{tag(limit)}</span></div>'
+            + (f'<div class="facts">source {sources}</div>' if sources else "") + "</div>")
+
+
+def render_card(decision, capacity, model, repo, out):
+    """decision.json's first card as a self-contained page, with the target's utilisation bars from capacity.json."""
+    card = decision["cards"][0]
+    capacity, model = obj(capacity), obj(model)
+    base = obj(capacity.get("baseline"))
+    components = {c.get("name"): c for c in items(model.get("components"))}
+    subject = components.get(card.get("component"), {})
+    point = weakest(base.get("status"), "measured" if subject.get("basis") == "measured" else
+                    subject.get("basis") or "unknown")
+    fields = decision_card.fields(card)
+    evidence = obj(card.get("evidence"))
+    source = (f'<p><b>Source:</b> {source_link(evidence["cite"], repo, out)}</p>' if evidence.get("cite") else "")
+    target = obj(capacity.get("target"))
+    rows = "".join(card_bar(row, components.get(row.get("name"), {}), base, capacity.get("warn_at"), repo, out)
+                   for row in items(target.get("components")))
+    goal = (f'<p class="muted">At the target {figure(num(target.get("load"), target.get("load_unit") or ""))}'
+            f'<span class="label">{tag(base.get("status"))}</span>, a {esc(target.get("load_factor"))}x scenario'
+            + (" conditional on today's unknown traffic" if card.get("conditional") else "") + ".</p>"
+            if target else '<p class="card muted">capacity.json has no target; utilisation is unknown.</p>')
+    title = f"Decision: {card.get('decision')}"
+    return ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{esc(title)}</title><style>{CSS}{CARD_CSS}</style></head><body><main>'
+            f'<div class="card hero"><p class="muted">{esc(capacity.get("name") or "system")}</p>'
+            f'<p class="decision">{esc(str(card.get("decision")).capitalize())}</p>'
+            f'<p><b>Breaks at:</b> {figure(card.get("break_point") or UNKNOWN)}<span class="label">{tag(point)}</span></p>'
+            + "".join(f"<p><b>{esc(name)}:</b> {code_spans(text)}</p>" for name, text in fields.items())
+            + f'{source}</div><h2>Utilisation at the target</h2>{goal}{rows}'
+            '<p class="muted">A capacity model, not a load test.</p></main></body></html>\n')
+
+
+def write_card(out, repo):
+    load = lambda name: json.loads((out / name).read_text(encoding="utf-8")) if (out / name).exists() else None  # noqa: E731
+    decision = load("decision.json")
+    if decision is None:
+        raise OSError(f"{out / 'decision.json'} is missing")
+    decision_card.render(decision)  # validate the document shape before building HTML
+    if repo is None and out.parent.name == ".scale-plan":
+        repo = out.parent.parent
+    (out / "card.html").write_text(render_card(decision, load("capacity.json"), load("model.json"), repo, out),
+                                   encoding="utf-8")
+    return out / "card.html"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("out", help="output directory holding the JSON artifacts")
+    ap.add_argument("--card", action="store_true", help="write card.html from decision.json instead of report.html")
+    ap.add_argument("--repo", type=Path, help="with --card: the repository the citations point into")
     args = ap.parse_args(argv)
     out = Path(args.out).resolve()
     try:
         if not out.is_dir():
             raise OSError(f"{out} is not a directory")
+        if args.card:
+            print(write_card(out, args.repo.resolve() if args.repo else None))
+            return 0
         capacity, plan, prices, checks, model = (
             json.loads((out / n).read_text(encoding="utf-8")) if (out / n).exists() else None for n in FILES)
         report, decision = ((out / n).read_text(encoding="utf-8") if (out / n).exists() else None

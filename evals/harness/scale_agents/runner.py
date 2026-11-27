@@ -90,12 +90,7 @@ decision.md. Then finish with one short JSON object as your final message (no Ma
 Capacity is recomputed from model.json, and the card is checked against it and against ./source.
 """.strip()
 
-CARD_CONTRACT = """
-Work in the trial workspace. Read ./source and ./inputs, write deliverables in ./out and temporary files in ./scratch.
-Write model.json with the target load, capacity.json with the unedited calculation, decision.json with one card,
-and decision.md rendered with `python3 ./inputs/decision_card.py ./out/decision.json`. The renderer is provided to
-both arms. Use paths relative to ./source in citations. Network access may be unavailable.
-
+CARD_FIELDS = """
 decision.json is {"cards": [card]}. Each card supplies decision, component (model name), label, break_point
 (value and unit as displayed), context, conditional (boolean), evidence, change, cost, check_first and next_limit.
 Use one of keep, change a setting, add capacity, change the code or measure first. A setting change gives path
@@ -109,6 +104,27 @@ Next_limit gives status (known, unknown or none), component, label, break_point 
 Keep each rendered card within 150 words. Finish with one short JSON object as your final message:
 {"files_written": [], "assumptions": [], "unknowns": [], "checks_run": []}
 """.strip()
+
+CARD_CONTRACT = """
+Work in the trial workspace. Read ./source and ./inputs, write deliverables in ./out and temporary files in ./scratch.
+Write model.json with the target load, capacity.json with the unedited calculation, decision.json with one card,
+and decision.md rendered with `python3 ./inputs/decision_card.py ./out/decision.json`. The renderer is provided to
+both arms. Use paths relative to ./source in citations. Network access may be unavailable.
+""".strip() + "\n\n" + CARD_FIELDS
+
+MATCHED_CARD_CONTRACT = """
+Use the repository snapshot in ./source as evidence. Use an applicable skill from ./.agents/skills if present.
+Write model.json and decision.json with one card in ./out. Keep temporary work in ./scratch. Use paths relative to ./source
+in citations. The evaluator recomputes capacity.json and renders decision.md from the submitted JSON files.
+Use workspace evidence only and leave ./source and ./inputs intact.
+
+model.json supplies baseline (load, load_unit, load_kind, rate_basis, data_gb, status and source), target,
+and components (name, type, limit and limit_source). Use a target multiplier or a target object with load_factor
+and data_factor. Use per_request for work per request, hold_ms for concurrency, and per_gb for storage.
+For CPU use cpu_ms and a limit in vCPUs. Label measured inputs and cite their sources. For a live metric,
+check_first.metric gives name, evidence (cite and quote), flags and fallback when gated. Use check_first.outcome.action
+of keep, change or measure first for a conditional action, with measurements when the action remains unresolved.
+""".strip() + "\n\n" + CARD_FIELDS
 
 WORKER_CONTRACT = """
 Working directory: ./source is a snapshot of the repository; cite evidence as path:line relative to it.
@@ -521,13 +537,16 @@ def _tasks(topology: str) -> list[dict]:
 
 def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_file: str | None,
            limits: dict, seed: int, mode: str, schedule: list[dict], agents: list[str],
-           sandbox: "sandboxes.DockerSandbox | None" = None) -> Campaign:
+           sandbox: "sandboxes.DockerSandbox | None" = None, *, matched_card: bool = False) -> Campaign:
     root, repo, task_path = Path(output).resolve(), Path(repo).resolve(), Path(task_file).resolve()
     if root.exists():
         raise ValueError(f"campaign directory already exists: {root}; use --resume or a new --output")
     if root == repo or root.is_relative_to(repo):
         raise ValueError("campaign output must be outside the target repository")
     task = json.loads(task_path.read_text())
+    if matched_card and (task.get("output") != "card" or not sandbox
+                         or any(not p["topology"].startswith("solo:") for p in schedule)):
+        raise ValueError("matched cards require solo card runs in Docker")
     if task.get("output") == "card":
         schedule = card_schedule(schedule)
     root.mkdir(parents=True)
@@ -539,6 +558,8 @@ def freeze(output: str | Path, repo: str | Path, task_file: str | Path, models_f
                          "limits": limits, "skill_hash": skill_hash(root / "inputs/skill"), "parser_version": adapters.PARSER_VERSION,
                          "rubric_version": scoring.CARD_RUBRIC_VERSION if task.get("output") == "card"
                          else scoring.RUBRIC_VERSION, "output": task.get("output", "full"), "status": "freezing"}
+    if matched_card:
+        campaign.manifest["matched_card"] = True
     campaign.save_manifest()
     source = evidence.snapshot(repo, root / "inputs/source")
     evidence.write_json(root / "inputs/source-manifest.json", source)
@@ -798,7 +819,7 @@ def tool_invocations(raw: str) -> list[str]:
     return calls
 
 
-def activation_evidence(adapter: str, raw: str, parsed: dict) -> dict:
+def activation_evidence(adapter: str, raw: str, parsed: dict, *, matched_card: bool = False) -> dict:
     markers = []
     calls = tool_invocations(raw)
     if parsed.get("skill_loaded"):
@@ -809,9 +830,9 @@ def activation_evidence(adapter: str, raw: str, parsed: dict) -> dict:
         markers.append("skill_files_accessed")
     if any(re.search(r"(capacity_calc|check_prices|check_artifacts)\.py", c) for c in calls):
         markers.append("helper_executed")
-    return {"markers": markers, "verified": bool(markers),
-            "basis": "retained stream evidence" if markers else
-                     f"explicit activation in prompt only ({ACTIVATION[adapter].strip()}); no stream evidence"}
+    basis = "no retained stream evidence of local skill use" if matched_card else (
+        f"explicit activation in prompt only ({ACTIVATION[adapter].strip()}); no stream evidence")
+    return {"markers": markers, "verified": bool(markers), "basis": "retained stream evidence" if markers else basis}
 
 
 def _write_artifacts(files: dict, directory: Path, names=ARTIFACTS) -> list[str]:
@@ -949,9 +970,11 @@ class Runner:
                  sandbox: "sandboxes.DockerSandbox | None" = None):
         self.campaign = campaign
         self.executor = executor
+        self.matched_card = campaign.manifest.get("matched_card", False)
         box = campaign.manifest.get("sandbox") or {}
         # A campaign frozen with a sandbox always runs in it, resumed or not.
-        self.sandbox = sandbox or (sandboxes.DockerSandbox(box["image"]) if box.get("kind") == "docker" else None)
+        image = box.get("image_id") if self.matched_card else box.get("image")
+        self.sandbox = sandbox or (sandboxes.DockerSandbox(image) if image else None)
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
         self.task_spec = evidence.read_json(campaign.root / "inputs/task.json")
         self.task_prompt = self.task_spec["prompt"]
@@ -978,10 +1001,11 @@ class Runner:
                              for record in index])
         skilled = run["condition"] == "with_skill" and task["role"] != "review"
         frozen = self.campaign.root / "inputs/skill"
-        if skilled or (self.output == "card" and not self.legacy_card):
+        share_renderer = self.output == "card" and not (self.legacy_card or self.matched_card)
+        if skilled or share_renderer:
             if skill_hash(frozen) != self.campaign.manifest["skill_hash"]:
                 raise ValueError("frozen skill package changed after freeze")
-        if self.output == "card" and not self.legacy_card:
+        if share_renderer:
             shutil.copy2(frozen / "scripts/decision_card.py", ws / "inputs/decision_card.py")
         if skilled:
             folder = ".opencode/skills" if task["adapter"] == "opencode" else ".agents/skills"
@@ -990,7 +1014,7 @@ class Runner:
 
     def prompt(self, run: dict, task: dict, ws: Path, mode: str) -> str:
         skilled = run["condition"] == "with_skill" and task["role"] != "review"
-        prefix = ACTIVATION[task["adapter"]] if skilled else ""
+        prefix = ACTIVATION[task["adapter"]] if skilled and not self.matched_card else ""
         if task["role"] == "review":
             return REVIEW_PROMPT.format(task=self.task_prompt)
         if task["role"] == "worker":
@@ -1012,7 +1036,8 @@ class Runner:
                          "failed analyst has a status file instead). Treat them as evidence to verify against "
                          "./source, read anything they left unread, and resolve disagreements explicitly.\n\n")
             if self.output == "card":
-                body += LEGACY_CARD_CONTRACT if self.legacy_card else CARD_CONTRACT
+                body += (MATCHED_CARD_CONTRACT if self.matched_card else
+                         LEGACY_CARD_CONTRACT if self.legacy_card else CARD_CONTRACT)
             else:
                 body += OUTPUT_CONTRACT
         if mode == "packet":
@@ -1041,6 +1066,9 @@ class Runner:
             prompt = self.prompt(run, task, ws, mode)
             disabled = global_skill_copies(adapter) if adapter == "codex" and not box else []
             env = self.agent_env(adapter, model, ws, config_dir)
+            if self.matched_card and adapter in sandboxes.API_KEY:
+                key = sandboxes.API_KEY[adapter][0]
+                env = {k: v for k, v in env.items() if k == key or k not in sandboxes.CREDENTIAL_ENV}
             settings = ((agy_settings(ws, config_dir, sandboxes.WORKSPACE, sandboxes.API_KEY[adapter][1]) if box
                          else agy_settings(ws, config_dir)) if adapter == "antigravity" else None)
             command = adapters.build_command(adapter, model, prompt, ws, disabled_skill_paths=disabled,
@@ -1089,7 +1117,7 @@ class Runner:
                             "essential_tool_denials": parsed["essential_tool_denials"][:20]},
                 "usage": usage, "cost": {"provider_reported_usd": None, "estimate_usd": None,
                                          "basis": "no provider charge returned; no dated agent rate supplied"},
-                "skill_activation": (activation_evidence(adapter, raw, parsed)
+                "skill_activation": (activation_evidence(adapter, raw, parsed, matched_card=self.matched_card)
                                      if run["condition"] == "with_skill" and task["role"] != "review" else None),
                 "baseline_contamination": (SKILL_NAME in raw if run["condition"] == "without_skill" else None),
                 "sandbox": "docker" if box else "none",
@@ -1163,6 +1191,8 @@ class Runner:
         directory = self.campaign.task_dir(run["run_id"], task["task_id"])
         role = task["role"]
         out = ws / "out"
+        if self.matched_card and evidence.manifest(ws / "source", use_git=False)["source_sha256"] != self.campaign.manifest["source_sha256"]:
+            return {"error": "trial source changed after staging"}
         try:
             if role == "worker":
                 if (out / "worker-result.json").exists():
@@ -1178,6 +1208,8 @@ class Runner:
             names = scoring.CARD_ARTIFACTS if self.output == "card" else ARTIFACTS
             if self.legacy_card:
                 names = scoring.LEGACY_CARD_ARTIFACTS
+            if self.matched_card:
+                names = ("model.json", "decision.json")
             on_disk = {p.name: p.read_text(errors="replace") for p in out.glob("*") if p.is_file() and p.name in names}
             try:
                 payload = response_json(parsed["response"], "files")
@@ -1201,10 +1233,26 @@ class Runner:
         frozen = self.campaign.root / "inputs/skill/scripts"
         # Every author stream must come from a tool whose reads leave content in the stream.
         authors = [task["adapter"]] + ([a for _, a in TEAM_WORKERS] if role == "integration" else [])
-        checks = harness_checks(plan_dir, self.campaign.root / "inputs/source", self.inventory, streams,
+        source = self.campaign.root / "inputs/source"
+        checks = harness_checks(plan_dir, source, self.inventory, streams,
                                 self.campaign.root / "inputs/prices",
                                 self.campaign.manifest["created_at"], frozen if frozen.exists() else SCRIPTS,
                                 read_verifiable=all(adapters.read_verifiable(a) for a in authors))
+        if self.matched_card and set(written) == set(names):
+            decision = evidence.read_json(plan_dir / "decision.json")
+            cards = decision.get("cards") if isinstance(decision, dict) else None
+            if not isinstance(cards, list) or len(cards) != 1:
+                return {"error": "decision.json must contain exactly one card"}
+            if checks["capacity_error"]:
+                return {"error": checks["capacity_error"]}
+            capacity = evidence.read_json(plan_dir / "harness/capacity.json")
+            capacity.pop("harness_generated")
+            evidence.write_json(plan_dir / "capacity.json", capacity)
+            result = subprocess.run([sys.executable, "-B", str(frozen / "decision_card.py"),
+                                     str(plan_dir / "decision.json")], capture_output=True, text=True, timeout=30)
+            if result.returncode:
+                return {"error": result.stderr.strip()[-500:]}
+            written.extend(("capacity.json", "decision.md"))
         task_spec = evidence.read_json(self.campaign.root / "inputs/task.json")
         expected = self.campaign.manifest.get("expected")
         data = None
@@ -1219,8 +1267,12 @@ class Runner:
                 raise ValueError("held-out answer key changed after freeze")
             evidence.write_json(run_dir / "substantive.json", scoring.substantive(json.loads(key), plan_dir))
         if self.output == "card":
-            card_checks(plan_dir, self.campaign.root / "inputs/source", frozen if frozen.exists() else SCRIPTS,
-                        out / "run.json")
+            if self.matched_card:
+                # The checked-in snapshot's Git provenance establishes that measurements predate the trial.
+                source = Path(self.campaign.manifest["repo"])
+                if evidence.manifest(source)["source_sha256"] != self.campaign.manifest["source_sha256"]:
+                    raise ValueError("reference source changed after freeze")
+            card_checks(plan_dir, source, frozen if frozen.exists() else SCRIPTS, out / "run.json")
             # Only a complete total is judged against the budget; a known subtotal could hide spend.
             total = (usage or {}).get("total_tokens") if (usage or {}).get("completeness") == "complete_total" else None
             evidence.write_json(run_dir / "score.json", scoring.card_score(
@@ -1252,6 +1304,11 @@ class Runner:
     # ------------------------------------------------ schedule
     def run_schedule(self, mode: str = "native", only_pairs: set[str] | None = None) -> dict:
         campaign, limits = self.campaign, self.campaign.manifest["limits"]
+        if self.matched_card and (not self.sandbox or self.sandbox.image != campaign.manifest["sandbox"]["image_id"]
+                                  or any(info.get("isolation", {}).get("status") != "verified_by_container"
+                                         or info.get("provider_model_listed") is not True
+                                         for info in self.preflight["adapters"].values())):
+            raise ValueError("matched cards require container isolation and a verified provider model")
         session_start = time.monotonic()
         prior = campaign.manifest.get("active_seconds", 0.0)
         campaign.manifest["status"] = "running"

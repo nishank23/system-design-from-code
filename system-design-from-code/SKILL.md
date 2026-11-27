@@ -7,20 +7,18 @@ description: Decide how an existing codebase and its infrastructure must change 
 
 Produce an evidence-backed scaling decision for this project. Keep configured intent, measurements, assumptions and unknowns distinct. A capacity model is not a load test.
 
-**Paths.** `<skill>` is the directory that holds this `SKILL.md`; run every script as `python3 "<skill>/scripts/<name>.py"`. `<target>` is the repository analysed, and the working directory for every command. `<out>` is `<target>/.scale-plan/<UTC timestamp>`: one new run directory, `.scale-plan/<UTC timestamp>/` inside the target (for example `.scale-plan/20261115T074400Z/`), unless the user names one. Never overwrite a previous run. Only read the target and write artifacts: change no code, infrastructure or deployment, and run no load test against production or third parties without permission. Keep secrets out of artifacts.
+**Paths.** `<skill>` is the directory that holds this `SKILL.md`. Resolve it once. `<target>` is the repository being analyzed. Use the user's output directory. Otherwise `<out>` is `<target>/.scale-plan/<UTC timestamp>`, a new `.scale-plan/<UTC timestamp>/` run directory. Keep prior runs and source files untouched. Keep secrets out of artifacts and run live tests or change deployments only with permission.
 
-Record when each stage starts and ends, in UTC, in `<out>/run.json`: run `python3 "<skill>/scripts/stage.py" start "<stage>" --out <out>` as a stage begins and `python3 "<skill>/scripts/stage.py" end "<stage>" --out <out>` as it ends (stages `1 read`, `2 traffic`, `3 calculate`), so no time is written by hand. The file is `{"stages": [{"stage": "1 read", "start": "2026-11-15T07:44:00Z", "end": "2026-11-15T07:51:30Z"}]}`.
-
-For the full report, a costed plan or a scaling roadmap, read [full-report.md](references/full-report.md) and follow it instead of the section below.
+For a full report, costed plan or scaling roadmap, follow [full-report.md](references/full-report.md). Record the start and end of each full-report stage with `python3 "<skill>/scripts/stage.py" start "<stage>" --out <out>` and the same command with `end`.
 
 ## Default run: one decision card
 
-Unless the user asks for the full report or a costed plan, run stages 1 to 3 only and answer with a decision card. Everything a card run needs is in this section: read no reference, no script source and no `--help`. Read model-schema.md only when the run models `baseline.users`, a `curve`, a `cache`, a `batch` load, or needs more than one card. Every rule on evidence, provenance and ranges still applies; skip prices, the plan, `REPORT.md` and the coverage review. `capacity_calc.py --emit-card` decides the card's decision, break point, evidence and cost, and the checker enforces the rest: each failure names the field to change and the value to give it.
+Use `card_run.py` for scan, draft and finish. It records stage starts and ends in UTC in `<out>/run.json`. Use the commands below as written, and let each finish. Read `model-schema.md` only when the run models `baseline.users`, a `curve`, a `cache`, a `batch` load, or needs more than one card. Skip script source, `--help`, scratch calculations and full-report artifacts on the default path. The draft supplies computed fields and `finish` runs the artifact checker once on the completed card.
 
 ### Default card fast-path
 
-1. `python3 "<skill>/scripts/scan_repo.py" <target> --out <out> --bootstrap --brief`. It writes starter `run.json`, `deployment.json` and `infra-coverage.json` (never write those yourself) and prints the candidate settings, request path first: `path:line setting=value | quote`. Candidates are places to look, not findings: read the code around the ones on the request path, and any metrics, logs or exports in the repository.
-2. Write `<out>/model.json`. For timestamped CSV or JSON counts, run `python3 "<skill>/scripts/ingest_metrics.py" <export> --timestamp <col> --count <col> --bucket-seconds <n>` (`--rate` for requests per second; `--workload` names the service or route when the export has no `workload` column) and copy the whole `baseline` it prints. If no export gives the peak, ask the user for it when possible; otherwise give the load status `assumed` or `unknown`. Use the user's target, defaulting to `"10x"` and saying so. This example assumes the user supplied 20 rps.
+1. `python3 "<skill>/scripts/card_run.py" start --repo <target> --out <out>`. Read the relevant source around the printed candidates and follow overrides. Read any local metrics, logs or exports needed for the workload. Cite the code you actually read. Set each infrastructure file's `read_status` to `complete` in `<out>/infra-coverage.json` once you have read it: the checker fails the card while a file that sets a limit for one of the model's component types is still unread.
+2. `python3 "<skill>/scripts/card_run.py" traffic --repo <target> --out <out>`. Write `<out>/model.json`. For timestamped counts, run `python3 "<skill>/scripts/ingest_metrics.py" <export> --timestamp <col> --count <col> --bucket-seconds <n>` (`--rate` for requests per second; `--workload` when missing from the export) and use its `baseline`. With no peak evidence, use `assumed` or `unknown` unless the user provided one. Use the user's target, defaulting to `"10x"` and saying so.
 
 ```json
 {
@@ -44,32 +42,13 @@ Unless the user asks for the full report or a costed plan, run stages 1 to 3 onl
    - `basis`: `measured`, or `assumed`/`theoretical` with a `ranges` low and high for each guessed input and a `verify_with` measurement. Take an unmeasured `cpu_ms` or `hold_ms` from "Assumed CPU and hold times" in [limits.md](references/limits.md) only when nothing in the repository measures it. A thread or worker holds for its whole request: add up every operation it runs, and each awaited external call at up to its effective timeout (the `outbound` lines of the scan; cite the call). How often a branch runs, such as `if (req.body.notify) await sendSms(...)`, is an assumed `per_request` with a range unless a cited measurement gives it.
    - `limit_basis`: `evidence` (the `limit` is the product of `limit_factors`, each a number in an evidence quote), `documented` (`source_url`, `checked`) or `assumed`. `evidence` entries are `{"cite": "path:line", "quote": "<verbatim text>"}`; `label` is the owner's plain words, at most 5.
    - When requests hold a resource for very different times, give `endpoints` and leave `per_request` and `hold_ms` off the components they use: `"endpoints": [{"name": "GET /reports", "share": 0.3, "components": {"app db pool": {"hold_ms": 180}}}]` (`share` of `baseline.load`, total at most 1; `cpu_ms` for a cpu component).
-3. `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --format json --emit-card <out>/decision.draft.json > <out>/capacity.json`. Rerun it after any model change; never edit `capacity.json`. If it reports `error: no card draft`, fix the model input it names.
+   - For queued work, set endpoint `success_rate` and worker use `hold_ms` and `jobs_per_success`. Use `{"value":5,"basis":"assumed","range":{"low":2,"high":10}}` for unmeasured fan-out, or `basis: measured` with a saved observation as `source`.
+3. `python3 "<skill>/scripts/card_run.py" draft --repo <target> --out <out>`. This writes `<out>/capacity.json` and prints `decision.draft.json`. Rerun after any model edit.
 4. Copy `<out>/decision.draft.json` to `<out>/decision.json` and fill its null fields; keep the rest, including the decision.
    - `change`: for a setting, `path` (path:line), `setting`, `old` and `new`; for code, its `path` and what the change does; for capacity, the resource. `check_first`: the measurement, where and over what window to read it, and the threshold that reverses the decision.
-   - Model the change as a one-step plan in `<out>/next.json`, run `python3 "<skill>/scripts/capacity_calc.py" <out>/model.json --plan <out>/next.json`, and copy the component, label and break point it prints into `next_limit` (`shortfall: true` if the target still fails). A cost stays null unless verified billing evidence gives it.
-5. When an earlier run exists, copy the comparison from `python3 "<skill>/scripts/compare_runs.py" <out>` into the first card's `since_last_run` field (the draft normally includes it). Render the completed JSON with `python3 "<skill>/scripts/decision_card.py" <out>/decision.json`. This writes `decision.md`; regenerate it after each JSON edit.
-6. `python3 "<skill>/scripts/check_artifacts.py" --repo <target> --out <out> --mode card`. It reports every failure in one pass with its fix: apply them all, then run it once more.
-
-If a manual card is needed, write `decision.json` in the draft's shape, then render and check it as above. Example for the Docker/Postgres fixture:
-
-```json
-{
-  "cards": [{
-    "decision": "change a setting", "component": "app DB connection pool",
-    "label": "database connection pool", "break_point": "1000 rps",
-    "conditional": false, "context": "the target is 2000 rps.",
-    "evidence": {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"},
-    "change": {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25},
-    "cost": {"amount": null, "currency": "USD"},
-    "check_first": {"what": "active connections per worker", "source": "pool metrics",
-      "window": "the daily peak hour", "method": "live",
-      "threshold": {"operator": "above", "value": 8, "unit": "connections"},
-      "outcome": "increase the pool", "environment": []},
-    "next_limit": {"status": "known", "component": "Postgres max_connections",
-      "label": "database connection limit", "break_point": "1250 rps", "shortfall": true}
-  }]
-}
-```
+   - If `check_first.outcome` is an object, keep it and the computed measurement and threshold. Fill in `check_first.source` and `check_first.window` before rendering.
+   - Keep the draft's `work` when present. For an exporter or dashboard, give `check_first.metric` the exact published name and configuration evidence. Name unverified flags and give a fallback that measures the same input.
+   - For a concrete change, write `<out>/next.json` with one step. Example `{"steps":[{"title":"raise the pool to 100","changes":{"app db pool":{"limit":100}},"monthly_cost_delta":null,"cost_status":"unknown"}]}`. `finish` derives `next_limit` and flags a remaining shortfall. For `measure first`, keep `next_limit` unknown and skip `next.json`. Keep costs null unless supported by billing evidence.
+5. `python3 "<skill>/scripts/card_run.py" finish --repo <target> --out <out>`. This renders `decision.md`, checks all evidence and prints the card on success. On failure, fix the reported fields together, rerun `draft` if the model changed, then run `finish` once more.
 
 Reply in chat with the card exactly as `decision.md` holds it, then one line: the checker status (`pass`, or `fail` with the failure count) and an offer of the full report (live prices, an ordered plan with the cost of each step, the infrastructure coverage review). No other prose.

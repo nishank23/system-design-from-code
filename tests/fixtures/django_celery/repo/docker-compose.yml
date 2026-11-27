@@ -1,0 +1,13 @@
+services:
+  web:
+    build: .
+    command: gunicorn shop.wsgi -c gunicorn.conf.py
+  worker:
+    build: .
+    command: celery -A shop worker --loglevel=info
+  postgres:
+    image: postgres:16
+    command: postgres -c max_connections=100
+  redis:
+    image: redis:7
+    command: redis-server --maxclients 200

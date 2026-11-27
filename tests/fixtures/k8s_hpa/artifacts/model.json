@@ -1,0 +1,22 @@
+{
+ "name": "orders-api on Kubernetes (fixture)",
+ "baseline": {"load": 100, "load_unit": "rps", "load_kind": "rate", "rate_basis": "second",
+              "status": "user-provided", "source": "user reported 100 requests per second at peak"},
+ "scenarios": [1, 10],
+ "target": "10x",
+ "warn_at": 0.7,
+ "components": [
+  {"name": "app db pool", "label": "database connection pool", "type": "concurrency",
+   "limit": 20, "limit_basis": "evidence",
+   "limit_factors": [10, {"replicas": 2, "max_replicas": 6, "cite": "k8s/hpa.yaml:7-8",
+                          "quote": "minReplicas: 2\n  maxReplicas: 6"}],
+   "limit_source": "pool_size 10 per pod (app/db.py:6) x 2 to 6 replicas (k8s/hpa.yaml:7-8)",
+   "per_request": 1, "hold_ms": 50, "basis": "assumed", "verify_with": "pool checkout time per request at peak",
+   "evidence": [{"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"}]},
+  {"name": "Postgres max_connections", "label": "database connection limit", "type": "concurrency",
+   "limit": 50, "limit_basis": "evidence",
+   "limit_source": "max_connections=50 (k8s/postgres.yaml:12)",
+   "per_request": 1, "hold_ms": 50, "basis": "assumed", "verify_with": "SHOW max_connections and connections in use",
+   "evidence": [{"cite": "k8s/postgres.yaml:12", "quote": "args: [\"-c\", \"max_connections=50\"]"}]}
+ ]
+}
