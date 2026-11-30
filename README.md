@@ -119,7 +119,7 @@ Standard-library Python scripts in `system-design-from-code/scripts/` do the mec
 Recheck a finished card from the skill checkout. Substitute the analyzed repository, the output directory and the run start time from `run.json`. For a full report, use `--mode full`.
 
 ```bash
-python3 system-design-from-code/scripts/check_artifacts.py --mode card --repo "$repo" --out "$out" --since "$start_utc"
+python3 system-design-from-code/scripts/check_artifacts.py --mode card --repo <repo> --out <repo>/.scale-plan/<UTC timestamp> --since <run start UTC>
 ```
 
 ## Limits
