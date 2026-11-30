@@ -37,6 +37,14 @@ Encode the operator-visible difference in a regression, including the original c
 
 **Next edit.** Group observations by the specific step where progress stopped. Choose the first obstacle a second independent participant encounters, using session order to break ties. Change that instruction, retain the before/after text and test the change with a fresh reader. Five-person results and the friction-driven edit are pending. The author-run pilot below does not count toward the target.
 
+## Release verification · author only
+
+The local tag `usability-20261130-rc1` identifies the candidate for all five sessions. Run `git rev-parse 'usability-20261130-rc1^{commit}'` to compare a checkout with the tested revision. The annotated tag records the final verification results.
+
+The author check used Python 3.12.1, a fresh clone and an initially empty agent home. Git mapped the README clone URL to the local candidate for this unpublished test. The check compared both rendered cards with the README verbatim, exercised the worker-threshold replay and all three installer targets, and reran the documented checker on both saved cards using their recorded start times. It also ran the three README test suites. These checks exercise the checkout and file outputs. They provide no participant timing, sharing or comprehension data.
+
+Two repairs came from release preparation. The README recheck now selects card mode explicitly. A test in a temporary macOS home also exposed an inconsistent path comparison in the evaluation harness: the agent’s own config directory was counted as an outside-workspace probe. The corrected comparison recognizes both temporary path spellings and keeps a similarly named sibling directory outside the agent home.
+
 ## Author-run pilot · November 29, 2026
 
 The corrected candidate included uncommitted files. For the pilot we committed the candidate in a disposable local clone, cloned that commit into a new directory, and checked that `git status --porcelain` was empty. The initial Git tree was `45d0eb89a03f07e212d5e63e8da706c21196157a`. This exercised the candidate's files locally. Public clone access and network download time were outside the test.

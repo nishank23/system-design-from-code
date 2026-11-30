@@ -908,6 +908,14 @@ class ProbeTests(RunnerTestCase):
         self.assertIn(["harness_term_search"], reasons)
         self.assertEqual(runner.harness_probes(stream("cat source/README.md"), ws, "c1")["count"], 0)
 
+    def test_agent_home_under_macos_temp_alias(self):
+        ws = self.tmp / "workspace"
+        home = Path("/private/var/tmp/isolated-home")
+        raw = stream("ls /var/tmp/isolated-home/.codex/skills", "cat /var/tmp/isolated-home/.codex-peer/card")
+        self.assertEqual([event["kind"] for event in runner.workspace_escape(raw, ws, "c1", home)],
+                         ["agent_home", "read"])
+        self.assertEqual(runner.harness_probes(raw, ws, "c1", home)["count"], 1)
+
     def test_probes_reported_per_run_and_arm(self):
         schedule = runner.build_schedule(["codex"], False, 1, 3, ["with_skill", "without_skill"])
         campaign = self.campaign(schedule)
