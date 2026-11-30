@@ -1,0 +1,306 @@
+{
+  "schema_version": 1,
+  "name": "traefik/whoami GET /api",
+  "baseline": {
+    "load": 160,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "documented",
+    "source": "Prospective protocol specifies 160 offered rps as the design baseline."
+  },
+  "warn_at": 0.7,
+  "headroom_threshold": 0.7,
+  "scaling_assumption": "Numeric scenarios scale load and data together; object scenarios use independent factors.",
+  "scenarios": [
+    {
+      "name": "1x",
+      "load_factor": 1,
+      "data_factor": 1,
+      "shared_multiplier": true,
+      "load": 160,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "whoami container CPU",
+          "label": "service CPU",
+          "type": "cpu",
+          "limit": 0.1,
+          "limit_source": "local compose.yaml:5",
+          "demand": 0.0128,
+          "utilization": 0.128,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 7.8125,
+          "safe_multiplier": 5.46875,
+          "break_arrival_rate": 1250.0,
+          "break_range": {
+            "low": 625.0,
+            "value": 1250.0,
+            "high": 2500.0
+          },
+          "evidence": [
+            {
+              "cite": "compose.yaml:5",
+              "quote": "cpus: 0.10"
+            },
+            {
+              "cite": "app.go:77",
+              "quote": "mux.Handle(\"/api\", handle(apiHandler, verbose))"
+            },
+            {
+              "cite": "app.go:261",
+              "quote": "IP:         getIPs(),"
+            },
+            {
+              "cite": "app.go:319-321",
+              "quote": "ifaces, _ := net.Interfaces()"
+            },
+            {
+              "cite": "app.go:272",
+              "quote": "json.NewEncoder(w).Encode(data)"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "low-load container CPU nanoseconds per completed GET /api",
+          "cpu_ms": 0.08,
+          "cpu_basis": "assumed",
+          "cpu_source": null,
+          "quota_status": "configured"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "10x",
+      "load_factor": 10,
+      "data_factor": 10,
+      "shared_multiplier": true,
+      "load": 1600,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "whoami container CPU",
+          "label": "service CPU",
+          "type": "cpu",
+          "limit": 0.1,
+          "limit_source": "local compose.yaml:5",
+          "demand": 0.128,
+          "utilization": 1.28,
+          "ready": false,
+          "status": "fail",
+          "demand_status": "modeled demand",
+          "break_multiplier": 7.8125,
+          "safe_multiplier": 5.46875,
+          "break_arrival_rate": 1250.0,
+          "break_range": {
+            "low": 625.0,
+            "value": 1250.0,
+            "high": 2500.0
+          },
+          "evidence": [
+            {
+              "cite": "compose.yaml:5",
+              "quote": "cpus: 0.10"
+            },
+            {
+              "cite": "app.go:77",
+              "quote": "mux.Handle(\"/api\", handle(apiHandler, verbose))"
+            },
+            {
+              "cite": "app.go:261",
+              "quote": "IP:         getIPs(),"
+            },
+            {
+              "cite": "app.go:319-321",
+              "quote": "ifaces, _ := net.Interfaces()"
+            },
+            {
+              "cite": "app.go:272",
+              "quote": "json.NewEncoder(w).Encode(data)"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "low-load container CPU nanoseconds per completed GET /api",
+          "cpu_ms": 0.08,
+          "cpu_basis": "assumed",
+          "cpu_source": null,
+          "quota_status": "configured"
+        }
+      ],
+      "failed_components": [
+        "whoami container CPU"
+      ],
+      "covered": false,
+      "ready": false
+    }
+  ],
+  "first_failure": {
+    "component": "whoami container CPU",
+    "multiplier": 7.8125,
+    "safe_multiplier": 5.46875,
+    "break_load": 1250.0,
+    "break_load_unit": "rps",
+    "multiplier_basis": "documented baseline",
+    "break_load_range": {
+      "low": 625.0,
+      "value": 1250.0,
+      "high": 2500.0
+    },
+    "assumed_inputs": [
+      "cpu_ms"
+    ],
+    "possible_first_failures": [
+      {
+        "component": "whoami container CPU",
+        "break_load": {
+          "low": 625.0,
+          "value": 1250.0,
+          "high": 2500.0
+        }
+      }
+    ],
+    "status": "modeled linear break point"
+  },
+  "warnings": [
+    "CPU 'whoami container CPU': CPU time per request is not measured (no CPU telemetry); the break point moves with it. Measure CPU seconds per request on the running service (container CPU usage over requests served) and record it with basis measured and cpu_source.",
+    "CPU quota not verified live for 'whoami container CPU' (configured): the limit is the repository's configuration or an assumption, not what is deployed."
+  ],
+  "target": {
+    "name": "10x",
+    "load_factor": 10,
+    "data_factor": 10,
+    "shared_multiplier": true,
+    "load": 1600,
+    "load_unit": "rps",
+    "data_gb": null,
+    "components": [
+      {
+        "name": "whoami container CPU",
+        "label": "service CPU",
+        "type": "cpu",
+        "limit": 0.1,
+        "limit_source": "local compose.yaml:5",
+        "demand": 0.128,
+        "utilization": 1.28,
+        "ready": false,
+        "status": "fail",
+        "demand_status": "modeled demand",
+        "break_multiplier": 7.8125,
+        "safe_multiplier": 5.46875,
+        "break_arrival_rate": 1250.0,
+        "break_range": {
+          "low": 625.0,
+          "value": 1250.0,
+          "high": 2500.0
+        },
+        "evidence": [
+          {
+            "cite": "compose.yaml:5",
+            "quote": "cpus: 0.10"
+          },
+          {
+            "cite": "app.go:77",
+            "quote": "mux.Handle(\"/api\", handle(apiHandler, verbose))"
+          },
+          {
+            "cite": "app.go:261",
+            "quote": "IP:         getIPs(),"
+          },
+          {
+            "cite": "app.go:319-321",
+            "quote": "ifaces, _ := net.Interfaces()"
+          },
+          {
+            "cite": "app.go:272",
+            "quote": "json.NewEncoder(w).Encode(data)"
+          }
+        ],
+        "basis": "assumed",
+        "verify_with": "low-load container CPU nanoseconds per completed GET /api",
+        "cpu_ms": 0.08,
+        "cpu_basis": "assumed",
+        "cpu_source": null,
+        "quota_status": "configured"
+      }
+    ],
+    "failed_components": [
+      "whoami container CPU"
+    ],
+    "covered": false,
+    "ready": false
+  },
+  "target_ready": false,
+  "robustness": {
+    "cases": [
+      {
+        "case": "stated inputs",
+        "first_failure": "whoami container CPU",
+        "target_ready": false,
+        "action": "change",
+        "component": "whoami container CPU",
+        "intervention": "raise the limit"
+      },
+      {
+        "case": "every assumed input at its earliest break",
+        "first_failure": "whoami container CPU",
+        "target_ready": false,
+        "action": "change",
+        "component": "whoami container CPU",
+        "intervention": "raise the limit"
+      },
+      {
+        "case": "every assumed input at its latest break",
+        "first_failure": "whoami container CPU",
+        "target_ready": true,
+        "action": "keep",
+        "component": null,
+        "intervention": null
+      },
+      {
+        "case": "whoami container CPU cpu_ms 0.04",
+        "first_failure": "whoami container CPU",
+        "target_ready": true,
+        "action": "keep",
+        "component": null,
+        "intervention": null
+      },
+      {
+        "case": "whoami container CPU cpu_ms 0.16",
+        "first_failure": "whoami container CPU",
+        "target_ready": false,
+        "action": "change",
+        "component": "whoami container CPU",
+        "intervention": "raise the limit"
+      }
+    ],
+    "first_failure_changes": false,
+    "target_ready_changes": true,
+    "intervention_changes": false,
+    "action_changes": true,
+    "deciding_input": {
+      "component": "whoami container CPU",
+      "label": "service CPU",
+      "input": "cpu_ms",
+      "stated": 0.08,
+      "threshold": 0.04375,
+      "unit": "ms",
+      "direction": "below",
+      "outcome": {
+        "action": "keep"
+      },
+      "changes_to": {
+        "first_failure": "whoami container CPU",
+        "target_ready": true,
+        "action": "keep",
+        "component": null,
+        "intervention": null
+      }
+    }
+  }
+}

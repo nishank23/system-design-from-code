@@ -1,0 +1,10 @@
+services:
+  reports:
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:app@reports-db:5432/app?application_name=reports
+  reports-db:
+    image: postgres:16
+    command: postgres -c max_connections=250 -c superuser_reserved_connections=10
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app

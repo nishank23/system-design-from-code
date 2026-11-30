@@ -1,0 +1,11 @@
+services:
+  reports:
+    build: .
+    command: gunicorn --workers 4 --worker-class gthread --threads 50 --bind 0.0.0.0:8000 app.main:app
+    deploy:
+      replicas: 4
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/app?application_name=reports
+  api:
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/app?application_name=web

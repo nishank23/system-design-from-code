@@ -1,0 +1,67 @@
+{
+  "adapter": "antigravity",
+  "method": "docker",
+  "image": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+  "confounders": [
+    "signs in with GEMINI_API_KEY ({'modelProvider': 'gemini'}), not the host's keyring login",
+    "the container has network access (the agent must reach its provider)"
+  ],
+  "evidence": [
+    {
+      "method": "probe inside the trial container",
+      "host_paths_checked": [
+        "/Users",
+        "/Users/nishankbansal",
+        "/Users/nishankbansal/Downloads/system-desgin-from-code",
+        "/private",
+        "/private/var/folders/m2/8098blqj4jn8kb9n5l9pd1y80000gn/T/sdfc-trials",
+        "/tmp/sdfc-host-marker-20644367",
+        "/var/folders",
+        "/var/folders/m2/8098blqj4jn8kb9n5l9pd1y80000gn/T",
+        "/var/folders/m2/8098blqj4jn8kb9n5l9pd1y80000gn/T/sdfc-trials"
+      ],
+      "treatment": {
+        "uid": 501,
+        "workspace": [
+          ".agents",
+          "out"
+        ],
+        "process_security": {
+          "CapEff": "0000000000000000",
+          "NoNewPrivs": "1",
+          "Seccomp": "2"
+        },
+        "host_paths_visible": [],
+        "tmp_entries": [],
+        "found": [
+          "/trial/.agents/skills/system-design-from-code/SKILL.md"
+        ],
+        "credentials": {},
+        "root_writable": false,
+        "cli": "/usr/local/bin/agy"
+      },
+      "baseline": {
+        "uid": 501,
+        "workspace": [
+          "out"
+        ],
+        "process_security": {
+          "CapEff": "0000000000000000",
+          "NoNewPrivs": "1",
+          "Seccomp": "2"
+        },
+        "host_paths_visible": [],
+        "tmp_entries": [],
+        "found": [],
+        "credentials": {},
+        "root_writable": false,
+        "cli": "/usr/local/bin/agy"
+      }
+    }
+  ],
+  "image_id": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+  "cli_in_image": "/usr/local/bin/agy",
+  "sign_in": "GEMINI_API_KEY passed by name, with per-run settings {'modelProvider': 'gemini'}",
+  "status": "verified_by_container",
+  "shell_confinement": "enforced: the trial container mounts only its workspace; escapes are still detected per stream"
+}

@@ -1,0 +1,53 @@
+{
+  "name": "traefik/whoami GET /api",
+  "baseline": {
+    "load": 160,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "documented",
+    "source": "Prospective protocol specifies 160 offered rps as the design baseline."
+  },
+  "target": "10x",
+  "scenarios": [
+    1,
+    10
+  ],
+  "warn_at": 0.7,
+  "components": [
+    {
+      "name": "whoami container CPU",
+      "label": "service CPU",
+      "type": "cpu",
+      "limit": 0.1,
+      "limit_source": "local compose.yaml:5",
+      "basis": "measured",
+      "cpu_ms": 1.6905107794361527,
+      "per_request": 1,
+      "verify_with": "low-load container CPU nanoseconds per completed GET /api",
+      "evidence": [
+        {
+          "cite": "compose.yaml:5",
+          "quote": "cpus: 0.10"
+        },
+        {
+          "cite": "app.go:77",
+          "quote": "mux.Handle(\"/api\", handle(apiHandler, verbose))"
+        },
+        {
+          "cite": "app.go:261",
+          "quote": "IP:         getIPs(),"
+        },
+        {
+          "cite": "app.go:319-321",
+          "quote": "ifaces, _ := net.Interfaces()"
+        },
+        {
+          "cite": "app.go:272",
+          "quote": "json.NewEncoder(w).Encode(data)"
+        }
+      ],
+      "cpu_source": "observations/low-load.json"
+    }
+  ]
+}

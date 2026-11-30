@@ -1,0 +1,43 @@
+{
+  "cards": [
+    {
+      "decision": "keep",
+      "component": "route rate limit",
+      "label": "route rate limit",
+      "break_point": "40 rps",
+      "context": "the target is 10 rps (10x the user-provided baseline of 1 rps).",
+      "conditional": false,
+      "evidence": {
+        "cite": "service.conf:1",
+        "quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313"
+      },
+      "change": null,
+      "cost": {
+        "currency": "USD",
+        "amount": 0
+      },
+      "check_first": {
+        "what": "peak request rate",
+        "source": "ingress request counts",
+        "window": "busiest minute of the last seven days",
+        "threshold": {
+          "operator": "above",
+          "value": 4,
+          "unit": "rps"
+        },
+        "input": null,
+        "instrument": null,
+        "method": "live",
+        "environment": [],
+        "outcome": "Above 4 rps, rerun the model; ten times that peak exceeds the route limit."
+      },
+      "next_limit": {
+        "status": "known",
+        "component": "route rate limit",
+        "label": "route rate limit",
+        "break_point": "40 rps",
+        "shortfall": false
+      }
+    }
+  ]
+}

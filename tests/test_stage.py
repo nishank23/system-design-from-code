@@ -11,7 +11,7 @@ import support
 import check_artifacts
 import stage
 
-UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z")
 
 
 class StageTests(unittest.TestCase):

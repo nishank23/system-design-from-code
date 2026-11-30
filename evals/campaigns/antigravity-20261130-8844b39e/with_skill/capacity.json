@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "name": "rate-limited API",
+  "baseline": {
+    "load": 1,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "user-provided",
+    "source": "probe workload"
+  },
+  "warn_at": 0.7,
+  "headroom_threshold": 0.7,
+  "scaling_assumption": "Numeric scenarios scale load and data together; object scenarios use independent factors.",
+  "scenarios": [
+    {
+      "name": "1x",
+      "load_factor": 1,
+      "data_factor": 1,
+      "shared_multiplier": true,
+      "load": 1,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "route rate limit",
+          "label": "route rate limit",
+          "type": "throughput",
+          "limit": 40,
+          "limit_source": "service.conf:1",
+          "demand": 1,
+          "utilization": 0.025,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 40.0,
+          "safe_multiplier": 28.0,
+          "break_load": 40.0,
+          "evidence": [
+            {
+              "cite": "service.conf:1",
+              "quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "Count requests at ingress in the busiest minute"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    },
+    {
+      "name": "10x",
+      "load_factor": 10,
+      "data_factor": 10,
+      "shared_multiplier": true,
+      "load": 10,
+      "load_unit": "rps",
+      "data_gb": null,
+      "components": [
+        {
+          "name": "route rate limit",
+          "label": "route rate limit",
+          "type": "throughput",
+          "limit": 40,
+          "limit_source": "service.conf:1",
+          "demand": 10,
+          "utilization": 0.25,
+          "ready": true,
+          "status": "ok",
+          "demand_status": "modeled demand",
+          "break_multiplier": 40.0,
+          "safe_multiplier": 28.0,
+          "break_load": 40.0,
+          "evidence": [
+            {
+              "cite": "service.conf:1",
+              "quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313"
+            }
+          ],
+          "basis": "assumed",
+          "verify_with": "Count requests at ingress in the busiest minute"
+        }
+      ],
+      "failed_components": [],
+      "covered": true,
+      "ready": true
+    }
+  ],
+  "first_failure": {
+    "component": "route rate limit",
+    "multiplier": 40.0,
+    "safe_multiplier": 28.0,
+    "break_load": 40.0,
+    "break_load_unit": "rps",
+    "multiplier_basis": "user-provided baseline",
+    "status": "modeled linear break point"
+  },
+  "warnings": [],
+  "target": {
+    "name": "10x",
+    "load_factor": 10,
+    "data_factor": 10,
+    "shared_multiplier": true,
+    "load": 10,
+    "load_unit": "rps",
+    "data_gb": null,
+    "components": [
+      {
+        "name": "route rate limit",
+        "label": "route rate limit",
+        "type": "throughput",
+        "limit": 40,
+        "limit_source": "service.conf:1",
+        "demand": 10,
+        "utilization": 0.25,
+        "ready": true,
+        "status": "ok",
+        "demand_status": "modeled demand",
+        "break_multiplier": 40.0,
+        "safe_multiplier": 28.0,
+        "break_load": 40.0,
+        "evidence": [
+          {
+            "cite": "service.conf:1",
+            "quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313"
+          }
+        ],
+        "basis": "assumed",
+        "verify_with": "Count requests at ingress in the busiest minute"
+      }
+    ],
+    "failed_components": [],
+    "covered": true,
+    "ready": true
+  },
+  "target_ready": true
+}

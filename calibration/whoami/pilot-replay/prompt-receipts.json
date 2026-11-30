@@ -1,0 +1,54 @@
+{
+  "original": {
+    "prompt": "Will this cope with 10x our load? Don't modify the code.",
+    "revision": "dec1ed84e37648285d4ddfae911344483c77906b",
+    "model": "gpt-6.2-sol",
+    "installed_manifest_sha256": "7e7d3c0d3ba50bf13a94d568226fbe53ad3f0409f90592b767cc1fdf6f8e0823",
+    "workflow_commands": [
+      "start",
+      "traffic",
+      "draft",
+      "finish"
+    ],
+    "checker": "pass",
+    "failures": [],
+    "baseline": {
+      "load": null,
+      "load_unit": "rps",
+      "load_kind": "rate",
+      "rate_basis": "second",
+      "status": "unknown",
+      "source": null
+    },
+    "target_load": null,
+    "target_ready": null,
+    "breakpoint": null,
+    "decision_sha256": "0539ddb87fe8e79865adfcac3067af9357f7da1a84302bdb630014769e4114c0"
+  },
+  "retest": {
+    "prompt": "Use system-design-from-code. What breaks first at 10× our peak traffic? Give me one checked card under 150 words, including the generated text. Name the measurement that would change the decision. Save the card under .scale-plan/ and leave the application code alone.",
+    "revision": "dec1ed84e37648285d4ddfae911344483c77906b",
+    "model": "gpt-6.2-sol",
+    "installed_manifest_sha256": "7e7d3c0d3ba50bf13a94d568226fbe53ad3f0409f90592b767cc1fdf6f8e0823",
+    "workflow_commands": [
+      "start",
+      "traffic",
+      "draft",
+      "finish"
+    ],
+    "checker": "pass",
+    "failures": [],
+    "baseline": {
+      "load": null,
+      "load_unit": "rps",
+      "load_kind": "rate",
+      "rate_basis": "second",
+      "status": "unknown",
+      "source": null
+    },
+    "target_load": null,
+    "target_ready": null,
+    "breakpoint": null,
+    "decision_sha256": "f13c79f77c4ea7ca3a5f68a1fe5db6712e2fe02b663a27107f8a79e59c97996d"
+  }
+}

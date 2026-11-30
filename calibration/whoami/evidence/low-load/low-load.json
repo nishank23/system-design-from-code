@@ -1,0 +1,10 @@
+[
+  {
+    "before_ns": 608487000,
+    "after_ns": 1741102000,
+    "requests": 801,
+    "failed_ratio": 0,
+    "dropped": 0,
+    "cpu_ms_per_request": 1.4140012484394506
+  }
+]

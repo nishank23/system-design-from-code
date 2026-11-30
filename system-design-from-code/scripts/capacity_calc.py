@@ -124,6 +124,124 @@ def _evidence_entry(e):
     return isinstance(e, str) and bool(e.strip())
 
 
+def checkout_callers(pool):
+    """Maximum simultaneous checkouts of one engine from the traced callers."""
+    threads, per_request, extra = (pool.get(k) for k in ("threads", "simultaneous_per_request", "additional_per_worker"))
+    if pool.get("worker_class") in ("sync", "gthread") and threads and per_request is not None and extra is not None:
+        # Gunicorn selects gthread for sync with threads > 1.
+        return threads * per_request + extra
+    return None
+
+
+def checkout_sample(pool):
+    """Read simultaneous occupancy and pending acquisitions from one per-pool observation."""
+    receipt = pool.get("contention")
+    if receipt is None:
+        return None
+    if not isinstance(receipt, dict) or not _evidence_entry(receipt):
+        fail("checkout_pool.contention needs a cited checkout observation")
+    try:
+        sample = json.loads(receipt["quote"])
+        held, waiting = sample["checked_out"], sample["waiting"]
+    except (ValueError, TypeError, KeyError):
+        fail("checkout_pool.contention must quote a JSON sample with checked_out and waiting")
+    if any(type(n) is not int or n < 0 for n in (held, waiting)):
+        fail("checkout_pool.contention counts must be nonnegative integers")
+    return held, waiting
+
+
+def peak_sessions(component):
+    receipt = component["checkout_pool"].get("peak_sessions")
+    if receipt is None:
+        return None
+    if not isinstance(receipt, dict) or not _evidence_entry(receipt):
+        fail("peak_sessions needs a cited per-client peak-session observation")
+    sample = json.loads(receipt["quote"])
+    if (not isinstance(sample, dict) or sample.get("client") != component["name"]
+            or sample.get("downstream") != component["checkout_pool"].get("downstream")
+            or type(sample.get("sessions")) is not int or sample["sessions"] < 0):
+        fail("peak_sessions needs matching client, downstream and nonnegative sessions")
+    if "replicas" in sample and (type(sample["replicas"]) is not int or sample["replicas"] < 1):
+        fail("peak_sessions.replicas must be a positive integer")
+    _text(sample.get("during_peak_of"), "peak_sessions.during_peak_of")
+    return sample
+
+
+def pool_count(component):
+    pool = component["checkout_pool"]
+    replicas = (replica_factor(component) or {}).get("max_replicas", pool.get("replicas"))
+    return pool["workers"] * replicas if replicas and pool.get("workers") else None
+
+
+def database_budget(component, components):
+    """Budget one database instance, counting other pool owners once at the subject's peak."""
+    pool = component["checkout_pool"]
+    downstream = pool.get("downstream")
+    database = components.get(downstream, {})
+    if database.get("type") != "concurrency" or database["name"] == component["name"]:
+        return None
+    reservations = {pool.get("reserved_connections")}
+    occupied, uncertain = {}, {}
+    for peer in components.values():
+        other = peer.get("checkout_pool", {})
+        if peer["name"] == component["name"] or other.get("downstream") != downstream:
+            continue
+        reservations.add(other.get("reserved_connections"))
+        sample = peak_sessions(peer)
+        count = pool_count(peer)
+        size, overflow = other.get("pool_size"), other.get("max_overflow")
+        maximum = count * (size + overflow) if count and size and overflow is not None and overflow >= 0 else None
+        fleet = (replica_factor(peer) or {}).get("max_replicas", other.get("replicas"))
+        if (sample and sample["during_peak_of"] == component["name"]
+                and sample.get("replicas", other.get("replicas")) == fleet):
+            if maximum is not None and sample["sessions"] > maximum:
+                fail("peak_sessions exceeds configured fleet capacity")
+            occupied[peer["name"]] = sample["sessions"]
+        else:
+            uncertain[peer["name"]] = maximum
+    reservations.discard(None)
+    if len(reservations) > 1:
+        fail(f"conflicting reserved_connections for {downstream}")
+    if not reservations:
+        return None
+    reserve = reservations.pop()
+    available = database["limit"] - reserve - sum(occupied.values())
+    worst = sum(v if v is not None else database["limit"] for v in uncertain.values())
+    count, overflow = pool_count(component), pool.get("max_overflow")
+
+    def ceiling(slots):
+        if not count or overflow is None or overflow < 0:
+            return None
+        return max(0, int(slots // count) - overflow)
+
+    return {"reserved": reserve, "peak_sessions": occupied, "unverified_client_maxima": uncertain,
+            "available": available, "pools": count, "pool_size_ceiling": ceiling(available),
+            "guaranteed_pool_size_ceiling": ceiling(available - worst)}
+
+
+def validate_checkout_pool(c, where):
+    pool = c["checkout_pool"]
+    if c["type"] != "concurrency" or not isinstance(pool, dict):
+        fail(f"{where}.checkout_pool needs a concurrency component and an object")
+    for key in ("workers", "threads", "replicas", "simultaneous_per_request", "additional_per_worker",
+                "pool_size", "max_overflow", "reserved_connections", "proposed_pool_size"):
+        value = pool.get(key)
+        minimum = -1 if key == "max_overflow" else int(key in ("workers", "threads", "replicas", "proposed_pool_size"))
+        if value is not None and (type(value) is not int or value < minimum):
+            fail(f"{where}.checkout_pool.{key} must be an integer >= {minimum}, or null")
+    if pool.get("additional_per_worker") and not (isinstance(pool.get("additional_evidence"), dict) and
+                                                  _evidence_entry(pool["additional_evidence"])):
+        fail(f"{where}.checkout_pool needs additional_evidence for additional callers sharing this pool")
+    checkout_sample(pool)
+    peak_sessions(c)
+    for key in ("worker_class", "downstream"):
+        if pool.get(key) is not None:
+            _text(pool[key], f"{where}.checkout_pool.{key}")
+    bound = replica_factor(c)
+    if bound and pool.get("replicas") != bound["replicas"]:
+        fail(f"{where}.checkout_pool.replicas must match limit_factors")
+
+
 def validate_component(c, where):
     if not isinstance(c, dict):
         fail(f"{where} must be an object")
@@ -172,6 +290,12 @@ def validate_component(c, where):
         if c["limit"] < 1:
             fail(f"{where} '{c['name']}'.queueing needs a limit of at least 1 (the number of servers)")
     _validate_replica_factor(c, where)
+    if "worker_dispatch" in c:
+        if c["type"] != "concurrency" or not c.get("hold_ms") or c.get("per_request") != 1:
+            fail("worker_dispatch requires request slots with one checkout of a worker per request")
+        worker_sample(c["worker_dispatch"])
+    if "checkout_pool" in c:
+        validate_checkout_pool(c, where)
     ranges = c.get("ranges")
     if ranges is not None:
         if not isinstance(ranges, dict):
@@ -470,6 +594,8 @@ def validate_model(model):
     base = model.get("baseline")
     if isinstance(base, dict) and "users" in base:
         _users(base)
+    if isinstance(base, dict) and base.get("status") == "unknown" and "rps" not in base:
+        base.setdefault("load", None)
     if not isinstance(base, dict) or not ("load" in base or "rps" in base):
         fail("model needs baseline.load (or baseline.rps)")
     if "rps" in base:
@@ -477,7 +603,8 @@ def validate_model(model):
         if "load" in base and base["load"] != base["rps"]:
             fail("baseline.load and baseline.rps conflict")
         base.setdefault("load", base["rps"])
-    _number(base["load"], "baseline.load")  # 0 is allowed: absolute break points still apply
+    if base["load"] is not None or base.get("status", "unknown") != "unknown":
+        _number(base["load"], "baseline.load")  # measured zero is a valid number
     base.setdefault("status", "unknown")
     if base["status"] not in BASELINE_STATUSES:
         fail(f"baseline.status must be one of {BASELINE_STATUSES}")
@@ -508,8 +635,11 @@ def validate_model(model):
         _text(base.get("execution_rate_source"), "baseline.execution_rate_source")
     if "runs_per_month" in base:
         _number(base["runs_per_month"], "baseline.runs_per_month")
+    receipt = model.get("workload_evidence")
+    if receipt is not None and (not isinstance(receipt, dict) or not _evidence_entry(receipt) or not receipt.get("quote")):
+        fail("workload_evidence needs a cite and verbatim quote")
     comps = model.get("components")
-    if not isinstance(comps, list) or not comps:
+    if not isinstance(comps, list) or (not comps and not model.get("target")):
         fail("model needs a non-empty components list")
     _compile_endpoints(model)
     names = set()
@@ -524,7 +654,7 @@ def validate_model(model):
         _arrival_rate(base)
     for c in comps:
         by = (c.get("curve") or {}).get("by")
-        if by and not base.get(by):  # the curve multiplies demand by growth relative to this baseline
+        if by and not base.get(by) and not (by == "load" and base["load"] is None):  # the curve multiplies demand by growth relative to this baseline
             fail(f"component '{c['name']}': curve by {by} needs a positive baseline.{by}")
     for field in ("warn_at", "headroom_threshold"):
         if field in model:
@@ -623,6 +753,8 @@ def break_point(c, base=None):
     if curve and base is not None and curve["by"] == ("data_gb" if c["type"] == "storage" else "load"):
         own = (base["data_gb"] if c["type"] == "storage" else
                _arrival_rate(base) if c["type"] in ARRIVAL_TYPES else base["load"])
+        if own is None:
+            return None
         # own * (x / own) ** (1 + exponent) * per == limit, solved for the growth x / own
         point = own * _power(point / own, 1 / (1 + curve["exponent"]), f"computed break point for '{c['name']}'")
     return point
@@ -631,6 +763,8 @@ def break_point(c, base=None):
 def break_multiplier(c, base):
     """Break point relative to baseline: inf without unit demand, None when the baseline driver is 0.
     With a curve, load and data grow together, so demand grows as multiplier ** (1 + exponent)."""
+    if base["load"] is None and (c["type"] in LOAD_TYPES or c["type"] in RATE_TYPES and _load_is_arrival(base)):
+        return None
     if break_point(c) is None:
         return math.inf
     if c["type"] == "cpu":  # not limit / demand: the background draw does not grow with load
@@ -651,6 +785,11 @@ def _rank(c, base):
     With load > 0 this orders exactly like the multiplier. With load 0, throughput and per-second
     concurrency rank by their absolute break point; components not driven by load rank last."""
     m, load = break_multiplier(c, base), base["load"]
+    if load is None:
+        if c["type"] in LOAD_TYPES or c["type"] in RATE_TYPES and _load_is_arrival(base):
+            point = break_point(c, base)
+            return math.inf if point is None else point
+        return math.inf  # GB and batch arrivals cannot be ranked in units of the missing peak.
     if load > 0:
         return math.inf if m is None else m * load
     if m is None and (c["type"] in LOAD_TYPES or (c["type"] in RATE_TYPES and _load_is_arrival(base))):
@@ -765,13 +904,19 @@ def first_failure(components, base):
 
 
 def _failure(components, base, threshold):
-    c, multiplier = first_failure(components, base)
-    key, zero = _rank(c, base), base["load"] == 0
     out = {"component": None, "multiplier": None, "safe_multiplier": None,
            "break_load": None, "break_load_unit": base["load_unit"],
            "multiplier_basis": f"{base['status']} baseline"}
+    if not components:
+        return {**out, "status": "no supported resource limit"}
+    c, multiplier = first_failure(components, base)
+    key, zero = _rank(c, base), base["load"] == 0
     if "users" in base:
         out["break_users"] = None
+    if base["load"] is None:
+        out["status"] = "unknown peak; multiplier undefined"
+        if math.isinf(key):
+            return out
     if math.isinf(key):
         return {**out, "status": "no baseline load; no load-driven component to rank" if zero
                 else "no demand under this scenario"}
@@ -788,6 +933,8 @@ def _failure(components, base, threshold):
                                             if span["low"] is not None and span["low"] <= edge])
         if "users" in base and not zero:
             out["break_users_range"] = _spread(c, lambda v: _users_at(v, base))
+    if base["load"] is None:
+        return out
     if zero:
         return {**out, "status": "no baseline load; break_load is the absolute break point, multipliers are undefined"}
     if "users" in base:
@@ -846,7 +993,7 @@ def _usage(model, scenario, prices):
             volume = (users["active_users"] * users["requests_per_user_per_day"] * (HOURS_PER_MONTH / 24)
                       * scenario["load_factor"])
         else:
-            volume = None if per_month is None else base["load"] * per_month * scenario["load_factor"]
+            volume = None if per_month is None or base["load"] is None else base["load"] * per_month * scenario["load_factor"]
         entry = prices.get(u["price_ref"], {})
         # An entry with tiers is billed across them; its unit_price is not used.
         tiers = _tiers(entry) if "tiers" in entry else None
@@ -940,6 +1087,16 @@ def shared_limit(components, name):
         return None
     pool = comps[name]
     at_max = pool["limit"] / bound["replicas"] * bound.get("max_replicas", bound["replicas"])
+    topology = pool.get("checkout_pool")
+    if topology is not None:
+        # Private pools can strand idle slots. Only a reachable shared ceiling can displace the caller check.
+        callers = checkout_callers(topology)
+        workers = topology.get("workers")
+        downstream = comps.get(topology.get("downstream"))
+        if callers is None or not workers or not downstream or downstream["type"] != "concurrency":
+            return None
+        reachable = workers * callers * bound.get("max_replicas", bound["replicas"])
+        return downstream["name"] if downstream["limit"] < min(at_max, reachable) else None
     shared = [c for c in components if c["name"] != name and c["type"] == pool["type"] and not replica_factor(c)
               and c["limit"] < at_max]
     return min(shared, key=lambda c: c["limit"])["name"] if shared else None
@@ -947,8 +1104,56 @@ def shared_limit(components, name):
 
 def target_subject(scenario, overall_first):
     """The resource closest to or furthest over its limit at this target. Preserve the growth ranking on ties."""
+    if not scenario["components"]:
+        return None
+    if scenario["load"] is None:
+        # Compare peak thresholds in the same unit. A ranged component can bind at its low end.
+        candidates = [(row["conditional_limit"]["today"], row["name"]) for row in scenario["components"]
+                      if row["conditional_limit"]["unit"] == scenario["load_unit"]
+                      and row["conditional_limit"]["today"] is not None]
+        return min(candidates)[1] if candidates else overall_first or scenario["components"][0]["name"]
     row = max(scenario["components"], key=lambda r: (r["utilization"], r["name"] == overall_first))
     return row["name"] if row["utilization"] else overall_first
+
+
+def worker_sample(receipt):
+    if receipt is None:
+        return None
+    if not isinstance(receipt, dict) or not _evidence_entry(receipt) or not receipt.get("quote"):
+        fail("worker_dispatch needs a cited JSON observation or null")
+    sample = json.loads(receipt["quote"])
+    if not isinstance(sample, dict):
+        fail("worker_dispatch observation must be a JSON object")
+    for field in ("rps", "workers", "mean_worker_ms", "dispatch_queue_ms", "downstream_queue_ms",
+                  "cpu_utilization", "database_utilization"):
+        _number(sample.get(field), "worker_dispatch." + field, positive=field in ("rps", "workers", "mean_worker_ms"))
+    if int(sample["workers"]) != sample["workers"] or max(sample["cpu_utilization"], sample["database_utilization"]) > 1:
+        fail("worker_dispatch requires a whole worker count and utilization fractions between zero and one")
+    return sample
+
+
+def worker_measurement(component, observation="pre-dispatch queue delay versus downstream wait, with CPU and database headroom"):
+    return {"action": "measure first", "measurements": [
+        {"input": observation, "label": component.get("label") or component["name"]}]}
+
+
+def worker_intervention(component, rate, warn):
+    """Only a matching observation can distinguish queueing for a worker from waiting inside one."""
+    sample = worker_sample(component["worker_dispatch"])
+    if (not sample or not math.isclose(sample["rps"], rate) or sample["workers"] != component["limit"]
+            or not math.isclose(sample["mean_worker_ms"], component["hold_ms"])):
+        return worker_measurement(component)
+    if (sample["dispatch_queue_ms"] > 0 and sample["downstream_queue_ms"] == 0
+            and max(sample["cpu_utilization"], sample["database_utilization"]) < warn):
+        # Readiness requires utilization strictly below the warning threshold.
+        needed = math.floor(rate * sample["mean_worker_ms"] / (1000 * warn)) + 1
+        if needed > sample["workers"]:
+            return {"action": "change", "component": component["name"], "label": component.get("label") or component["name"],
+                    "intervention": f"test {needed} workers while requests queue for dispatch and CPU and database have headroom",
+                    "workers": needed}
+    if sample["downstream_queue_ms"] > 0 and sample["database_utilization"] >= warn:
+        return worker_measurement(component, "database wait events during peak downstream queueing")
+    return worker_measurement(component)
 
 
 def _action(model, target):
@@ -964,7 +1169,15 @@ def _action(model, target):
     hit = target_subject(scenario, first)
     drivers = comps[hit].get("drivers") or []
     cut = bool(drivers) and drivers[0].get("share_of_demand", 0) >= DRIVER_SHARE
-    return {"first_failure": first, "target_ready": scenario["ready"], "action": "change", "component": hit,
+    result = {"first_failure": first, "target_ready": scenario["ready"], "component": hit}
+    component = comps[hit]
+    if "worker_dispatch" in component and not cut:
+        row = next(r for r in scenario["components"] if r["name"] == hit)
+        rate = row["demand"] * 1000 / component["hold_ms"]
+        outcome = worker_intervention(component, rate, model.get("warn_at", 0.7))
+        return {**result, "action": outcome["action"], "intervention": outcome.get("intervention"),
+                "worker_outcome": outcome}
+    return {**result, "action": "change",
             "intervention": f"cut the demand of {drivers[0]['endpoint']}" if cut else "raise the limit"}
 
 
@@ -990,7 +1203,7 @@ def robustness(model, target):
     and the remaining ranges before recommending an action."""
     comps = model["components"]
     ranged = [(i, key, value, span) for i, c in enumerate(comps) for key, (value, span) in ranged_inputs(c).items()]
-    if target is None or not ranged:
+    if target is None or model["baseline"]["load"] is None or not ranged:
         return None
 
     def judge(components):
@@ -1068,6 +1281,8 @@ def robustness(model, target):
             branch.update(_plan_of(judge(case)) for _, case in _contender_cases(branch_least, branch_most))
             if len(branch) > 1:
                 outcome = {"action": "measure first", "measurements": measurements(branch, (i, key))}
+            elif "worker_outcome" in changed:
+                outcome = changed["worker_outcome"]
             else:
                 action, subject, intervention = plan
                 outcome = {"action": action}
@@ -1141,26 +1356,34 @@ def _scenario_result(model, scenario, prices=None, *, include_endpoint_work=True
     base = model["baseline"]
     warn = model.get("warn_at", 0.7)
     threshold = model.get("headroom_threshold", warn)
-    load = _number(base["load"] * scenario["load_factor"], "scenario load")
+    growth = scenario["load_factor"]
+    load = None if base["load"] is None else _number(base["load"] * growth, "scenario load")
+    if load is None and growth == 0:
+        load = 0  # Explicit zero traffic in this scenario, independent of today's peak.
     data = (_number(base["data_gb"] * scenario["data_factor"], "scenario data_gb")
             if "data_gb" in base else None)
     rows = []
     for c in model["components"]:
-        rate = (_number(_arrival_rate(base) * scenario["load_factor"], "scenario arrival rate")
-                if c["type"] in RATE_TYPES else None)
+        rate = _arrival_rate(base) if c["type"] in RATE_TYPES else None
+        if rate is not None:
+            rate = _number(rate * scenario["load_factor"], "scenario arrival rate")
         factor = curve_factor(c, scenario)
-        d = demand(c, load, data if data is not None else 0, rate, factor)
-        u = _number(d / c["limit"], f"utilization for '{c['name']}'")
+        if load is None and c["type"] != "storage" and rate is None:
+            # With zero work per arrival, only fixed CPU draw (if any) remains.
+            d = c.get("background_vcpu", 0) * factor if break_point(c) is None or factor == 0 else None
+        else:
+            d = demand(c, load, data if data is not None else 0, rate, factor)
+        u = None if d is None else _number(d / c["limit"], f"utilization for '{c['name']}'")
         unit = "arrivals/s" if rate is not None and not _load_is_arrival(base) else base["load_unit"]
-        work = _endpoint_demand(c, load, rate, factor, unit) if include_endpoint_work else []
+        work = _endpoint_demand(c, load, rate, factor, unit) if include_endpoint_work and load is not None else []
         m = break_multiplier(c, base)
         m = None if m is None or math.isinf(m) else m
         rows.append({"name": c["name"], **({"label": c["label"]} if isinstance(c.get("label"), str) else {}),
                      "type": c["type"], "limit": c["limit"],
                      "limit_source": c.get("limit_source"), "demand": d,
-                     "utilization": u, "ready": u < threshold,
-                     "status": "fail" if u >= 1 else ("warn" if u >= warn else "ok"),
-                     "demand_status": "no demand under this scenario" if d == 0 else "modeled demand",
+                     "utilization": u, "ready": None if u is None else u < threshold,
+                     "status": "unknown" if u is None else "fail" if u >= 1 else ("warn" if u >= warn else "ok"),
+                     "demand_status": "peak load unknown" if d is None else "no demand under this scenario" if d == 0 else "modeled demand",
                      "break_multiplier": m, "safe_multiplier": None if m is None else m * threshold,
                      **({"break_users": _break_users(base, m)} if "users" in base else {}),
                      BREAK_KEYS[c["type"]]: break_point(c, base),
@@ -1171,14 +1394,19 @@ def _scenario_result(model, scenario, prices=None, *, include_endpoint_work=True
                      "verify_with": c.get("verify_with"),
                      **({"endpoint_work": work} if work else {}),
                      **({"top_driver": c["drivers"][0], "drivers": c["drivers"]} if c.get("drivers") else {}),
-                     **({"latency": queueing(c, u)} if c.get("queueing") else {}),
+                     **({"latency": queueing(c, u)} if c.get("queueing") and u is not None else {}),
                      **({"cpu_ms": c["cpu_ms"], "cpu_basis": c.get("basis") or "unknown",
                          "cpu_source": c.get("cpu_source"), "quota_status": c.get("quota_status", "configured")}
                         if c["type"] == "cpu" else {})})
+    if base["load"] is None:
+        for row, c in zip(rows, model["components"]):
+            row["conditional_limit"] = conditional_limit(c, base, scenario)
+    unknown = not rows or any(c["ready"] is None for c in rows)
+    failed = [c["name"] for c in rows if c["status"] == "fail"]
     return {**scenario, "load": load, "load_unit": base["load_unit"], "data_gb": data,
-            "components": rows, "failed_components": [c["name"] for c in rows if c["status"] == "fail"],
-            "covered": all(c["utilization"] < 1 for c in rows),
-            "ready": all(c["ready"] for c in rows),
+            "components": rows, "failed_components": failed,
+            "covered": False if failed else None if unknown else True,
+            "ready": False if any(c["ready"] is False for c in rows) else None if unknown else True,
             **(_usage(model, scenario, prices or {}) if "usage_costs" in model else {})}
 
 
@@ -1424,12 +1652,25 @@ def analyze(model, plan=None, prices=None):
               "scenarios": [_scenario_result(model, s, prices) for s in scenarios],
               "first_failure": _failure(model["components"], model["baseline"], threshold),
               "warnings": warnings}
+    components = {c["name"]: c for c in model["components"]}
+    budgets = {name: database_budget(c, components) for name, c in components.items() if "checkout_pool" in c}
+    if any(budgets.values()):
+        result["database_budgets"] = {name: b for name, b in budgets.items() if b is not None}
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
-    if target and (model["baseline"]["status"] in ("assumed", "unknown")
+    if target and model["baseline"]["load"] is not None and (model["baseline"]["status"] in ("assumed", "unknown")
                    or target["load_factor"] != target["data_factor"]):
         for component, row in zip(model["components"], result["target"]["components"]):
             row["conditional_limit"] = conditional_limit(component, model["baseline"], target)
+    if target:
+        for row in result["target"]["components"]:
+            c = components[row["name"]]
+            if "worker_dispatch" in c and row["status"] in ("warn", "fail"):
+                rate = row["demand"] * 1000 / c["hold_ms"]
+                row["worker_check"] = {"what": "mean worker time", "component": c["name"], "input": "hold_ms",
+                                       "threshold": {"operator": "above", "value": c["limit"] * 1000 * result["warn_at"] / rate,
+                                                     "unit": "ms"},
+                                       "outcome": worker_intervention(c, rate, result["warn_at"])}
     result["target_ready"] = result["target"]["ready"] if target else None
     robust = robustness(model, target)
     if robust:
@@ -1477,8 +1718,9 @@ def _render_scenarios(result):
     base = result["baseline"]
     units = {"throughput": base["load_unit"], "concurrency": "arrivals/s", "storage": "GB",
              "memory": "arrivals/s", "cache": base["load_unit"], "cpu": "arrivals/s"}
+    peak = "unknown" if base["load"] is None else f"{base['load']:g}"
     out = [f"# Capacity: {result['name']}", "",
-           f"Baseline: {base['load']:g} {base['load_unit']}" +
+           f"Baseline: {peak} {base['load_unit']}" +
            (f", {base['data_gb']:g} GB data" if "data_gb" in base else "") +
            f" ({base['status']}" + (f"; source: {base['source']}" if base.get("source") else "") + ")",
            f"Warn at {result['warn_at']:.0%}; readiness requires every component strictly below {result['headroom_threshold']:.0%}.",
@@ -1490,6 +1732,9 @@ def _render_scenarios(result):
         cells = []
         for s in result["scenarios"]:
             row = s["components"][i]
+            if row["utilization"] is None:
+                cells.append("unknown")
+                continue
             cells.append(f"{row['utilization']:.0%}" +
                          (" FAIL" if row["status"] == "fail" else " warn" if row["status"] == "warn" else ""))
         out.append(f"| {c['name']} | {c['type']} | {c['limit']:g} | " + " | ".join(cells) +
@@ -1532,6 +1777,9 @@ def _render_scenarios(result):
             f"{fmt_latency(value)} at {u}" for u, value in curve.items())
                    + ("" if at_target == "absent" else f"; {fmt_latency(at_target)} at the target") + ".")
     for s in result["scenarios"]:
+        if s["covered"] is None or s["ready"] is None:
+            out.append(f"{s['name']}: capacity or headroom depends on the missing peak.")
+            continue
         out.append(f"{s['name']}: raw capacity {'covered' if s['covered'] else 'failed'}; headroom {'ready' if s['ready'] else 'not ready'}.")
     if "usage_costs" in result["scenarios"][0]:
         out.extend(["", "| Usage cost per month | " + " | ".join(s["name"] for s in result["scenarios"]) + " |",

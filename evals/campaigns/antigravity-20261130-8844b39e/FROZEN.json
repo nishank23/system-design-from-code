@@ -1,0 +1,86 @@
+{
+  "cases": {
+    "connection-pool": {
+      "answer": "3eb8f90e874d810082e6b7535ad1da89bc8818ae24bfdf41748ba5f9cee73f4b",
+      "reference-model": "dcd0515a1b0b4d47480d6c0caace4b9092fa75c5e862c8bef386b0c00e562f04",
+      "repo": "274c4b93926d063a9aca7451bba5790922ba3584c4de6f68200af4901ec68847",
+      "task": "ebe8a67e0b4c7e78a26b5e762333b1d483950e2187eee86f03272124fe37475a"
+    },
+    "cpu-saturation": {
+      "answer": "08846f988bd9c61297fad9d0e1df90deb2480efbb6ec1b05651c1c7efb336331",
+      "reference-model": "3cd8e2147d3f7453476766eafd88e668bcc27f0450ad3e09dee479e1a65cc9bf",
+      "repo": "b05caf45d55964bbce2e27d7366149cee12ddc09d45ecba4cb70e48c08f06a6f",
+      "task": "757fe43bb5d311056a98d7d8ebe7d734eeaf0013af149c5d95fb4e9f7bdb9983"
+    },
+    "queues": {
+      "answer": "ea88dbd61104b6dde26880bcf72737d92e9f32ff507c149d99a90e1e0edd7cab",
+      "reference-model": "708917304fd8aa6ae8fe6662dabff4f78632508ae0fcc69b0897e42cc72da73b",
+      "repo": "ad9a0e971ff72239dd98d157270c8ea715cffe8604d89377fef06880922a4d19",
+      "task": "5d75f1ca28f4d5285b8d9ee40b477bd0ddb41f4ac3c583092d2fd9280f53d5dd"
+    },
+    "sparse-telemetry": {
+      "answer": "819565b2028b3ca1fcc70ee38c631f525eae15b47af8ed8bd375aa8e56537b97",
+      "reference-model": "f65568f973598a14ab4012d5e3b7d36893459a16bad1fb0fd21b4225a5bda1dd",
+      "repo": "97a564360063c832d25c7605f9254bf4e0cdf94f6b96694f875e2c3537072318",
+      "task": "6e59e80d73475633d5e6a7e2f1c8ee6726a400b5af6836618457ff89a1087ba5"
+    },
+    "workload-mix": {
+      "answer": "9701faaa982b54bfce2fce07a1f8d1d77d3a719d1dd701acf5898754c1a3c036",
+      "reference-model": "db3dddf46555eee60f725cf02fe5eb60959ea694da889379f2714d1210149ae6",
+      "repo": "d05f01d7da6047fb795c7b979e26bf88c85db2dc492fab805e0bbe66ae54826f",
+      "task": "54be3300047475b81de81bd8d00a491ceaefe3bbab9a9e49ce5ba3e874f62ce3"
+    }
+  },
+  "models": {
+    "antigravity": "gemini-3.8-flash-low"
+  },
+  "repeats": 2,
+  "limits_per_case": {
+    "call_timeout": 900,
+    "concurrency": 1,
+    "max_calls": 4,
+    "max_seconds": 7200,
+    "max_tokens": 2000000
+  },
+  "budget": {
+    "paid_calls": 20,
+    "soft_token_threshold_per_case": 2000000,
+    "soft_token_threshold_total": 10000000
+  },
+  "gate": {
+    "max_token_ratio": 2.0,
+    "min_mean_score_gain": 0.15,
+    "min_net_wins": 3,
+    "min_valid_pairs": 8,
+    "rule": "Require decision cards on capacity-sensitive pull requests only if, over the valid pairs of all five cases: at least 8 pairs are decided; wins minus losses on the deterministic substantive score is at least 3; the with-skill mean deterministic score exceeds the without-skill mean by at least 0.15; the with-skill arm proposes no more unsafe changes than the without-skill arm; and the with-skill median total tokens per pair are at most 2.0x the without-skill median. Otherwise do not require them."
+  },
+  "sandbox": {
+    "base_dockerfile_sha256": "dee71d9427d4702abe5d540d31fda0c1ef352c4970c4358e495914230b5c2640",
+    "base_image": "sdfc-sandbox:1",
+    "dockerfile_sha256": "de0c41efaa0167291adc11ad7e3b372e6c6b6b3dc93006dac8d1c76b0f53f533",
+    "image": "sdfc-sandbox-antigravity:1",
+    "kind": "docker",
+    "requires": "isolation verified_by_container in preflight, and the agy CLI on PATH in the image",
+    "sign_in": "GEMINI_API_KEY, with per-run settings modelProvider gemini"
+  },
+  "campaign_id": "antigravity-isolated-20261130-8844b39e",
+  "seed": 20261123,
+  "schema_version": 1,
+  "holdout_sha256": "022203d37ad4d9cc664a0786fe2ca50709f8fe12732e52238f93f86cd0faf22e",
+  "parent_preregistration": "60c5975acdc05f43b417b6df8b68ca12c87631dbbaaafd99e3e2c19d14b04b60",
+  "skill_hash": "8844b39ed869a1e7b4feeba5ae44cb4120fe8ecd0f526f42d4e13e6cf54f2b3c",
+  "primary_metric": "deterministic substantive score (condition-blind)",
+  "image_id": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+  "rubrics": {
+    "substantive": "substantive/1",
+    "card": "card-rubric/2"
+  },
+  "prompt_sha256": {
+    "connection-pool": "2f23eeb879300e38571ed4ff8b094175c2197587c4eee4c74971ecbb22f409d2",
+    "cpu-saturation": "b4ae139d80310bd55bfe7d0f639905592fcbcca784e9dc611729f119f87b3969",
+    "queues": "a70f835533cf919ae2bff850e6cb40367d5fa9db5a3902151e22f5efdc9f6050",
+    "sparse-telemetry": "99ad37c246cd1aec96aad58126209f43cd2afff3fb11c323c1636e0804ff8122",
+    "workload-mix": "c76bd5c53b8913126384cc753a2fd5cae73f820dd63fdf61fdf3ca67cefc8a45"
+  },
+  "sha256": "a63ad4c28c9e20edd8090c198740659cfa04d75bef01f51705df577a5b07b24c"
+}

@@ -1,0 +1,10 @@
+{
+ "configured": [],
+ "verified": {
+  "status": "unverified",
+  "evidence": []
+ },
+ "current_monthly_spend_usd": null,
+ "spend_status": "unknown",
+ "spend_source": ""
+}

@@ -1,0 +1,58 @@
+{
+  "campaign_sha256": "416bebeea5c836e4e1e54300ab62872bd2b91fbf84adc3b50aa920c449f00509",
+  "planned_pairs": 10,
+  "paired_outcomes": {
+    "wins": 0,
+    "ties": 0,
+    "losses": 0,
+    "decided_pairs": 0,
+    "undecided_pairs": 0,
+    "total_tokens": {
+      "with_skill": null,
+      "without_skill": null
+    },
+    "total_seconds": {
+      "with_skill": null,
+      "without_skill": null
+    },
+    "metric": "deterministic substantive score (condition-blind rubric, answer key from measured capacity)"
+  },
+  "net_wins": 0,
+  "mean_substantive_score": {
+    "with_skill": null,
+    "without_skill": null
+  },
+  "mean_score_gain": null,
+  "median_total_tokens": {
+    "with_skill": null,
+    "without_skill": null
+  },
+  "median_token_ratio": null,
+  "unsafe_changes": {
+    "with_skill": null,
+    "without_skill": null
+  },
+  "actions_supported": {
+    "with_skill": null,
+    "without_skill": null
+  },
+  "pairs": [],
+  "gate": {
+    "passed": false,
+    "thresholds": {
+      "max_token_ratio": 2.0,
+      "min_mean_score_gain": 0.15,
+      "min_net_wins": 3,
+      "min_valid_pairs": 8,
+      "rule": "Require decision cards on capacity-sensitive pull requests only if, over the valid pairs of all five cases: at least 8 pairs are decided; wins minus losses on the deterministic substantive score is at least 3; the with-skill mean deterministic score exceeds the without-skill mean by at least 0.15; the with-skill arm proposes no more unsafe changes than the without-skill arm; and the with-skill median total tokens per pair are at most 2.0x the without-skill median. Otherwise do not require them."
+    },
+    "failed_conditions": [
+      "0 decided valid pairs, fewer than the 8 required",
+      "net wins 0 below 3",
+      "mean score gain unavailable",
+      "unsafe change counts unavailable",
+      "matched median token totals unavailable"
+    ]
+  },
+  "model_calls_started": 20
+}

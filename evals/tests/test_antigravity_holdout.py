@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "harness"))
 import run_antigravity_holdout as campaign
-from scale_agents import evidence, runner, sandbox
+from scale_agents import card_probe, evidence, runner, sandbox
 
 
 class MatchedCardTests(unittest.TestCase):
@@ -45,6 +45,29 @@ class MatchedCardTests(unittest.TestCase):
             self.assertFalse((root / "without_skill/.agents").exists())
             with self.assertRaisesRegex(ValueError, "verified provider"):
                 trial.run_schedule()
+
+    def test_scheduler_checks_for_denial_between_arms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staged = self.freeze(root)
+            denial = {"step_update": {"state": "ERROR", "tool_name": "read_file",
+                                      "tool_info": {"error": {"message": "permission denied reading source"}}}}
+            first = root / "probe/pair/runs/one/tasks/draft-a1/stdout.jsonl"
+            first.parent.mkdir(parents=True)
+            first.write_text(json.dumps(denial))
+            trial = runner.Runner(staged, log=lambda _: None)
+            trial.preflight["adapters"][campaign.AGENT].update(ready=True, provider_model_listed=True,
+                                                               isolation={"status": "verified_by_container"})
+
+            def denied(run, task, timeout, mode):
+                path = staged.task_dir(run["run_id"], task["task_id"]) / "stdout.jsonl"
+                path.write_text(json.dumps(denial))
+                staged.set_state(run["run_id"], task["task_id"], "blocked")
+
+            with patch.object(trial, "execute", side_effect=denied) as launch:
+                with self.assertRaisesRegex(ValueError, "permission denied reading source"):
+                    trial.run_schedule(before_call=lambda: card_probe.denial_stop(root))
+                self.assertEqual(launch.call_count, 1)
 
     def test_fake_pair_is_rendered_checked_and_blinded_before_review(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,6 +132,56 @@ class MatchedCardTests(unittest.TestCase):
             self.assertEqual(result["median_token_ratio"], 1.0)
             self.assertEqual(result["actions_supported"], {"with_skill": 1, "without_skill": 1})
             self.assertFalse(result["gate"]["passed"])
+
+
+class ProbeTests(unittest.TestCase):
+    def test_repeated_denial_stops_the_next_call_even_on_resume(self):
+        message = "Command failed to run: fork/exec /usr/local/bin/agy: operation not permitted."
+        step = {"step_update": {"state": "DONE", "tool_name": "run_command",
+                                "tool_info": {"parameters": {"CommandLine": "ls /trial"}, "output": message}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "probe/pair/runs/one/tasks/draft-a1/stdout.jsonl"
+            second = root / "cases/sample/runs/two/tasks/draft-a1/stdout.jsonl"
+            for path in (first, second):
+                path.parent.mkdir(parents=True)
+                path.write_text((json.dumps(step) + "\n") * 2)
+                if path == first:
+                    card_probe.denial_stop(root)
+            with self.assertRaisesRegex(ValueError, "fork/exec"):
+                card_probe.denial_stop(root)
+            calls = evidence.read_json(root / "STOP.json")["calls"]
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["events"][0]["message"], message)
+            with patch.object(runner, "preflight", side_effect=AssertionError("attempt after stop")):
+                with self.assertRaisesRegex(ValueError, "fork/exec"):
+                    campaign.locked_run(root, {})
+
+    def test_blocked_card_is_reviewable_only_from_files_with_the_fresh_quote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = root / "pair/inputs"
+            inputs.mkdir(parents=True)
+            source, _, quote = card_probe.fixture(inputs, runner.SCRIPTS)
+            runner.copy_skill(inputs / "skill")
+            attempt = root / "probe/pair/runs/base/tasks/draft-a1"
+            (attempt / "out").mkdir(parents=True)
+            for filename in ("model.json", "decision.json"):
+                (attempt / "out" / filename).write_text((inputs / filename).read_text().replace("COPY_SOURCE_LINE", quote))
+            step = {"state": "DONE", "tool_name": "read_file", "tool_info": {
+                "parameters": {"Path": "/trial/source/service.conf"}, "output": "1 line"}}
+            (attempt / "stdout.jsonl").write_text(json.dumps({"step_update": step}))
+            evidence.write_json(attempt / "result.json", {"identity": {"model_reported": "test-model"},
+                "baseline_contamination": False, "outcome": {"state": "blocked"}})
+            def check(line):
+                return card_probe.check_arm(attempt, "without_skill", line, "test-model", inputs)
+            receipt = check(quote)
+            self.assertTrue(receipt["checks"]["card_checked"])
+            self.assertTrue(receipt["checks"]["disk_citations_match"])
+            self.assertTrue(receipt["checks"]["source_read"])
+            self.assertFalse(receipt["passed"])
+            self.assertFalse(check(quote + " stale")["checks"]["disk_citations_match"])
+            self.assertEqual(quote, (source / "service.conf").read_text().strip())
 
 
 class AdoptionTests(unittest.TestCase):

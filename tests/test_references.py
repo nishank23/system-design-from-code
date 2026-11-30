@@ -117,12 +117,17 @@ class SpeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             shutil.copytree(support.FIXTURES / "docker_postgres" / "artifacts", out)
-            support.edit_json(out / "model.json", lambda m: m.update(target="100x"))
+            fixture = support.FIXTURES / "threaded_postgres"
+            repo = Path(tmp) / "repo"
+            shutil.copytree(support.FIXTURES / "docker_postgres/repo", repo)
+            shutil.copytree(fixture / "repo", repo, dirs_exist_ok=True)
+            shutil.copy2(fixture / "card-model.json", out / "model.json")
+            import stage
+            stage.record("start", "1 read", out)
             support.refresh_capacity(out)
             (out / "plan.json").unlink()  # a default run has no plan for the card to agree with
             (out / "decision.json").write_text(json.dumps(document))
             (out / "decision.md").write_text(example)
-            repo = support.FIXTURES / "docker_postgres" / "repo"
             code, _, _ = support.run_main(check_artifacts.main, ["--repo", str(repo), "--out", str(out), "--mode", "card",
                                                                   "--since", support.SINCE])
             self.assertEqual(json.loads((out / "checks.json").read_text())["failures"], [])

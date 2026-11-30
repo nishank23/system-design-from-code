@@ -1,0 +1,48 @@
+{
+  "cards": [
+    {
+      "decision": "change a setting",
+      "component": "whoami container CPU",
+      "label": "service CPU",
+      "break_point": "59.15 rps",
+      "context": "the target is 1600 rps.",
+      "conditional": false,
+      "evidence": {
+        "cite": "compose.yaml:5",
+        "quote": "cpus: 0.10"
+      },
+      "change": {
+        "path": "compose.yaml:5",
+        "setting": "cpus",
+        "old": "0.10",
+        "new": "0.20"
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": null
+      },
+      "check_first": {
+        "what": "mean service CPU time per completed request",
+        "source": "whoami cgroup CPU and successful request counts",
+        "window": "the target load window",
+        "threshold": {
+          "operator": "below",
+          "value": 0.04375,
+          "unit": "ms"
+        },
+        "input": null,
+        "instrument": null,
+        "method": "live",
+        "environment": [],
+        "outcome": "retain 0.10 vCPU"
+      },
+      "next_limit": {
+        "status": "known",
+        "component": "whoami container CPU",
+        "label": "service CPU",
+        "break_point": "118.3 rps",
+        "shortfall": true
+      }
+    }
+  ]
+}

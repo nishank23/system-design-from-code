@@ -2,7 +2,7 @@
 Each class reproduces one of the five problems on the docker fixture.
 
 The fixture: 20 rps today. "database connection pool" (4 workers x pool_size 10 = 40 connections, held 40 ms)
-breaks at 1000 rps; "database connection limit" (max_connections=50) at 1250 rps.
+breaks at 1000 rps; "database connection limit" (250 connections at 200 ms) at 1250 rps.
 """
 import json
 import unittest
@@ -106,7 +106,7 @@ class CardLanguageTests(CardCase):
         model["components"].append({
             "name": "postgres data volume (pgdata)", "label": "database disk", "type": "storage", "per_gb": 1,
             "limit": 100, "limit_basis": "assumed", "limit_source": "volume size not in the repository",
-            "evidence": [{"cite": "docker-compose.yml:12", "quote": "command: postgres -c max_connections=50"}]})
+            "evidence": [DB_CITE]})
 
     def test_storage_is_stated_in_gb_and_the_people_that_fill_it(self):
         full = card("add capacity", component="postgres data volume (pgdata)",label="database disk",
@@ -157,13 +157,18 @@ class CardLanguageTests(CardCase):
 class CardAndPlanTests(CardCase):
     """2. The card said "raise the pool, free" while plan.json step 1 bought a database host."""
     BUY = card("add capacity", component=POSTGRES, label=POSTGRES_LABEL, break_point="1250 rps",evidence=DB_CITE,
-               change={"description":"a larger Postgres host with max_connections 300","limit":300},amount=40,
+               change={"description":"a larger Postgres host with max_connections 600","limit":600},amount=40,
                after=following(POOL,POOL_LABEL,"1000 rps"))
     FULL = ("plan.json", "prices.json")
 
     def run_with_plan(self, text, plan=None):
         def apply(repo, out):
             card_run("100x", text, keep=self.FULL)(repo, out)
+            def larger_host(p):
+                step = p["steps"][0]
+                step["changes"][POSTGRES]["limit"] = 600
+                step["provided_by"][POSTGRES]["units_per_host"] = 600
+            support.edit_json(out / "plan.json", larger_host)
             if plan:
                 support.edit_json(out / "plan.json", plan)
         return self.check("docker_postgres", apply, mode="card")
@@ -184,8 +189,8 @@ class CardAndPlanTests(CardCase):
                               "must make the same first change", other)
 
     def test_new_limit_must_be_the_plans(self):
-        self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POSTGRES}': 300; set "
-                              "change.limit to 300, or change.new so the limit becomes 300",
+        self.assert_disagrees(f"Change does not give the new limit plan.json step 1 sets for '{POSTGRES}': 600; set "
+                              "change.limit to 600, or change.new so the limit becomes 600",
                               {**self.BUY,"change":{"description":"a larger host with max_connections 200","limit":200}})
 
     def test_cost_must_be_the_plans(self):

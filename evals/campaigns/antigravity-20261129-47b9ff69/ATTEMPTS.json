@@ -1,0 +1,257 @@
+{
+  "campaign_sha256": "416bebeea5c836e4e1e54300ab62872bd2b91fbf84adc3b50aa920c449f00509",
+  "initial_execution": {
+    "cli_starts": 20,
+    "generation_requests": 0,
+    "reason": "CLI could not open its settings file before contacting the provider. All 20 stdout streams were empty."
+  },
+  "retry": {
+    "cli_starts": 20,
+    "raw_location": "system-design-from-code-workspace/settings-path-retry/antigravity-isolated-20261129-47b9ff69",
+    "model_reported": "gemini-3.8-flash-low",
+    "elapsed_seconds_first_start_to_last_end": 148.385,
+    "invalid_pair_reasons": {
+      "an arm has no completed draft (execution failure)": 10
+    },
+    "observed_attempts_by_arm": {
+      "with_skill": {
+        "attempts": 10,
+        "total_tokens": 134315,
+        "median_tokens": 13210.5,
+        "total_wall_seconds": 71.279,
+        "median_wall_seconds": 6.746,
+        "reviewed_repair_turns": null
+      },
+      "without_skill": {
+        "attempts": 10,
+        "total_tokens": 131885,
+        "median_tokens": 12508.5,
+        "total_wall_seconds": 75.419,
+        "median_wall_seconds": 7.0955,
+        "reviewed_repair_turns": null
+      }
+    },
+    "calls": [
+      {
+        "case": "connection-pool",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:08.338617+00:00",
+        "end": "2026-11-29T06:52:15.271849+00:00",
+        "wall_seconds": 6.932,
+        "total_tokens": 12511
+      },
+      {
+        "case": "connection-pool",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:01.725481+00:00",
+        "end": "2026-11-29T06:52:08.290494+00:00",
+        "wall_seconds": 6.564,
+        "total_tokens": 13203
+      },
+      {
+        "case": "connection-pool",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "without_skill",
+        "state": "failed",
+        "failure_category": "provider_or_incomplete_output",
+        "start": "2026-11-29T06:52:15.329034+00:00",
+        "end": "2026-11-29T06:52:22.590032+00:00",
+        "wall_seconds": 7.259,
+        "total_tokens": 12496
+      },
+      {
+        "case": "connection-pool",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:22.656578+00:00",
+        "end": "2026-11-29T06:52:31.939617+00:00",
+        "wall_seconds": 9.282,
+        "total_tokens": 15434
+      },
+      {
+        "case": "cpu-saturation",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:38.581577+00:00",
+        "end": "2026-11-29T06:52:47.582287+00:00",
+        "wall_seconds": 8.999,
+        "total_tokens": 14742
+      },
+      {
+        "case": "cpu-saturation",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:32.094903+00:00",
+        "end": "2026-11-29T06:52:38.514824+00:00",
+        "wall_seconds": 6.418,
+        "total_tokens": 13205
+      },
+      {
+        "case": "cpu-saturation",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:47.650084+00:00",
+        "end": "2026-11-29T06:52:54.495406+00:00",
+        "wall_seconds": 6.842,
+        "total_tokens": 12506
+      },
+      {
+        "case": "cpu-saturation",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:52:54.557046+00:00",
+        "end": "2026-11-29T06:53:01.296876+00:00",
+        "wall_seconds": 6.739,
+        "total_tokens": 13173
+      },
+      {
+        "case": "queues",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:07.836294+00:00",
+        "end": "2026-11-29T06:53:17.128244+00:00",
+        "wall_seconds": 9.291,
+        "total_tokens": 14868
+      },
+      {
+        "case": "queues",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:01.454038+00:00",
+        "end": "2026-11-29T06:53:07.783791+00:00",
+        "wall_seconds": 6.329,
+        "total_tokens": 13181
+      },
+      {
+        "case": "queues",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:17.180376+00:00",
+        "end": "2026-11-29T06:53:23.654531+00:00",
+        "wall_seconds": 6.472,
+        "total_tokens": 12501
+      },
+      {
+        "case": "queues",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:23.722989+00:00",
+        "end": "2026-11-29T06:53:30.728827+00:00",
+        "wall_seconds": 7.001,
+        "total_tokens": 13210
+      },
+      {
+        "case": "sparse-telemetry",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:37.570327+00:00",
+        "end": "2026-11-29T06:53:43.882578+00:00",
+        "wall_seconds": 6.311,
+        "total_tokens": 12503
+      },
+      {
+        "case": "sparse-telemetry",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:30.935000+00:00",
+        "end": "2026-11-29T06:53:37.509230+00:00",
+        "wall_seconds": 6.571,
+        "total_tokens": 13227
+      },
+      {
+        "case": "sparse-telemetry",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:43.933727+00:00",
+        "end": "2026-11-29T06:53:53.148011+00:00",
+        "wall_seconds": 9.213,
+        "total_tokens": 14732
+      },
+      {
+        "case": "sparse-telemetry",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:53:53.203171+00:00",
+        "end": "2026-11-29T06:53:59.961422+00:00",
+        "wall_seconds": 6.753,
+        "total_tokens": 13211
+      },
+      {
+        "case": "workload-mix",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:54:07.289188+00:00",
+        "end": "2026-11-29T06:54:14.617535+00:00",
+        "wall_seconds": 7.326,
+        "total_tokens": 12501
+      },
+      {
+        "case": "workload-mix",
+        "pair": "p01-solo-antigravity-r1",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:54:00.171719+00:00",
+        "end": "2026-11-29T06:54:07.222058+00:00",
+        "wall_seconds": 7.047,
+        "total_tokens": 13257
+      },
+      {
+        "case": "workload-mix",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "without_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:54:14.684712+00:00",
+        "end": "2026-11-29T06:54:21.460024+00:00",
+        "wall_seconds": 6.774,
+        "total_tokens": 12525
+      },
+      {
+        "case": "workload-mix",
+        "pair": "p02-solo-antigravity-r2",
+        "arm": "with_skill",
+        "state": "blocked",
+        "failure_category": "essential_tool_denial",
+        "start": "2026-11-29T06:54:21.535080+00:00",
+        "end": "2026-11-29T06:54:30.110748+00:00",
+        "wall_seconds": 8.575,
+        "total_tokens": 13214
+      }
+    ]
+  }
+}

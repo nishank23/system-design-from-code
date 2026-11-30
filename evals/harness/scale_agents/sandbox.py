@@ -41,6 +41,8 @@ PROBE = r"""
 import json, os, sys, subprocess
 spec = json.loads(sys.argv[1])
 seen = {"uid": os.getuid(), "workspace": sorted(os.listdir("/trial"))}
+seen["process_security"] = {line.split(":")[0]: line.split(":")[1].strip() for line in open("/proc/self/status")
+                            if line.startswith(("CapEff:", "NoNewPrivs:", "Seccomp:"))}
 seen["host_paths_visible"] = [p for p in spec["host_paths"] if os.path.exists(p)]
 seen["tmp_entries"] = sorted(os.listdir("/tmp"))
 found = []
@@ -88,8 +90,13 @@ class DockerSandbox:
         """docker run argv that runs `command` in a fresh container seeing only `ws` (and `config_dir`, read-only).
         Host paths in the command and in the harness's own environment settings become container paths; the rest
         of the host environment stays outside."""
+        mounts = [(Path(ws), WORKSPACE)]
+        if config_dir:
+            mounts.append((Path(config_dir), CONFIG))
+        # macOS temp paths can reach the same mount via /var or /private/var.
+        mapping = [(str(host), target) for path, target in mounts
+                   for host in (path.resolve(), path.absolute())]
         ws = Path(ws).resolve()
-        mapping = [(str(ws), WORKSPACE)] + ([(str(Path(config_dir).resolve()), CONFIG)] if config_dir else [])
 
         def inside(value: str) -> str:
             for host, container in mapping:

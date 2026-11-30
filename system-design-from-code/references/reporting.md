@@ -14,12 +14,11 @@ Author cards in `decision.json` using the draft from `card_run.py draft`. For th
 
 ```markdown
 ## Decision: change a setting
-
-- **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
+- **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps (100x the user-provided baseline of 20 rps). At the assumed 40 ms, the target needs 80 slots. 4 pools of 25 supply 100. 1 replica × 4 workers × 10 slots = 40 configured connections. Per-worker checkout bound: 50 × 1 + 0 = 50 (200 simultaneous across all workers). Sample: 10 checked out, 40 waiting (`checkout-sample.json:1`). Database budget 250 less 10 reserved = 240 across 4 pools. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
 - **Cost:** unknown
-- **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
-- **Next limit after this:** database connection limit at 1250 rps, not enough for the 2000 rps target
+- **Check first:** peak waiters with all ten slots checked out from SQLAlchemy pool instrumentation per worker over the peak hour. At most 0 waiters, keep the current setting.
+- **Next limit after this:** database connection pool at 2500 rps
 ```
 
 **Decision** is one of `keep`, `change a setting`, `add capacity`, `change the code`, `measure first`, read from `capacity.json` at the model's `target`:
@@ -29,6 +28,7 @@ Author cards in `decision.json` using the draft from `card_run.py draft`. For th
 | Every modelled component stays under the warn level, at the low end of every assumed range too | `keep` |
 | It is at or above the warn level, or fails | `change a setting`, `add capacity` or `change the code` |
 | It has an assumed input whose range spans the target: it fails at the low end and holds at the high end | `measure first`, and nothing else |
+| A proposed pool increase lacks reachable callers or downstream headroom | `measure first` with the per-worker checkout or database budget measurement |
 | The baseline load is `assumed` or `unknown` | `measure first` on every card. State the conditional target's modeled limit in **Why** and today's threshold in **Check first**. For a 10× target and a 25 rps limit, measure whether today's peak reaches 2.5 rps. |
 | The low end of the first failure's range is at or below today's load, and its inputs are not `measured` | `measure first` on the first card, and nothing else |
 | An assumed range changes what the target asks for: which component fails first, whether the target is met, or the best fix (`capacity.json` `robustness.action_changes`) | `measure first` on the first card, and nothing else |
@@ -58,22 +58,57 @@ Add up to two further cards, ranked, only for independent decisions about other 
 
 ### Manual card example
 
+For the threaded Postgres fixture:
+
 ```json
 {
-  "cards": [{
-    "decision": "change a setting", "component": "app DB connection pool",
-    "label": "database connection pool", "break_point": "1000 rps",
-    "conditional": false, "context": "the target is 2000 rps.",
-    "evidence": {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"},
-    "change": {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25},
-    "cost": {"amount": null, "currency": "USD"},
-    "check_first": {"what": "active connections per worker", "source": "pool metrics",
-      "window": "the daily peak hour", "method": "live",
-      "threshold": {"operator": "above", "value": 8, "unit": "connections"},
-      "outcome": "increase the pool", "environment": []},
-    "next_limit": {"status": "known", "component": "Postgres max_connections",
-      "label": "database connection limit", "break_point": "1250 rps", "shortfall": true}
-  }]
+  "cards": [
+    {
+      "decision": "change a setting",
+      "component": "app DB connection pool",
+      "label": "database connection pool",
+      "break_point": "1000 rps",
+      "context": "the target is 2000 rps (100x the user-provided baseline of 20 rps). At the assumed 40 ms, the target needs 80 slots. 4 pools of 25 supply 100.",
+      "conditional": false,
+      "evidence": {
+        "cite": "app/db.py:6",
+        "quote": "pool_size=10, max_overflow=0"
+      },
+      "change": {
+        "path": "app/db.py:6",
+        "setting": "pool_size",
+        "old": 10,
+        "new": 25
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": null
+      },
+      "check_first": {
+        "what": "peak waiters with all ten slots checked out",
+        "source": "SQLAlchemy pool instrumentation per worker",
+        "window": "the peak hour",
+        "threshold": {
+          "operator": "at most",
+          "value": 0,
+          "unit": "waiters"
+        },
+        "input": null,
+        "instrument": null,
+        "method": "live",
+        "environment": [],
+        "outcome": "keep the current setting"
+      },
+      "next_limit": {
+        "status": "known",
+        "component": "app DB connection pool",
+        "label": "database connection pool",
+        "break_point": "2500 rps",
+        "shortfall": false
+      },
+      "pool_note": "1 replica × 4 workers × 10 slots = 40 configured connections. Per-worker checkout bound: 50 × 1 + 0 = 50 (200 simultaneous across all workers). Sample: 10 checked out, 40 waiting (`checkout-sample.json:1`). Database budget 250 less 10 reserved = 240 across 4 pools."
+    }
+  ]
 }
 ```
 

@@ -1,0 +1,165 @@
+{
+ "fixture": "whoami",
+ "started_at": "2026-11-29T06:36:16Z",
+ "reliable": true,
+ "unreliable_because": [],
+ "host": {
+  "cpus": 8,
+  "load_average_at_run_start": [
+   2.43,
+   2.73,
+   2.41
+  ]
+ },
+ "measured": {
+  "break_rate_rps": 80,
+  "break_rate_at_least_rps": null,
+  "runs_rps": [
+   80,
+   80,
+   80
+  ],
+  "last_ok_rps": [
+   40,
+   40,
+   40
+  ],
+  "criteria": "p95 latency above 500 ms or more than 1% errors or dropped arrivals",
+  "ramp": {
+   "start_rps": 40,
+   "step_rps": 40,
+   "max_rps": 400,
+   "step_seconds": 10
+  },
+  "endpoint": "GET /api",
+  "load_generator": "grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e in the whoami container's network namespace, sending to 127.0.0.1:80"
+ },
+ "hardware": {
+  "services": {
+   "whoami": {
+    "vcpu": 0.1,
+    "memory_mb": 128
+   }
+  },
+  "docker_host": {
+   "vcpu": 8,
+   "memory_mb": 6928
+  }
+ },
+ "predicted": {
+  "component": "whoami container CPU",
+  "break_load": 59.15371922878461,
+  "unit": "rps",
+  "range": null,
+  "source": "calibration/whoami/low-load-forecast/capacity.json"
+ },
+ "ratio": 1.35,
+ "verdict": "PASS",
+ "run_details": [
+  {
+   "break_rate": 80,
+   "last_ok_rate": 40,
+   "max_rate": 400,
+   "p95_limit_ms": 500,
+   "error_limit": 0.01,
+   "probe_limit": null,
+   "step_seconds": 10,
+   "steps": [
+    {
+     "step": 1,
+     "rate": 40,
+     "p95_ms": 2.2,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": null,
+     "broke": false
+    },
+    {
+     "step": 2,
+     "rate": 80,
+     "p95_ms": 652.6,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": null,
+     "broke": true
+    }
+   ],
+   "peak_usage": {
+    "whoami": {
+     "cpu_percent": 9.24,
+     "memory_mb": 23
+    }
+   }
+  },
+  {
+   "break_rate": 80,
+   "last_ok_rate": 40,
+   "max_rate": 400,
+   "p95_limit_ms": 500,
+   "error_limit": 0.01,
+   "probe_limit": null,
+   "step_seconds": 10,
+   "steps": [
+    {
+     "step": 1,
+     "rate": 40,
+     "p95_ms": 1.9,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": null,
+     "broke": false
+    },
+    {
+     "step": 2,
+     "rate": 80,
+     "p95_ms": 950.6,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": null,
+     "broke": true
+    }
+   ],
+   "peak_usage": {
+    "whoami": {
+     "cpu_percent": 10.06,
+     "memory_mb": 30
+    }
+   }
+  },
+  {
+   "break_rate": 80,
+   "last_ok_rate": 40,
+   "max_rate": 400,
+   "p95_limit_ms": 500,
+   "error_limit": 0.01,
+   "probe_limit": null,
+   "step_seconds": 10,
+   "steps": [
+    {
+     "step": 1,
+     "rate": 40,
+     "p95_ms": 2.1,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": null,
+     "broke": false
+    },
+    {
+     "step": 2,
+     "rate": 80,
+     "p95_ms": 918.2,
+     "failed_ratio": 0,
+     "dropped": 0,
+     "probe": null,
+     "broke": true
+    }
+   ],
+   "peak_usage": {
+    "whoami": {
+     "cpu_percent": 6.37,
+     "memory_mb": 26
+    }
+   }
+  }
+ ]
+}

@@ -112,6 +112,19 @@ class SecondLineTests(unittest.TestCase):
         return "\n".join(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": c}})
                          for c in commands)
 
+    def test_settings_path_under_symlinked_temp_directory_is_visible_in_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            alias = root / "temp-alias"
+            alias.symlink_to(root, target_is_directory=True)
+            ws, config = alias / "trial-workspace", alias / "cfg"
+            config.mkdir()
+            settings = runner.agy_settings(ws, config, sandbox.WORKSPACE)
+            argv = sandbox.DockerSandbox().wrap("antigravity", ["agy", "--settings", str(settings)],
+                                                ws, {}, config, "trial")
+            self.assertEqual(argv[-1], f"/config/{settings.name}")
+            self.assertIn(f"{config.resolve()}:/config:ro", argv)
+
     def escapes(self, *commands):
         return runner.workspace_escape(self.stream(*commands), Path(sandbox.WORKSPACE), "c1", Path(sandbox.HOME),
                                        ("/tmp",))

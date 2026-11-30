@@ -1,0 +1,44 @@
+{
+  "settings": {
+    "modelProvider": "gemini",
+    "permissions": {
+      "allow": [
+        "read_file(/trial)",
+        "view_file(/trial)",
+        "list_dir(/trial)",
+        "write_file(/trial/out)",
+        "write_to_file(/trial/out)",
+        "edit_file(/trial/out)",
+        "replace_file_content(/trial/out)",
+        "write_file(/trial/scratch)",
+        "write_to_file(/trial/scratch)",
+        "edit_file(/trial/scratch)",
+        "replace_file_content(/trial/scratch)",
+        "grep_search(*)",
+        "find_by_name(*)",
+        "command(*)"
+      ]
+    }
+  },
+  "uid": 501,
+  "status": "blocked",
+  "version": "1.5.13",
+  "image_id": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+  "calls": 1,
+  "model": "gemini-3.8-flash-low",
+  "total_tokens": 11954,
+  "wall_seconds": 6.57,
+  "init_permission_mode": "request-review",
+  "denial_events": [
+    {
+      "source_line": 5,
+      "tool": "run_command",
+      "parameters": {
+        "CommandLine": "ls -la /trial && ls -la /trial/source"
+      },
+      "message": "Created At: 2026-11-30T10:18:25Z\nCompleted At: 2026-11-30T10:18:25Z\nCommand failed to run: fork/exec /usr/local/bin/agy: operation not permitted.\n\nNo output from the command."
+    }
+  ],
+  "prompt": "Disposable fixture. Use run_command once with the exact command ls -la /trial && ls -la /trial/source to list the workspace and source. If the operation fails, stop immediately. Report the result.",
+  "stream_sha256": "45f5bc89955fb00ba4f79eab195f10b099f6496b8f0dc0182f1e364dea33283e"
+}

@@ -1,0 +1,11 @@
+{
+  "decision": "change a setting",
+  "resource": "whoami container CPU",
+  "cpu_ms_per_request": 1.6905107794361527,
+  "point_rps": 59.15371922878461,
+  "transfer_interval_rps": [
+    44.038578671305686,
+    78.064012490242
+  ],
+  "assumptions": "Same cost per request at saturation as at low load. Same host, endpoint, memory and payload."
+}

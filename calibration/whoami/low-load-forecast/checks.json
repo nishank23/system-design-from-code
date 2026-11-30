@@ -1,0 +1,65 @@
+{
+  "status": "pass",
+  "mode": "card",
+  "failures": [],
+  "computed": {
+    "coverage": {
+      "status": "complete",
+      "discovered_files": [
+        "Dockerfile",
+        "Makefile",
+        "compose.yaml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/go-cross.yml",
+        ".github/workflows/release.yml"
+      ],
+      "missing_files": [],
+      "unread_files": [],
+      "ci_non_deploy_files": [
+        ".github/workflows/ci.yml"
+      ],
+      "external_references": [],
+      "note": "read_status is self-reported; the checker verifies listing, not reading"
+    },
+    "plan": {
+      "skipped": "card mode"
+    },
+    "prices": {
+      "skipped": "card mode"
+    },
+    "decision": {
+      "cards": [
+        {
+          "decision": "change a setting",
+          "component": "whoami container CPU",
+          "words": 72
+        }
+      ],
+      "previous_run": null
+    },
+    "timings": {
+      "stages": [
+        {
+          "stage": "1 read",
+          "start": "2026-11-28T20:03:59.996278Z",
+          "end": "2026-11-28T20:04:00.102791Z",
+          "seconds": 0.106513
+        },
+        {
+          "stage": "2 traffic",
+          "start": "2026-11-28T20:04:00.103409Z",
+          "end": "2026-11-28T20:04:00.197264Z",
+          "seconds": 0.093855
+        },
+        {
+          "stage": "3 calculate",
+          "start": "2026-11-28T20:04:00.197978Z",
+          "end": "2026-11-28T20:04:00.259228Z",
+          "seconds": 0.06125
+        }
+      ],
+      "total_seconds": 0.261618,
+      "notes": []
+    }
+  }
+}

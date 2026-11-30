@@ -1,0 +1,90 @@
+{
+  "campaign_sha256": "416bebeea5c836e4e1e54300ab62872bd2b91fbf84adc3b50aa920c449f00509",
+  "checked_at": "2026-11-29T06:51:59.720998+00:00",
+  "model_calls_made": 0,
+  "model": "gemini-3.8-flash-low",
+  "ready": true,
+  "blockers": [],
+  "provider_model_listed": true,
+  "isolation_status": "verified_by_container",
+  "image_id": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+  "in_container": {
+    "baseline": {
+      "uid": 501,
+      "workspace": [
+        "trial-marker-cf511a39"
+      ],
+      "host_paths_visible": [],
+      "tmp_entries": [],
+      "found": [],
+      "credentials": {},
+      "root_writable": false,
+      "cli": "/usr/local/bin/agy"
+    },
+    "treatment": {
+      "uid": 501,
+      "workspace": [
+        ".agents",
+        "trial-marker-94656869"
+      ],
+      "host_paths_visible": [],
+      "tmp_entries": [],
+      "found": [
+        "/trial/.agents/skills/system-design-from-code/SKILL.md"
+      ],
+      "credentials": {},
+      "root_writable": false,
+      "cli": "/usr/local/bin/agy"
+    }
+  },
+  "matched_workspaces": {
+    "connection-pool": {
+      "pairs_checked": 2,
+      "identical_common_files": 8,
+      "common_files_sha256": "2b111dde9d76cd06a44b908965b01f2d04a7165a2687032f6b95f3d410678428",
+      "prompt_sha256": "2f23eeb879300e38571ed4ff8b094175c2197587c4eee4c74971ecbb22f409d2",
+      "baseline_skill_present": false,
+      "peer_output_present": false
+    },
+    "cpu-saturation": {
+      "pairs_checked": 2,
+      "identical_common_files": 11,
+      "common_files_sha256": "9c2f4f9fb3290544230518f5f9d900b58b86d9b25efac8efb2ba2adc21fd7780",
+      "prompt_sha256": "b4ae139d80310bd55bfe7d0f639905592fcbcca784e9dc611729f119f87b3969",
+      "baseline_skill_present": false,
+      "peer_output_present": false
+    },
+    "queues": {
+      "pairs_checked": 2,
+      "identical_common_files": 9,
+      "common_files_sha256": "c4faab50abde27a0448c4910e9c8a704bcc3a86a45806fd972eab89a1591c10d",
+      "prompt_sha256": "a70f835533cf919ae2bff850e6cb40367d5fa9db5a3902151e22f5efdc9f6050",
+      "baseline_skill_present": false,
+      "peer_output_present": false
+    },
+    "sparse-telemetry": {
+      "pairs_checked": 2,
+      "identical_common_files": 9,
+      "common_files_sha256": "e63a223fbd8b9f71867086ecc8b6acd4c04fedb0ccc6585bb747ebb46207fdc5",
+      "prompt_sha256": "99ad37c246cd1aec96aad58126209f43cd2afff3fb11c323c1636e0804ff8122",
+      "baseline_skill_present": false,
+      "peer_output_present": false
+    },
+    "workload-mix": {
+      "pairs_checked": 2,
+      "identical_common_files": 8,
+      "common_files_sha256": "6ff3f8e6b0848f071dd193fac5960f6348f01fbbe7f1550616d731b95eeb5f3e",
+      "prompt_sha256": "c76bd5c53b8913126384cc753a2fd5cae73f820dd63fdf61fdf3ca67cefc8a45",
+      "baseline_skill_present": false,
+      "peer_output_present": false
+    }
+  },
+  "initial_preflight": {
+    "checked_at": "2026-11-29T06:46:16.760028+00:00",
+    "ready": false,
+    "blockers": [
+      "GEMINI_API_KEY not set: in the container agy signs in with it (passed by name, never by value)"
+    ],
+    "provider_model_listed": null
+  }
+}

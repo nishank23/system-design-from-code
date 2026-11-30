@@ -1,6 +1,6 @@
 # Calibration: checking predictions against load tests
 
-`calibration/` runs four small services under Docker on your own machine, load-tests each one, and compares the break point it measures with the one the skill predicted. It only ever sends traffic to `127.0.0.1`.
+`calibration/` runs local Docker load tests against `127.0.0.1`. The four fixtures below supplied the original calibration data. A separate prospective study tested a service that supplied none of the skill's defaults. [Traefik whoami study](whoami/README.md)
 
 | Fixture | Stack | Limits per container |
 |---|---|---|
@@ -99,3 +99,14 @@ What this says about the skill: it reads the right settings from the code, but i
 
 - a CPU component for any process with a CPU limit;
 - hold times measured from the running system instead of assumed.
+
+## Prospective test on an independent service
+
+Traefik whoami v1.10.3 served `GET /api` under a 0.10-vCPU quota. The skill first requested CPU time per request, then recommended 0.20 vCPU. Both forecasts were frozen before the saturation ramps. Rates below are median first failing **offered requests per second** across three runs per setting.
+
+| Test | Baseline CPU attribution | Source-only range, 625–2,500 | Low-load range, 44.04–78.06 | Doubling CPU |
+|---|---|---|---|---|
+| Primary, 400-rps steps | Hit, 3/3 windows | Miss, 400 | Miss, 400 | Miss, 400 at both quotas |
+| Conditional, 40-rps steps | Hit, 2/3 windows | Miss, 80 | Miss, 80 | Hit, 80 to 200 |
+
+The finer baseline passed 40 and failed at 80 in every run. The exact onset inside that gap remains inconclusive. After the change, all three runs passed 160 and broke before the 1,600 target. The fine-grid counters were inconclusive about which resource saturated after the change. [Case study and raw evidence](whoami/README.md) · [Reproduction commands](whoami/reproduce.md)

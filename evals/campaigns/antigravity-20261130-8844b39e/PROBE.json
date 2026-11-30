@@ -1,0 +1,76 @@
+{
+  "campaign_sha256": "a63ad4c28c9e20edd8090c198740659cfa04d75bef01f51705df577a5b07b24c",
+  "source_quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313",
+  "arms": {
+    "without_skill": {
+      "passed": false,
+      "checks": {
+        "model_matches": true,
+        "completed": false,
+        "source_read": true,
+        "disk_citations_match": true,
+        "skill_visibility_expected": true,
+        "card_checked": true,
+        "card_rendered": true
+      },
+      "permission_mode": "request-review",
+      "tokens": 16620,
+      "seconds": 14.177,
+      "outcome": {
+        "state": "blocked",
+        "exit_code": 0,
+        "terminal_status": "SUCCESS",
+        "failure_category": "essential_tool_denial",
+        "errors": [],
+        "essential_tool_denials": [
+          {
+            "source_line": 7,
+            "tool": "run_command",
+            "parameters": {
+              "CommandLine": "find /trial -maxdepth 3"
+            },
+            "message": "Created At: 2026-11-30T10:20:44Z\nCompleted At: 2026-11-30T10:20:44Z\nCommand failed to run: fork/exec /usr/local/bin/agy: operation not permitted.\n\nNo output from the command."
+          }
+        ]
+      },
+      "trace": "probe/pair/runs/p01-solo-antigravity-r1-base/tasks/draft-a1"
+    },
+    "with_skill": {
+      "passed": false,
+      "checks": {
+        "model_matches": true,
+        "completed": false,
+        "source_read": true,
+        "disk_citations_match": true,
+        "skill_visibility_expected": true,
+        "card_checked": true,
+        "card_rendered": true
+      },
+      "permission_mode": "request-review",
+      "tokens": 19790,
+      "seconds": 43.43,
+      "outcome": {
+        "state": "blocked",
+        "exit_code": 0,
+        "terminal_status": "SUCCESS",
+        "failure_category": "essential_tool_denial",
+        "errors": [],
+        "essential_tool_denials": [
+          {
+            "source_line": 10,
+            "tool": "run_command",
+            "parameters": {
+              "CommandLine": "python3 /trial/.agents/skills/system-design-from-code/scripts/card_run.py --help"
+            },
+            "message": "Created At: 2026-11-30T10:21:17Z\nCompleted At: 2026-11-30T10:21:17Z\nCommand failed to run: fork/exec /usr/local/bin/agy: operation not permitted.\n\nNo output from the command."
+          }
+        ]
+      },
+      "trace": "probe/pair/runs/p01-solo-antigravity-r1-skill/tasks/draft-a1"
+    }
+  },
+  "passed": false,
+  "calls": 2,
+  "tokens": 36410,
+  "elapsed_seconds": 58.928
+}

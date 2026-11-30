@@ -1,0 +1,6 @@
+{
+  "status": "pass",
+  "exit_code": 0,
+  "failures": [],
+  "output_tail": "checks: pass (0 failures); mode: card (no report, prices or plan); coverage: not reviewed (read_status is self-reported)\n"
+}

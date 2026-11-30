@@ -1,0 +1,53 @@
+{
+  "files": [
+    {
+      "path": "Dockerfile",
+      "read_status": "complete",
+      "classification": "unresolved"
+    },
+    {
+      "path": "Makefile",
+      "read_status": "complete",
+      "classification": "unresolved"
+    },
+    {
+      "path": "compose.yaml",
+      "read_status": "complete",
+      "classification": "unresolved"
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "read_status": "complete",
+      "classification": "ci-non-deploy"
+    },
+    {
+      "path": ".github/workflows/go-cross.yml",
+      "read_status": "complete",
+      "classification": "unresolved"
+    },
+    {
+      "path": ".github/workflows/release.yml",
+      "read_status": "complete",
+      "classification": "unresolved"
+    }
+  ],
+  "unresolved": [],
+  "status": "complete",
+  "discovered_files": [
+    "Dockerfile",
+    "Makefile",
+    "compose.yaml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/go-cross.yml",
+    ".github/workflows/release.yml"
+  ],
+  "missing_files": [],
+  "unread_files": [],
+  "ci_non_deploy_files": [
+    ".github/workflows/ci.yml"
+  ],
+  "external_references": [],
+  "note": "read_status is self-reported; the checker verifies listing, not reading",
+  "declared_status": "partial",
+  "computed_by": "check_artifacts.py"
+}

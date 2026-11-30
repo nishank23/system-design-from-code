@@ -1,0 +1,101 @@
+{
+  "baseline": {
+    "reliable": true,
+    "breaks": [
+      400,
+      400,
+      400
+    ],
+    "median": 400,
+    "lower_bound": null,
+    "last_ok": [
+      null,
+      null,
+      null
+    ],
+    "target_passes": 0,
+    "cpu_windows": [
+      {
+        "first_failing_rps": 400,
+        "sample_seconds": 4.392,
+        "cpu_percent_of_quota": 93.9,
+        "throttled_periods": 44,
+        "peak_memory_mib": 42.93,
+        "p95_ms": 5001.4,
+        "failed_ratio": 0.9138755980861244,
+        "drops": 0,
+        "corroborated_cpu": true
+      },
+      {
+        "first_failing_rps": 400,
+        "sample_seconds": 4.318,
+        "cpu_percent_of_quota": 99.5,
+        "throttled_periods": 44,
+        "peak_memory_mib": 68.02,
+        "p95_ms": 5001,
+        "failed_ratio": 1,
+        "drops": 0,
+        "corroborated_cpu": true
+      },
+      {
+        "first_failing_rps": 400,
+        "sample_seconds": 4.176,
+        "cpu_percent_of_quota": 90.7,
+        "throttled_periods": 42,
+        "peak_memory_mib": 60.71,
+        "p95_ms": 5085.5,
+        "failed_ratio": 1,
+        "drops": 0,
+        "corroborated_cpu": true
+      }
+    ]
+  },
+  "resource": "hit",
+  "source_range": "miss",
+  "low_load_range": "miss",
+  "doubled": {
+    "reliable": true,
+    "breaks": [
+      400,
+      400,
+      400
+    ],
+    "median": 400,
+    "lower_bound": null,
+    "last_ok": [
+      null,
+      null,
+      null
+    ],
+    "target_passes": 0,
+    "cpu_windows": [
+      {
+        "corroborated_cpu": false,
+        "reason": "no complete sampling interval inside failing step"
+      },
+      {
+        "first_failing_rps": 400,
+        "sample_seconds": 1.068,
+        "cpu_percent_of_quota": 91.4,
+        "throttled_periods": 10,
+        "peak_memory_mib": 73.86,
+        "p95_ms": 1444.4,
+        "failed_ratio": 0,
+        "drops": 0,
+        "corroborated_cpu": true
+      },
+      {
+        "first_failing_rps": 400,
+        "sample_seconds": 2.147,
+        "cpu_percent_of_quota": 103.0,
+        "throttled_periods": 22,
+        "peak_memory_mib": 92.77,
+        "p95_ms": 3373.1,
+        "failed_ratio": 0,
+        "drops": 0,
+        "corroborated_cpu": true
+      }
+    ]
+  },
+  "action": "miss"
+}

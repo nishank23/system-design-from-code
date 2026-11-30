@@ -1,0 +1,17 @@
+{
+  "name": "whoami",
+  "target": "10x",
+  "baseline": {
+    "load": null,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "unknown",
+    "source": null
+  },
+  "components": [],
+  "workload_evidence": {
+    "cite": "app.go:204",
+    "quote": "if _, err := io.Copy(w, content); err != nil {"
+  }
+}

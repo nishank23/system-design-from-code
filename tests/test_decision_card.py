@@ -23,9 +23,9 @@ from test_check_artifacts import ArtifactCase
 POOL_NAME, POSTGRES_NAME = "app DB connection pool", "Postgres max_connections"
 POOL, POSTGRES = "database connection pool", "database connection limit"
 CITE = {"cite": "app/db.py:6", "quote": "pool_size=10, max_overflow=0"}
-DB_CITE = {"cite": "docker-compose.yml:12", "quote": "command: postgres -c max_connections=50"}
+DB_CITE = {"cite": "docker-compose.yml:12", "quote": "command: postgres -c max_connections=250"}
 SETTING = {"path": "app/db.py:6", "setting": "pool_size", "old": "10", "new": "25"}
-DB_SETTING = {"path": "docker-compose.yml:12", "setting": "max_connections", "old": "50", "new": "200"}
+DB_SETTING = {"path": "docker-compose.yml:12", "setting": "max_connections", "old": "250", "new": "300"}
 HOLD = {"hold_ms": {"low": 20, "high": 80}}
 HOLD_STABLE = {"hold_ms": {"low": 35, "high": 80}}
 
@@ -81,6 +81,19 @@ def write_card(out, cards):
     (out / "decision.md").write_text(md)
 
 
+def use_threaded_pool(repo, model):
+    """General card tests need a reachable pool and a separate downstream break at 1250 rps."""
+    fixture = support.FIXTURES / "threaded_postgres"
+    shutil.copytree(fixture / "repo", repo, dirs_exist_ok=True)
+    pool, db = json.loads((fixture / "card-model.json").read_text())["components"]
+    current = model["components"][0]
+    current["checkout_pool"] = pool["checkout_pool"]
+    del current["checkout_pool"]["contention"]  # These tests use the configured caller bound.
+    current["evidence"][0] = pool["evidence"][1]
+    # Independent DB work in these scenarios consumes 200 connection-ms per request.
+    model["components"][1].update(db, hold_ms=200)
+
+
 def card_run(target, cards, ranges=None, keep=(), model=None):
     """Prepare decision.json and its rendering in a copy of the Docker fixture."""
     def apply(repo, out):
@@ -92,6 +105,7 @@ def card_run(target, cards, ranges=None, keep=(), model=None):
             shutil.rmtree(out / "pages")
 
         def edit(m):
+            use_threaded_pool(repo, m)
             if target is not None:
                 m["target"] = target
             if ranges:
@@ -157,7 +171,7 @@ class DecisionTests(CardCase):
         def guess(m):
             m["baseline"].update(status="assumed", source="scenario: launch day")
             for c in m["components"]:
-                c["ranges"] = {"hold_ms": {"low": 35, "high": 45}, "per_request": {"low": 1, "high": 1}}
+                c["ranges"] = {"hold_ms": {"low": c["hold_ms"] * 0.875, "high": c["hold_ms"] * 1.125}, "per_request": {"low": 1, "high": 1}}
         c = card("measure first", conditional=True, break_point="888.9 rps to 1143 rps",
                  check=measurement("peak request rate", "access logs", "24 hours", "at least", 8.889, "rps",
                                    input="load"), after=UNKNOWN_NEXT)
@@ -323,7 +337,8 @@ class ModeTests(CardCase):
                 support.refresh_capacity(out)
                 write_card(out, text)
             return apply
-        paid = card("add capacity", component=POSTGRES_NAME, label=POSTGRES, break_point="1250 rps", evidence=DB_CITE,
+        paid = card("add capacity", component=POSTGRES_NAME, label=POSTGRES, break_point="1250 rps",
+                    evidence={"cite": "docker-compose.yml:12", "quote": "command: postgres -c max_connections=50"},
                     change={"description":"a larger Postgres host", "limit":300}, amount=40,
                     after=following(POOL_NAME, POOL, "1000 rps"))
         code, checks, _ = self.check("docker_postgres", add(paid))  # full mode: the fixture price verifies
@@ -425,8 +440,323 @@ class CardCommands:
         return json.loads((out / "checks.json").read_text())["failures"]
 
 
+class PoolCallerTests(CardCommands, unittest.TestCase):
+    def workflow(self, model, threaded=False, shared=False, worker_sample=None):
+        repo, out = self.run_directory("docker_postgres", model)
+        if worker_sample is not None:
+            (repo / "worker-sample.json").write_text(json.dumps(worker_sample))
+        if threaded:
+            shutil.copytree(support.FIXTURES / "threaded_postgres/repo", repo, dirs_exist_ok=True)
+        if shared:
+            shutil.copytree(support.FIXTURES / "threaded_postgres/shared", repo, dirs_exist_ok=True)
+        def run(action):
+            return support.run_main(card_workflow.main, [action, "--repo", str(repo), "--out", str(out)])
+        for action in ("start", "traffic", "draft"):
+            code, stdout, stderr = run(action)
+            self.assertEqual(code, 0, stdout + stderr)
+        def mark_read(coverage):
+            for entry in coverage["files"]:
+                entry["read_status"] = "complete"
+        support.edit_json(out / "infra-coverage.json", mark_read)
+        draft = json.loads((out / "decision.draft.json").read_text())["cards"][0]
+        return out, draft, run
+
+    def test_crossing_sync_worker_threshold_needs_causal_evidence(self):
+        for case, queue, db_wait, db_util in (("worker queue", 3, 0, 0.35),
+                                               ("database queue", 0, 1.2, 1),
+                                               ("unknown", None, None, None)):
+            with self.subTest(case=case):
+                model = json.loads((support.FIXTURES / "docker_postgres/card-model.json").read_text())
+                worker = model["components"][0]
+                worker.update(hold_ms=1.6, basis="measured")
+                del worker["ranges"]
+                sample = None
+                if queue is not None:
+                    sample = {"workers": 4, "rps": 2000, "mean_worker_ms": 1.6, "dispatch_queue_ms": queue,
+                              "downstream_queue_ms": db_wait, "cpu_utilization": 0.4, "database_utilization": db_util}
+                    worker["worker_dispatch"] = {"cite": "worker-sample.json:1", "quote": json.dumps(sample)}
+                out, draft, run = self.workflow(model, worker_sample=sample)
+                row = next(r for r in json.loads((out / "capacity.json").read_text())["target"]["components"]
+                           if r["name"] == worker["name"])
+                self.assertAlmostEqual(row["utilization"], 0.8)
+                self.assertEqual(draft["check_first"]["outcome"], row["worker_check"]["outcome"])
+                if case == "worker queue":
+                    self.assertEqual(draft["change"]["new"], 5)
+                    (out / "next.json").write_text(json.dumps({"steps": [{"title": "trial five workers",
+                        "changes": {worker["name"]: {"limit": 5}}, "monthly_cost_delta": None, "cost_status": "unknown"}]}))
+                else:
+                    self.assertEqual(draft["decision"], "measure first")
+                write_card(out, draft)
+                code, stdout, stderr = run("finish")
+                self.assertEqual(code, 0, stdout + stderr)
+                rendered = (out / "decision.md").read_text()
+                self.assertIn("80% of worker capacity", rendered)
+                if case == "worker queue":
+                    self.assertIn("test 5 workers", rendered)
+                elif case == "database queue":
+                    self.assertIn("database 100%", rendered)
+                    self.assertIn("measure database wait events", rendered)
+                else:
+                    self.assertIn("pre-dispatch queue delay versus downstream wait", rendered)
+                if case != "worker queue":
+                    rejected = {**draft, "decision": "change a setting",
+                                "change": {"path": "Dockerfile:6", "setting": "workers", "old": 4, "new": 5}}
+                    write_card(out, rejected)
+                    self.assertNotEqual(run("finish")[0], 0)
+                    draft["check_first"]["outcome"] = "raise the worker count"
+                    write_card(out, draft)
+                    self.assertNotEqual(run("finish")[0], 0)
+
+    def test_ranged_sync_demo_rejects_an_unconditional_threshold_action(self):
+        model = json.loads((support.FIXTURES / "docker_postgres/card-model.json").read_text())
+        out, card, run = self.workflow(model)
+        check = card["check_first"]
+        cases = json.loads((out / "capacity.json").read_text())["robustness"]["cases"]
+        worker_cases = [row for row in cases if row["component"] == card["component"]]
+        self.assertTrue(worker_cases)
+        self.assertTrue(all(row["action"] == "measure first" for row in worker_cases))
+        self.assertEqual(check["threshold"]["value"], 1.4)
+        self.assertEqual(check["outcome"]["action"], "measure first")
+        check.update(source="worker traces", window="the peak hour", outcome="increase workers")
+        write_card(out, card)
+        self.assertNotEqual(run("finish")[0], 0)
+        failures = json.loads((out / "checks.json").read_text())["failures"]
+        self.assertTrue(any("Check first outcome does not follow" in msg for msg in failures), failures)
+
+    def test_whoami_partial_improvement_from_frozen_evidence(self):
+        case = support.TESTS.parent / "calibration/whoami"
+        output = subprocess.check_output([sys.executable, "-B", case / "observed_card.py"], text=True)
+        self.assertEqual(output, (case / "observed-card.md").read_text())
+        self.assertIn("59.15 rps before the change and 118.3 rps after", output)
+        self.assertIn("Median last pass 40 → 160 rps", output)
+        self.assertIn("Median first failure 80 → 200 rps", output)
+        self.assertIn("3/3 doubled-CPU ramps stopped below 1,600 rps", output)
+        self.assertIn("Action score **miss**", output)
+
+    def test_sync_workers_reject_the_old_pool_increase(self):
+        # Replay the original 40 ms model, first with the source trace, then as a legacy input.
+        model = support.artifact("docker_postgres", "model.json")
+        model["target"] = "100x"
+        sync = json.loads((support.FIXTURES / "docker_postgres/card-model.json").read_text())
+        pool = next(c["checkout_pool"] for c in sync["components"] if "checkout_pool" in c)
+        for facts in (pool, None, {**pool, "worker_class": "gevent"}, {**pool, "additional_per_worker": None}):
+            with self.subTest(facts=facts):
+                component = model["components"][0]
+                if facts is None:
+                    component.pop("checkout_pool", None)
+                else:
+                    component["checkout_pool"] = facts
+                out, draft, run = self.workflow(model)
+                self.assertEqual(draft["decision"], "measure first")
+                self.assertIn("waiters per worker", draft["check_first"]["what"])
+                if facts is pool:
+                    self.assertIn("4 simultaneous", draft["pool_note"])
+                write_card(out, draft)
+                self.assertEqual(run("finish")[0], 0)
+                write_card(out, CHANGE)
+                (out / "next.json").write_text(json.dumps({"steps": RAISE_POOL}))
+                code, stdout, stderr = run("finish")
+                self.assertEqual(code, 1, stdout + stderr)
+                self.assertIn("pool_size increase unsupported", stdout)
+
+    def shared_model(self):
+        fixture = support.FIXTURES / "threaded_postgres"
+        model = json.loads((fixture / "card-model.json").read_text())
+        model["components"][0]["checkout_pool"]["proposed_pool_size"] = 25
+        peer = copy.deepcopy(model["components"][0])
+        peer.update(name="reports", label="report connections", per_request=0, limit=160,
+                    limit_factors=[4, 4, 10])
+        peer["evidence"] += [
+            {"cite": "compose.reports.yml:4", "quote": "--workers 4 --worker-class gthread --threads 50"},
+            {"cite": "compose.reports.yml:6", "quote": "replicas: 4"},
+            {"cite": "compose.reports.yml:8", "quote": "@db:5432/app?application_name=reports"}]
+        topology = peer["checkout_pool"]
+        del topology["contention"], topology["proposed_pool_size"]
+        topology.update(replicas=4, peak_sessions={"cite": "peak-sessions.json:1",
+                        "quote": (fixture / "shared/peak-sessions.json").read_text().strip()})
+        model["components"].append(peer)
+        return model
+
+    def test_shared_peak_limits_web_pool_through_finish(self):
+        out, draft, run = self.workflow(self.shared_model(), threaded=True, shared=True)
+        budget = json.loads((out / "capacity.json").read_text())["database_budgets"][POOL_NAME]
+        self.assertEqual((budget["available"], budget["pool_size_ceiling"]), (80, 20))
+        self.assertEqual(draft["decision"], "change a setting")
+        self.assertEqual(draft["change"]["new"], 20)
+        self.assertIn("less 160 for reports at peak = 80 across 4 pools", draft["pool_note"])
+        for size in (25, 20):
+            write_card(out, fill(draft, change={**SETTING, "new": size}, check=LIVE_CHECK))
+            (out / "next.json").write_text(json.dumps({"steps": [{"title": "adjust web pool",
+                "changes": {POOL_NAME: {"limit": 4 * size}}, "monthly_cost_delta": None, "cost_status": "unknown"}]}))
+            code, stdout, stderr = run("finish")
+            self.assertEqual(code, int(size == 25), stdout + stderr)
+            self.assertIn("at most 20" if size == 25 else "pool_size ceiling 20", stdout)
+        self.assertIn("from `10` to `20`", (out / "decision.md").read_text())
+
+    def test_sibling_config_without_overlap_asks_for_peak_sessions(self):
+        model = self.shared_model()
+        del model["components"][-1]["checkout_pool"]["peak_sessions"]
+        out, draft, run = self.workflow(model, threaded=True, shared=True)
+        self.assertEqual(draft["decision"], "measure first")
+        self.assertIn("sessions by client", draft["check_first"]["what"])
+        self.assertIn("pg_stat_activity", draft["check_first"]["source"])
+        self.assertEqual(draft["check_first"]["threshold"]["value"], 140)
+        write_card(out, draft)
+        code, stdout, stderr = run("finish")
+        self.assertEqual(code, 0, stdout + stderr)
+
+    def test_shared_budget_includes_overflow_and_replica_bound(self):
+        model = self.shared_model()
+        web, db, peer = model["components"]
+        # Existing pool size 10 plus 2 overflow, four processes on up to two replicas.
+        web["checkout_pool"]["max_overflow"] = 2
+        web.update(limit=48, limit_factors=[4, 12, {"replicas": 1, "max_replicas": 2,
+                    "cite": "web.yml:1", "quote": "maxReplicas: 2"}])
+        budget = capacity_calc.analyze(model)["database_budgets"][POOL_NAME]
+        self.assertEqual(budget["pool_size_ceiling"], 8)  # floor(80 / 8) - 2
+        peer["limit_factors"] = [4, 10, {"replicas": 4, "max_replicas": 5,
+                                         "cite": "reports.yml:1", "quote": "maxReplicas: 5"}]
+        at_scale = capacity_calc.analyze(model)["database_budgets"][POOL_NAME]
+        self.assertEqual(at_scale["unverified_client_maxima"], {"reports": 200})
+        del peer["checkout_pool"]["peak_sessions"]
+        peer["checkout_pool"].update(replicas=2, max_overflow=2)
+        peer.update(limit=96, limit_factors=[4, 12, 2])
+        budget = capacity_calc.analyze(model)["database_budgets"][POOL_NAME]
+        self.assertEqual(budget["unverified_client_maxima"], {"reports": 96})
+
+    def test_unmeasured_overlap_irrelevant_to_a_safe_proposal(self):
+        model = self.shared_model()
+        web, _, peer = model["components"]
+        del peer["checkout_pool"]["peak_sessions"]
+        web["checkout_pool"]["proposed_pool_size"] = 18
+        _, draft, _ = self.workflow(model, threaded=True, shared=True)
+        self.assertEqual((draft["decision"], draft["change"]["new"]), ("change a setting", 18))
+
+    def test_separate_instance_leaves_web_recommendation_intact(self):
+        model = self.shared_model()
+        peer = model["components"][-1]["checkout_pool"]
+        del peer["peak_sessions"]
+        peer["downstream"] = "Reporting Postgres"
+        model["components"][-1]["evidence"][-1] = {
+            "cite": "compose.separate.yml:4", "quote": "@reports-db:5432/app?application_name=reports"}
+        model["components"].append({**model["components"][1], "name": peer["downstream"],
+                                    "evidence": [{"cite": "compose.separate.yml:7", "quote": "max_connections=250"}]})
+        out, draft, run = self.workflow(model, threaded=True, shared=True)
+        self.assertEqual(draft["decision"], "change a setting")
+        write_card(out, fill(draft, change=SETTING, check=LIVE_CHECK))
+        (out / "next.json").write_text(json.dumps({"steps": RAISE_POOL}))
+        code, stdout, stderr = run("finish")
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertIn("250 less 10 reserved = 240", stdout)
+
+    def test_threaded_pool_increase_fits_callers_and_database(self):
+        model = json.loads((support.FIXTURES / "threaded_postgres/card-model.json").read_text())
+        out, draft, run = self.workflow(model, threaded=True)
+        self.assertEqual(draft["decision"], "change a setting")
+        self.assertIn("10 checked out, 40 waiting", draft["pool_note"])
+        completed = fill(draft, change=SETTING, check=LIVE_CHECK)
+        write_card(out, completed)
+        (out / "next.json").write_text(json.dumps({"steps": RAISE_POOL}))
+        code, stdout, stderr = run("finish")
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertIn("database connection pool at 2500 rps", stdout)
+        # A full-pool sample establishes demand even for a custom worker class.
+        sampled = copy.deepcopy(model)
+        pool, db = sampled["components"]
+        pool["checkout_pool"].update(worker_class="custom", threads=None)
+        sizing = check_artifacts.pool_sizing(pool, {db["name"]: db})
+        self.assertEqual(sizing.max_pool_size, 50)
+        # Without that observation, additional callers must be traced to this engine.
+        topology = pool["checkout_pool"]
+        del topology["contention"]
+        topology.update(worker_class="sync", threads=1, additional_per_worker=24)
+        with self.assertRaisesRegex(ValueError, "additional_evidence"):
+            capacity_calc.validate_model(sampled)
+        topology["additional_evidence"] = {"cite": "jobs.py:5", "quote": "ThreadPoolExecutor(max_workers=24)"}
+        capacity_calc.validate_model(sampled)
+        self.assertEqual(check_artifacts.pool_sizing(pool, {db["name"]: db}).max_pool_size, 25)
+        # Overflow consumes the same caller and database slots as persistent connections.
+        topology["max_overflow"] = 5
+        pool["limit"] = 60
+        self.assertEqual(check_artifacts.pool_sizing(pool, {db["name"]: db}).max_pool_size, 20)
+        # Six maximum replicas leave 240 / (4 × 6) = 10 slots per pool.
+        pool = model["components"][0]
+        pool["limit_factors"] = [10, 4, {"replicas": 1, "max_replicas": 6,
+                                        "cite": "deploy.yaml:1-2", "quote": "minReplicas: 1\nmaxReplicas: 6"}]
+        (out.parent.parent / "deploy.yaml").write_text("minReplicas: 1\nmaxReplicas: 6\n")
+        (out / "model.json").write_text(json.dumps(model))
+        self.assertEqual(run("draft")[0], 0)
+        support.edit_json(out / "next.json", lambda p: p["steps"][0]["changes"][POOL_NAME].update(
+            limit_factors=[25, 4, pool["limit_factors"][2]]))
+        code, stdout, stderr = run("finish")
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("pool_size increase unsupported", stdout)
+
+
 class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
     """Exercise the installed card commands with the repository and artifacts in their normal locations."""
+
+    def test_null_peak_round_trip_on_same_source(self):
+        model = support.artifact("terraform_lambda", "model.json")
+        model.update(target="10x")
+        model["baseline"].update(load=None, status="unknown", source=None)
+        repo, out = self.run_directory("terraform_lambda", model)
+        source = (repo / "infra/main.tf").read_bytes()
+
+        def run(action):
+            status, stdout, stderr = support.run_main(card_workflow.main, [action, "--repo", str(repo), "--out", str(out)])
+            self.assertEqual(status, 0, stdout + stderr)
+
+        def draft():
+            run("start")
+            coverage = json.loads((out / "infra-coverage.json").read_text())
+            for entry in coverage["files"]:
+                (repo / entry["path"]).read_text()
+                entry["read_status"] = "complete"
+            (out / "infra-coverage.json").write_text(json.dumps(coverage))
+            run("traffic")
+            (out / "model.json").write_text(json.dumps(model))
+            run("draft")
+            return json.loads((out / "decision.draft.json").read_text())["cards"][0]
+
+        unknown = draft()
+        run("finish")
+        result = json.loads((out / "capacity.json").read_text())
+        self.assertIsNone(result["baseline"]["load"])
+        self.assertIsNone(result["target"]["load"])
+        self.assertIsNone(result["target_ready"])
+        self.assertTrue(all(r["utilization"] is None for r in result["target"]["components"]))
+        self.assertEqual(unknown["decision"], "measure first")
+        self.assertEqual(unknown["break_point"], "25 rps")
+        self.assertEqual(unknown["check_first"]["threshold"]["value"], 2.5)
+        self.assertEqual(unknown["check_first"]["input"], "baseline.load")
+        forged = copy.deepcopy(result)
+        forged["target_ready"] = True
+        self.assertTrue(check_artifacts.check_capacity(forged, [result]))
+
+        out = out.with_name("20261121T091000Z")
+        model["baseline"].update(load=1, status="user-provided", source="Test operator: 60 requests in the busiest minute.")
+        known = draft()
+        self.assertEqual(known["decision"], "keep")
+        known["check_first"] = measurement("requests per second", "ingress logs", "the busiest minute in 7 days",
+                                           "at least", 1.75, "rps", outcome="recheck database headroom")
+        write_card(out, known)
+        run("finish")
+        result = json.loads((out / "capacity.json").read_text())
+        self.assertEqual(result["target"]["load"], 10)
+        self.assertTrue(result["target_ready"])
+        self.assertAlmostEqual(max(r["utilization"] for r in result["target"]["components"]), 0.4)
+        self.assertEqual((repo / "infra/main.tf").read_bytes(), source)
+
+    def test_missing_resource_limit_keeps_breakpoint_unknown(self):
+        model = {"baseline": {"status": "unknown", "load": None}, "target": "10x", "components": []}
+        result = capacity_calc.analyze(model)
+        self.assertIsNone(result["first_failure"]["break_load"])
+        self.assertIsNone(result["target_ready"])
+        card = check_artifacts.card_document(model, result)["cards"][0]
+        self.assertEqual(card["decision"], "measure first")
+        self.assertIsNone(card["check_first"]["threshold"])
+        self.assertIn("breakpoint and target readiness are unknown", decision_card.render_card(card))
 
     def test_unused_prometheus_dependency_does_not_establish_todays_traffic(self):
         model = support.artifact("terraform_lambda", "model.json")
@@ -684,6 +1014,8 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
         model = support.artifact("docker_postgres", "model.json")
         model["target"] = "100x"
         repo, out = self.run_directory("docker_postgres", model)
+        use_threaded_pool(repo, model)
+        (out / "model.json").write_text(json.dumps(model))
         step = support.artifact("docker_postgres", "plan.json")["steps"][1]
         (out / "next.json").write_text(json.dumps({"steps": [step]}))
         draft = self.emit(out)
@@ -705,6 +1037,8 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
         model = support.artifact("docker_postgres", "model.json")
         model["target"] = "100x"
         repo, out = self.run_directory("docker_postgres", model)
+        use_threaded_pool(repo, model)
+        (out / "model.json").write_text(json.dumps(model))
         quote = "Additional database pool connections cost USD 0.00 per connection-month."
         (out / "pages").mkdir()
         page = out / "pages" / "pool.txt"
@@ -973,7 +1307,7 @@ class DraftCardTests(CardCase):
         self.assertEqual((code, checks["failures"]), (0, []))
         self.assertTrue(self.draft.startswith("## Decision: change a setting\n"))
         self.assertIn(f"- **Why:** {POOL} breaks first at 1000 rps; the target is 2000 rps "
-                      "(100x the user-provided baseline of 20 rps). `Dockerfile:6` sets", self.draft)
+                      "(100x the user-provided baseline of 20 rps).", self.draft)
         self.assertIn("- **Cost:** unknown", self.draft)
         self.assertEqual(len(self.draft.splitlines()), 6)
 
@@ -1348,6 +1682,10 @@ class RobustnessTests(CardCase):
         self.assertEqual((robust["first_failure_changes"], robust["target_ready_changes"],
                           robust["intervention_changes"], robust["action_changes"]), (False, False, False, False))
         self.assertIsNone(robust["deciding_input"])
+        threaded = json.loads((support.FIXTURES / "threaded_postgres/card-model.json").read_text())
+        model["components"][0]["checkout_pool"] = threaded["components"][0]["checkout_pool"]
+        model["components"][1].update(threaded["components"][1], hold_ms=200)
+        result = capacity_calc.analyze(model)
         draft = check_artifacts.card_draft(model, result)
         self.assertTrue(draft.startswith("## Decision: change a setting\n"))
         self.assertIn(f"{POOL} breaks first at 100 rps to 1143 rps", draft)
@@ -1641,7 +1979,8 @@ def guessed(m):
     range, as a guessed load requires; uses per request are counted from the code, so their ends are equal."""
     m["baseline"].update(GUESS)
     m["components"][0]["ranges"] = {**HOLD_STABLE, "per_request": {"low": 1, "high": 1}}
-    m["components"][1]["ranges"] = {"hold_ms": {"low": 35, "high": 40}, "per_request": {"low": 1, "high": 1}}
+    db_hold = m["components"][1]["hold_ms"]
+    m["components"][1]["ranges"] = {"hold_ms": {"low": db_hold * 0.875, "high": db_hold}, "per_request": {"low": 1, "high": 1}}
 
 
 GUESS_CHANGE = {**CHANGE,"break_point":"500 rps to 1143 rps"}
@@ -1699,7 +2038,7 @@ class GuessedLoadTests(CardCase):
                 self.assertIn("Today's threshold is 5 rps", draft)
         model["baseline"].update(status="user-provided", source="user: 20 rps at peak")
         self.assertTrue(check_artifacts.card_draft(model, capacity_calc.analyze(model), repo=repo).startswith(
-            "## Decision: change a setting\n"))
+            "## Decision: measure first\n"))
 
     def test_emit_card_keeps_an_import_from_becoming_a_traffic_measurement(self):
         import contextlib

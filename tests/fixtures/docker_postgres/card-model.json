@@ -1,0 +1,113 @@
+{
+  "name": "items-api (fixture)",
+  "baseline": {
+    "load": 20,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "user-provided",
+    "source": "user: about 20 requests per second at peak"
+  },
+  "scenarios": [
+    1,
+    10,
+    100
+  ],
+  "warn_at": 0.7,
+  "components": [
+    {
+      "name": "Gunicorn request slots",
+      "worker_dispatch": null,
+      "limit_source": "4 synchronous workers (Dockerfile:6)",
+      "label": "request worker capacity",
+      "type": "concurrency",
+      "limit": 4,
+      "per_request": 1,
+      "hold_ms": 1.25,
+      "basis": "assumed",
+      "ranges": {
+        "hold_ms": {
+          "low": 0.63,
+          "high": 2.5
+        }
+      },
+      "verify_with": "measure mean wall time serving a request in each sync worker at peak",
+      "evidence": [
+        {
+          "cite": "Dockerfile:6",
+          "quote": "\"--workers\", \"4\""
+        }
+      ]
+    },
+    {
+      "name": "app DB connection pool",
+      "label": "database connection pool",
+      "limit_factors": [
+        4,
+        10
+      ],
+      "type": "concurrency",
+      "per_request": 1,
+      "hold_ms": 1.25,
+      "limit": 40,
+      "limit_source": "4 gunicorn workers (Dockerfile:6) x pool_size 10 (app/db.py:6)",
+      "evidence": [
+        {
+          "cite": "Dockerfile:6",
+          "quote": "CMD [\"gunicorn\", \"--workers\", \"4\", \"--bind\", \"0.0.0.0:8000\", \"app.main:app\"]"
+        },
+        {
+          "cite": "app/db.py:6",
+          "quote": "pool_size=10, max_overflow=0"
+        },
+        {
+          "cite": "app/main.py:11-12",
+          "quote": "with engine.connect() as conn:"
+        }
+      ],
+      "basis": "assumed",
+      "verify_with": "load test GET /items and sample pool checkout time",
+      "checkout_pool": {
+        "worker_class": "sync",
+        "workers": 4,
+        "threads": 1,
+        "replicas": 1,
+        "simultaneous_per_request": 1,
+        "additional_per_worker": 0,
+        "pool_size": 10,
+        "max_overflow": 0,
+        "downstream": "Postgres max_connections"
+      },
+      "ranges": {
+        "hold_ms": {
+          "low": 0.63,
+          "high": 2.5
+        }
+      }
+    },
+    {
+      "name": "Postgres max_connections",
+      "label": "database connection limit",
+      "type": "concurrency",
+      "per_request": 1,
+      "hold_ms": 1.25,
+      "limit": 50,
+      "limit_source": "max_connections=50 (docker-compose.yml:12)",
+      "evidence": [
+        {
+          "cite": "docker-compose.yml:12",
+          "quote": "command: postgres -c max_connections=50"
+        }
+      ],
+      "basis": "assumed",
+      "verify_with": "load test GET /items and sample pg_stat_activity",
+      "ranges": {
+        "hold_ms": {
+          "low": 0.63,
+          "high": 2.5
+        }
+      }
+    }
+  ],
+  "target": "100x"
+}

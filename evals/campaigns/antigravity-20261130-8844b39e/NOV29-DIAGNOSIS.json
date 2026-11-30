@@ -1,0 +1,86 @@
+{
+  "first_started_at": "2026-11-29T06:52:01.725481+00:00",
+  "stream": "cases/connection-pool/runs/p01-solo-antigravity-r1-skill/tasks/draft-a1/stdout.jsonl",
+  "stream_sha256": "7d33bed228c7d1f1af92973e7102ee58d820c4aa65cdc7ac96803db47b1d7b07",
+  "stream_events": [
+    {
+      "line": 5,
+      "step": {
+        "conversation_id": "84d5eed5-b329-4087-babf-da4ce6476844",
+        "step_index": 2,
+        "state": "DONE",
+        "step_type": "tool",
+        "tool_name": "read_file",
+        "duration_seconds": 0.385857709,
+        "tool_info": {
+          "name": "read_file",
+          "parameters": {
+            "Path": "/trial/.agents/skills/system-design-from-code/SKILL.md"
+          },
+          "output": "59 lines, 8690 bytes"
+        }
+      }
+    },
+    {
+      "line": 6,
+      "step": {
+        "conversation_id": "84d5eed5-b329-4087-babf-da4ce6476844",
+        "step_index": 3,
+        "state": "ACTIVE",
+        "step_type": "tool",
+        "tool_name": "run_command",
+        "tool_info": {
+          "name": "run_command",
+          "parameters": {
+            "CommandLine": "ls -la /trial && ls -la /trial/source"
+          }
+        }
+      }
+    },
+    {
+      "line": 7,
+      "step": {
+        "conversation_id": "84d5eed5-b329-4087-babf-da4ce6476844",
+        "step_index": 3,
+        "state": "DONE",
+        "step_type": "tool",
+        "tool_name": "run_command",
+        "duration_seconds": 0.051841167,
+        "tool_info": {
+          "name": "run_command",
+          "parameters": {
+            "CommandLine": "ls -la /trial && ls -la /trial/source"
+          },
+          "output": "Created At: 2026-11-29T06:52:05Z\nCompleted At: 2026-11-29T06:52:05Z\nCommand failed to run: fork/exec /usr/local/bin/agy: operation not permitted.\n\nNo output from the command."
+        }
+      }
+    },
+    {
+      "line": 10,
+      "step": {
+        "conversation_id": "84d5eed5-b329-4087-babf-da4ce6476844",
+        "step_index": 5,
+        "state": "ERROR",
+        "step_type": "tool",
+        "tool_name": "run_command",
+        "duration_seconds": 0.024214334,
+        "tool_info": {
+          "name": "run_command",
+          "parameters": {
+            "CommandLine": "ls -la /trial && ls -la /trial/source"
+          },
+          "error": {
+            "type": "TOOL_ERROR",
+            "message": "permission check failed for unsandboxed \"ls -la /trial && ls -la /trial/source\": user denied permission to run command:\nls -la /trial && ls -la /trial/source\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action."
+          }
+        }
+      }
+    }
+  ],
+  "original_outcome_categories": {
+    "essential_tool_denial": 19,
+    "provider_or_incomplete_output": 1
+  },
+  "raw_streams_with_sandbox_launch_denial": 20,
+  "streams_examined": 20
+}

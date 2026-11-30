@@ -1,45 +1,67 @@
-# system-design-from-code
+# What breaks first at 10× traffic?
 
-```bash
-git clone https://github.com/nishank23/system-design-from-code.git && cd system-design-from-code && ./install.sh --claude
+Four synchronous Gunicorn workers each have a SQLAlchemy pool of ten. This Flask route checks out one connection per request. It can use **four connections at once**. Here is the checked card when the example pushes a supplied peak of 20 requests/s to 2,000 (100×).
+
+## Decision: measure first
+- **Why:** request worker capacity has a modeled limit of 1600 rps to 6349 rps. The target is 2000 rps. At 1.4 ms/request, 4 workers reach 70% utilization. 1 replica × 4 workers × 10 slots = 40 configured connections. Per-worker checkout bound: 1 × 1 + 0 = 1 (4 simultaneous across all workers). A larger pool cannot serve another caller. `Dockerfile:6` sets `"--workers", "4"`.
+- **Change:** none
+- **Cost:** USD 0.00 per month
+- **Check first:** mean hold time for request worker capacity from worker request start and finish times over the peak hour. Above 1.4 ms, measure pre-dispatch queue delay versus downstream wait, with CPU and database headroom for request worker capacity before choosing a change.
+- **Next limit after this:** unknown
+
+**Reproduce the demo.** From the root of this checkout, run this with Python 3.9+.
+
+```sh
+python3 system-design-from-code/scripts/card_run.py --demo
 ```
 
-Use `--codex` for Codex or `--opencode <project>` for OpenCode. Try it without an agent: `python3 system-design-from-code/scripts/card_run.py --demo`.
+Both cards should end with `checks: pass (0 failures)`. The demo needs neither an agent nor a database.
 
-![The demo prints a decision card for a small Flask and Postgres API at 100x its traffic](docs/demo.gif)
+**Try your own repository.** [Install the skill](#install), open your signed-in coding agent in the repository you want to analyze, and ask:
 
-A skill for coding agents (Claude Code, Codex, OpenCode) that answers one question about a project you already have: **what breaks first when traffic grows?**
+> Use system-design-from-code. What breaks first at 10× our peak traffic? Give me one checked card under 150 words, including the generated text. Name the measurement that would change the decision. Save the card under .scale-plan/ and leave the application code alone.
 
-It reads the code and infrastructure files, works out where each part runs out, and gives one decision:
+![Terminal demo showing the synchronous decision and the threaded comparison](docs/demo.gif)
 
-- **keep** it as it is
-- **change a setting**
-- **add capacity**
-- **change the code**
-- **measure first**
+## What the numbers mean
 
-Every number cites the line of code it came from, and a script does the arithmetic, so you can check the answer. Ask for the full report to also get a step-by-step plan with a monthly cost per step.
+- **Configured** values come from repository settings, such as four workers and ten slots per pool. A setting describes the intended deployment.
+- **Measured** values cite an observation and its scope. In the threaded example, a controlled single-process checkout sample recorded ten occupied slots and forty waiting callers.
+- **Assumed** values carry a range. The synchronous worker hold time of 0.63–2.5 ms/request comes from calibration. Replace it with mean worker time during the peak hour.
+- **Calculated** values follow from those inputs. Four workers × one active request × one checkout gives four simultaneous connections. At 2,000 requests/s, four workers reach 70% utilization at `4 × 0.70 / 2,000 = 1.4 ms/request`.
 
-## Example
+The 20 requests/s baseline is supplied by the example user. In a historical load test with a one-vCPU app quota, the app CPU saturated at about 1,800 requests/s. [Calibration diagnosis](calibration/docker_postgres/diagnosis.md)
 
-A small API runs 4 gunicorn workers (`Dockerfile`), each with a pool of 10 database connections (`app/db.py`). Asked about 100x today's load, the skill answers:
+### What if mean worker time reaches 1.6 ms?
 
-```markdown
+At 2,000 requests/s, `2,000 × 0.0016 / 4 = 80%`. Three constructed observations exercise the same workflow. Dispatch delay is time **before** a worker takes a request. Downstream wait occurs **inside** the measured 1.6 ms.
+
+| Evidence in the same peak window | Action |
+|---|---|
+| 3 ms mean dispatch delay, zero downstream queue time, CPU at 40%, database at 35% | Trial five workers. At unchanged service time, `3.2 / 5 = 64%`. Check dispatch delay and downstream headroom during the trial. |
+| Zero dispatch delay, 1.2 ms mean downstream queue time, database at 100% | Keep four workers and investigate the database queue. |
+| Only the rate, worker count and mean worker time | Measure arrival-to-dispatch delay and in-worker downstream wait alongside CPU and database utilization. |
+
+Replay these three decisions through the calculator, renderer and checker:
+
+```sh
+PYTHONPATH=tests python3 -B -m unittest test_decision_card.PoolCallerTests.test_crossing_sync_worker_threshold_needs_causal_evidence
+```
+
+For a measured intervention that helped and still missed its target, see the [whoami CPU card](calibration/whoami/observed-card.md).
+
+### What changes with 50 threads per worker?
+
+This version runs the same handler and targets the same 2,000 requests/s. Fifty threads can contend for ten slots in a worker.
+
 ## Decision: change a setting
-
-- **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
+- **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps (100x the user-provided baseline of 20 rps). At the assumed 40 ms, the target needs 80 slots. 4 pools of 25 supply 100. 1 replica × 4 workers × 10 slots = 40 configured connections. Per-worker checkout bound: 50 × 1 + 0 = 50 (200 simultaneous across all workers). Sample: 10 checked out, 40 waiting (`checkout-sample.json:1`). Database budget 250 less 10 reserved = 240 across 4 pools. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
 - **Change:** `app/db.py:6` `pool_size` from `10` to `25`
 - **Cost:** unknown
-- **Check first:** connections in use at the daily peak, from `pg_stat_activity` on the running database. Above 8 of 10 means this change is not enough.
-- **Next limit after this:** database connection limit at 1250 rps, not enough for the 2000 rps target
-```
+- **Check first:** peak waiters with all ten slots checked out from SQLAlchemy pool instrumentation per worker over the peak hour. At most 0 waiters, keep the current setting.
+- **Next limit after this:** database connection pool at 2500 rps
 
-Reproduce the numbers behind it:
-
-```bash
-F=tests/fixtures/docker_postgres/artifacts
-python3 system-design-from-code/scripts/capacity_calc.py $F/model.json --plan $F/plan.json --prices $F/prices.json
-```
+The checkout sample uses SQLite and SQLAlchemy QueuePool. The predicted service rate uses an assumed 40 ms connection hold. [Reproduce the checkout sample](tests/fixtures/threaded_postgres/measure.py)
 
 ## Install
 
@@ -62,15 +84,11 @@ Rerunning it updates a copy it installed. It refuses to overwrite a copy whose f
 
 ## Use
 
-Open your agent in the project and ask:
-
-> Will this cope with 10x our load? Don't modify the code.
-
-For the full report with a costed plan:
+Use the prompt above for a single card. For a full report with a costed plan, ask:
 
 > What breaks first at 10x and 100x our load? Give me the full report with a step-by-step scaling plan and the monthly AWS cost of each step. Don't modify the code.
 
-**Have traffic data?** Give it a CSV or JSON export of request counts covering at least 24 hours. Without one, the skill asks for your peak or labels its guess as assumed.
+**If your peak is unknown, say so.** The card can calculate a resource breakpoint and the present-day peak that would reach it at 10×. It asks how to measure the missing peak and leaves dependent target utilization and readiness unknown. Supply a traffic export or your observed peak on the next run. You can also explicitly request a hypothetical rate.
 
 The skill only reads your project. Each run writes to a new folder, `.scale-plan/<UTC timestamp>/` (for example `.scale-plan/20261115T074400Z/`):
 
@@ -98,10 +116,10 @@ Standard-library Python scripts in `system-design-from-code/scripts/` do the mec
 | `compare_runs.py` | Explains what changed since the last run |
 | `render_report.py` | Builds `report.html` |
 
-Recheck a finished run:
+Recheck a finished card from the skill checkout. Substitute the analyzed repository, the output directory and the run start time from `run.json`. For a full report, use `--mode full`.
 
 ```bash
-python3 system-design-from-code/scripts/check_artifacts.py --repo <repo> --out <repo>/.scale-plan/<UTC timestamp> --since <run start UTC>
+python3 system-design-from-code/scripts/check_artifacts.py --mode card --repo "$repo" --out "$out" --since "$start_utc"
 ```
 
 ## Limits
@@ -115,6 +133,7 @@ This is a calculation, not a load test.
 
 ## Evidence so far
 
+- **README usability:** a clean-checkout pilot timed the demo and a checked card on a separate upstream repository. The five-person reader test is pending. [Timings, repairs and test protocol](docs/readme-usability.md)
 - **Real projects:** Codex named a first limit in each of four open-source projects (akhq, kutt, listmonk, linkding) on 13 November 2026. Nobody load-tested them, and the runs predate the current checks.
 - **Load tests:** in [calibration](calibration/README.md), 1 of 4 predictions from source alone landed within 2x. All four were too low, because the assumed time per request was too high. With measured CPU time, two predictions came within 20% of the measured break point.
 - **With vs without the skill:** the [held-out benchmark](evals/holdout/README.md) has produced no valid comparison yet.

@@ -118,8 +118,8 @@ checks of them.
 - **One event loop** (Node.js): the process runs one request on the CPU at a time, so its limit is CPU. Model it as
   a `cpu` component whose `limit` is the smaller of its quota and its process count; not as a concurrency
   component with a hold time.
-- **Synchronous workers** (gunicorn sync, Puma with one thread): a worker serves one request at a time, so a
-  connection pool larger than the worker count is never full; count the workers.
+- **Synchronous workers** (gunicorn sync, Puma with one thread): a worker serves one request at a time, so one checkout per handler uses at most one connection in each private pool. Count nested checkouts and other
+  callers that share that pool. Multiply by workers and replicas only for the deployment-wide total.
 - **A thread or worker holds for the whole request.** Each row's hold is the whole request's time in its
   calibration stack, for that one operation only. A web thread, worker or job slot is held for everything its
   request does: add the time of each operation the request runs (queries, renders, CPU), and each external call

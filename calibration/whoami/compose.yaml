@@ -1,0 +1,8 @@
+services:
+  whoami:
+    image: traefik/whoami@sha256:43a68d10b9dfcfc3ffbfe4dd42100dc9aeaf29b3a5636c856337a5940f1b4f1c
+    platform: linux/arm64
+    cpus: 0.10
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:${CAL_PORT}:80"

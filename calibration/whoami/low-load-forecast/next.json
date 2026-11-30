@@ -1,0 +1,14 @@
+{
+  "steps": [
+    {
+      "title": "Double the CPU quota",
+      "changes": {
+        "whoami container CPU": {
+          "limit": 0.2
+        }
+      },
+      "monthly_cost_delta": null,
+      "cost_status": "unknown"
+    }
+  ]
+}

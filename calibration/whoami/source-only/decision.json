@@ -1,0 +1,46 @@
+{
+  "cards": [
+    {
+      "decision": "measure first",
+      "component": "whoami container CPU",
+      "label": "service CPU",
+      "break_point": "625 rps to 2500 rps",
+      "context": "the target is 1600 rps. The assumed cpu_ms of service CPU decides it: below 0.0437 ms the action changes.",
+      "conditional": false,
+      "evidence": {
+        "cite": "compose.yaml:5",
+        "quote": "cpus: 0.10"
+      },
+      "change": null,
+      "cost": {
+        "currency": "USD",
+        "amount": 0
+      },
+      "check_first": {
+        "what": "CPU seconds per request for service CPU",
+        "source": "whoami cgroup CPU delta divided by completed GET /api requests",
+        "window": "three 20-second windows at 40 rps after warm-up",
+        "threshold": {
+          "operator": "below",
+          "value": 0.04375,
+          "unit": "ms"
+        },
+        "input": "cpu_ms",
+        "instrument": null,
+        "method": "live",
+        "environment": [],
+        "outcome": {
+          "action": "keep"
+        },
+        "component": "whoami container CPU"
+      },
+      "next_limit": {
+        "status": "unknown",
+        "component": null,
+        "label": null,
+        "break_point": null,
+        "shortfall": false
+      }
+    }
+  ]
+}

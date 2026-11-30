@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from scale_agents import evidence, reports, runner, sandbox, scoring
+from scale_agents import card_probe, evidence, reports, runner, sandbox, scoring
 
 
 HOLDOUT = runner.REPO_ROOT / "evals/holdout"
@@ -99,6 +99,10 @@ def verify_cases(root, frozen):
 
 
 def preflight(root, frozen):
+    if not (root / "STOP.json").exists() and not (root / "probe").exists() and any(runner.Campaign(root / "cases" / name).manifest["calls_started"]
+                                            for name in frozen["cases"]):
+        raise ValueError("generation predates the card probe; preserve this campaign and prepare a fresh one")
+    card_probe.denial_stop(root)
     box = sandbox.DockerSandbox(frozen["image_id"])
     info = runner.preflight(str(root / "models.json"), [AGENT], sandbox=box)
     agent = info["adapters"][AGENT]
@@ -123,14 +127,29 @@ def preflight(root, frozen):
     agent["ready"] = not blockers
     info["campaign_sha256"] = frozen["sha256"]
     info["skill_hash"] = frozen["skill_hash"]
+    if agent["ready"]:
+        agent["ready"] = False
+        blockers.append("awaiting non-holdout card probe")
+        evidence.write_json(root / "PREFLIGHT.json", info)
+        receipt = card_probe.run(root, frozen, info)
+        info["card_probe"] = receipt
+        info["model_calls_made"] = receipt["calls"]
+        info["note"] = "Card probe usage is reported separately from scored calls."
+        blockers.pop()
+        if not receipt["passed"]:
+            blockers.append("non-holdout card probe failed; see probe/RESULT.json")
+        agent["ready"] = not blockers
     evidence.write_json(root / "PREFLIGHT.json", info)
+    card_probe.denial_stop(root)
     return info
 
 
-def launch(root, frozen):
+def locked_run(root, frozen, *, probe_only=False):
     with (root / ".run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pre = preflight(root, frozen)
+        if probe_only:
+            return pre
         if not pre["adapters"][AGENT]["ready"]:
             raise ValueError("preflight blocked: " + ", ".join(pre["adapters"][AGENT]["blockers"]))
         for case in frozen["cases"]:
@@ -139,7 +158,8 @@ def launch(root, frozen):
                 continue
             evidence.write_json(campaign.root / "inputs/preflight.json", pre)
             runner.resume(campaign)
-            runner.Runner(campaign).run_schedule()
+            runner.Runner(campaign).run_schedule(before_call=lambda: card_probe.denial_stop(root))
+            card_probe.denial_stop(root)
             reports.comparison(campaign.root)
 
 
@@ -179,7 +199,8 @@ def eligible_pairs(root, frozen):
 
 
 def blind(root, frozen):
-    if any(runner.Campaign(root / "cases" / name).manifest["status"] != "finished" for name in frozen["cases"]):
+    if not (root / "STOP.json").exists() and any(
+            runner.Campaign(root / "cases" / name).manifest["status"] != "finished" for name in frozen["cases"]):
         raise ValueError("finish the scheduled calls before exporting decisions for review")
     entries = [(name, run) for name, _, runs in eligible_pairs(root, frozen) for run in runs.values()]
     secrets.SystemRandom().shuffle(entries)
@@ -286,10 +307,12 @@ def main():
             if digest({k: v for k, v in frozen.items() if k != "sha256"}) != frozen["sha256"]:
                 raise ValueError("invalid preregistration hash")
             verify_cases(root, frozen)
-            command = {"preflight": preflight, "run": launch, "blind": blind, "gate": gate}[args.command]
+            command = {"preflight": lambda r, f: locked_run(r, f, probe_only=True), "run": locked_run, "blind": blind, "gate": gate}[args.command]
             result = command(root, frozen)
             if result is not None:
                 print(json.dumps(result, indent=2))
+                if args.command == "preflight" and not result["adapters"][AGENT]["ready"]:
+                    parser.exit(1, "preflight blocked\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

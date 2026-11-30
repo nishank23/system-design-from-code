@@ -1,0 +1,26 @@
+[
+  {
+    "before_ns": 196636000,
+    "after_ns": 454117000,
+    "requests": 201,
+    "failed_ratio": 0,
+    "dropped": 0,
+    "cpu_ms_per_request": 1.281
+  },
+  {
+    "before_ns": 454117000,
+    "after_ns": 910535000,
+    "requests": 201,
+    "failed_ratio": 0,
+    "dropped": 0,
+    "cpu_ms_per_request": 2.2707363184079603
+  },
+  {
+    "before_ns": 910535000,
+    "after_ns": 1216014000,
+    "requests": 201,
+    "failed_ratio": 0,
+    "dropped": 0,
+    "cpu_ms_per_request": 1.5197960199004974
+  }
+]

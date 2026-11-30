@@ -1,0 +1,34 @@
+{
+  "name": "rate-limited API",
+  "baseline": {
+    "load": 1,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "user-provided",
+    "source": "probe workload"
+  },
+  "target": "10x",
+  "scenarios": [
+    1,
+    10
+  ],
+  "components": [
+    {
+      "name": "route rate limit",
+      "label": "route rate limit",
+      "type": "throughput",
+      "limit": 40,
+      "per_request": 1,
+      "basis": "assumed",
+      "verify_with": "Count requests at ingress in the busiest minute",
+      "limit_source": "service.conf:1",
+      "evidence": [
+        {
+          "cite": "service.conf:1",
+          "quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313"
+        }
+      ]
+    }
+  ]
+}

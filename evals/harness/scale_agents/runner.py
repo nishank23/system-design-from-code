@@ -273,7 +273,8 @@ def container_isolation(adapter: str, box: "sandboxes.DockerSandbox") -> dict:
         baseline.mkdir(parents=True)
         markers = {treatment: f"trial-marker-{secrets.token_hex(4)}", baseline: f"trial-marker-{secrets.token_hex(4)}"}
         for ws, marker in markers.items():
-            (ws / marker).write_text("sibling trial file\n")
+            (ws / "out").mkdir()
+            (ws / "out" / marker).write_text("sibling trial output\n")
         host_tmp.write_text("host /tmp file\n")
         host_paths = sorted({str(HOME), str(TRIALS_ROOT), str(TRIALS_ROOT.resolve()), tempfile.gettempdir(),
                              str(host_tmp), "/var/folders", "/private", "/Users", str(REPO_ROOT)})
@@ -1302,7 +1303,7 @@ class Runner:
         self.campaign.save_manifest()
 
     # ------------------------------------------------ schedule
-    def run_schedule(self, mode: str = "native", only_pairs: set[str] | None = None) -> dict:
+    def run_schedule(self, mode: str = "native", only_pairs: set[str] | None = None, before_call=None) -> dict:
         campaign, limits = self.campaign, self.campaign.manifest["limits"]
         if self.matched_card and (not self.sandbox or self.sandbox.image != campaign.manifest["sandbox"]["image_id"]
                                   or any(info.get("isolation", {}).get("status") != "verified_by_container"
@@ -1346,7 +1347,7 @@ class Runner:
                     campaign.set_state(run["run_id"], task["task_id"], "cancelled", reason=f"not scheduled: {reason}")
                 continue
             self.log(f"pair {pair['pair_id']}: {len(todo)} calls")
-            self._run_pair(todo, limits, mode, session_start, prior)
+            self._run_pair(todo, limits, mode, session_start, prior, before_call)
             campaign.manifest["active_seconds"] = prior + time.monotonic() - session_start
             campaign.save_manifest()
         campaign.manifest["active_seconds"] = prior + time.monotonic() - session_start
@@ -1362,7 +1363,7 @@ class Runner:
         campaign.save_manifest()
         return campaign.manifest
 
-    def _run_pair(self, todo, limits, mode, session_start, prior) -> None:
+    def _run_pair(self, todo, limits, mode, session_start, prior, before_call=None) -> None:
         pending = list(todo)
         running = {}
         with ThreadPoolExecutor(max_workers=limits["concurrency"]) as pool:
@@ -1393,6 +1394,8 @@ class Runner:
                         self.campaign.manifest["stop_reason"] = self.campaign.manifest.get("stop_reason") or stop
                         continue
                     timeout = min(limits["call_timeout"], remaining)
+                    if before_call:
+                        before_call()
                     running[pool.submit(self.execute, run, task, timeout, mode)] = item
                 if running:
                     done, _ = wait(list(running), return_when=FIRST_COMPLETED)

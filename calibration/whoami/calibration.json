@@ -1,0 +1,10 @@
+{
+  "compose": ["calibration/whoami/compose.yaml"],
+  "project_dir": "calibration/whoami",
+  "prediction": "calibration/whoami/source-only/capacity.json",
+  "service": "whoami",
+  "port": 80,
+  "request": {"method": "GET", "path": "/api"},
+  "ready_path": "/health",
+  "ramp": {"start": 400, "step": 400, "max": 4800, "step_seconds": 10}
+}

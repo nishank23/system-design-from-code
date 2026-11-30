@@ -58,18 +58,14 @@ def card_run(skill_text):
 
         run("start")
         run("traffic")
-        model = support.artifact("docker_postgres", "model.json")
+        model = json.loads((support.FIXTURES / "docker_postgres" / "card-model.json").read_text())
         model["target"] = "100x"
         (out / "model.json").write_text(json.dumps(model))
         run("draft")
-        (out / "next.json").write_text(json.dumps({"steps": [{"title": "raise the pool",
-                                                              "changes": {"app DB connection pool": {"limit": 100}},
-                                                              "monthly_cost_delta": None, "cost_status": "unknown"}]}))
         document = json.loads((out / "decision.draft.json").read_text())
         card = document["cards"][0]
-        card["change"] = {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25}
-        card["check_first"].update(what="connections in use", source="pg_stat_activity", window="the daily peak",
-                                   threshold={"operator": "above", "value": 35, "unit": "connections"})
+        assert card["decision"] == "measure first"
+        card["check_first"].update(source="worker request start and finish times", window="peak hour")
         path = out / "decision.json"
         path.write_text(json.dumps(document))
         coverage = json.loads((out / "infra-coverage.json").read_text())
@@ -77,9 +73,6 @@ def card_run(skill_text):
             entry["read_status"] = "complete"
         (out / "infra-coverage.json").write_text(json.dumps(coverage))
         run("finish")
-        following = json.loads(path.read_text())["cards"][0]["next_limit"]
-        assert (following["component"], following["break_point"], following["shortfall"]) == (
-            "Postgres max_connections", "1250 rps", True), following
         stages = json.loads((out / "run.json").read_text())["stages"]
         assert [row["stage"] for row in stages if row.get("end")] == ["1 read", "2 traffic", "3 calculate"], stages
     return read

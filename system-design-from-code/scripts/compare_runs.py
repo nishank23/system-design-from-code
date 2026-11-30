@@ -186,7 +186,7 @@ def target_of(normal):
     if chosen is None:
         chosen, source = max(scenarios, key=lambda s: s["load_factor"]), "largest scenario"
     return {"name": chosen["name"], "load_factor": chosen["load_factor"], "data_factor": chosen["data_factor"],
-            "load": base["load"] * chosen["load_factor"], "load_unit": base["load_unit"],
+            "load": None if base["load"] is None else base["load"] * chosen["load_factor"], "load_unit": base["load_unit"],
             "data_gb": base["data_gb"] * chosen["data_factor"] if base.get("data_gb") is not None else None,
             "source": source}
 
@@ -269,6 +269,8 @@ def judge(old, new):
     kinds = workload(a), workload(b)
     differs = [f"{key} {kinds[0][key]!r} -> {kinds[1][key]!r}" for key in kinds[0] if kinds[0][key] != kinds[1][key]]
     old_target, new_target = target_of(a), target_of(b)
+    if old_target["load"] is None or new_target["load"] is None:
+        differs.append("absolute traffic target unknown for the run without a peak")
     # A target edit is a change to what the target asks for relative to the baseline; a baseline that moves
     # changes the absolute load too, but that is reported as a model input.
     target_changed = (old_target["name"], old_target["load_factor"], old_target["data_factor"]) != \

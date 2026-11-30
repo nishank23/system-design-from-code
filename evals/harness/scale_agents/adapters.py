@@ -324,8 +324,12 @@ def parse_output(adapter: str, raw: str, stderr: str = "", exit_code: int = 0) -
                     cumulative = _counter(adapter, payload["usage"], line, "session_cumulative")
             tool = _dict(step.get("tool_info"))
             tool_error = _message(tool.get("error"))
-            if tool_error and _DENIALS.search(tool_error):
-                result["essential_tool_denials"].append({"source_line": line, "message": tool_error})
+            output = tool.get("output", "")
+            launch_denied = (step.get("tool_name") == "run_command" and isinstance(output, str)
+                             and re.search(r"Command failed to run: fork/exec [^\n]+: operation not permitted", output))
+            if launch_denied or (tool_error and _DENIALS.search(tool_error)):
+                result["essential_tool_denials"].append({"source_line": line, "tool": step.get("tool_name"),
+                                                       "parameters": tool.get("parameters"), "message": tool_error or output})
             for child in _dict(step.get("subagent_info")).get("subagents", []):
                 children.append(str(_dict(child).get("conversation_id", "unknown")))
     if not result["response"]:

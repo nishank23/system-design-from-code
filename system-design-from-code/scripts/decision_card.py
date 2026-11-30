@@ -108,7 +108,17 @@ def why(card):
     if card.get("break_users") is not None:
         point += f" ({text(card['break_users'], 'break_users')})"
     context = text(card.get("context"), "context")
-    if card.get("conditional"):
+    pool_note = text(card.get("pool_note"), "pool_note")
+    if card.get("component") is None and card.get("break_point") is None:
+        receipt = obj(card.get("evidence", {}), "evidence")
+        source = (f" The workload appears in {code(receipt['cite'])} ({code(receipt['quote'])})."
+                  if receipt.get("cite") and receipt.get("quote") else "")
+        return context + source
+    if pool_note and card.get("decision") == "measure first":
+        opening = f"{pool_note} At {point} the model reaches its configured limit. {context[:1].upper()}{context[1:]}"
+    elif card.get("worker_slots") and not card.get("conditional"):
+        opening = f"{label} has a modeled limit of {point}. {context[:1].upper()}{context[1:]}"
+    elif card.get("conditional"):
         limit = point if point == "no modeled limit" else f"a modeled limit of {point}"
         opening = f"{label} has {limit}. {context}"
     else:
@@ -123,6 +133,8 @@ def why(card):
         source = f"{code(text(evidence['cite'], 'evidence.cite'))} sets {code(text(evidence['quote'], 'evidence.quote'))}."
     else:
         source = ""
+    if pool_note and card.get("decision") != "measure first":
+        opening += " " + pool_note
     work = format_work(card["work"]) if card.get("work") else ""
     return " ".join(part for part in (opening, source, work) if part)
 
@@ -250,7 +262,7 @@ def format_check(check, conditional):
     return " ".join(parts)
 
 
-def format_next(value):
+def format_next(value, card=None):
     item = obj(value, "next_limit")
     status = item.get("status")
     if status == "known":
@@ -259,6 +271,10 @@ def format_next(value):
         after = status
     else:
         return "<fill: the label and break point capacity_calc.py prints for the change written as a one-step plan in next.json>"
+    if (card and item.get("shortfall") and status == "known" and item.get("component") == card.get("component")
+            and card.get("decision") in ("change a setting", "change the code", "add capacity")):
+        return (f"{item['label']} has a modeled breakpoint of {card['break_point']} before the change "
+                f"and {item['break_point']} after it. The target is still out of reach.")
     return after + (", not enough for the target" if item.get("shortfall") else "")
 
 
@@ -267,7 +283,7 @@ def fields(card):
     obj(card, "card")
     result = {"Why": why(card), "Change": format_change(card), "Cost": format_cost(card.get("cost", {})),
               "Check first": format_check(card.get("check_first", {}), card.get("conditional", False)),
-              "Next limit after this": format_next(card.get("next_limit", {}))}
+              "Next limit after this": format_next(card.get("next_limit", {}), card)}
     if card.get("since_last_run"):
         result["Since last run"] = text(card["since_last_run"], "since_last_run")
     return result

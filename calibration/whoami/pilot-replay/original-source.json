@@ -1,0 +1,17 @@
+{
+  "name": "whoami",
+  "target": "10x",
+  "baseline": {
+    "load": null,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "unknown",
+    "source": null
+  },
+  "components": [],
+  "workload_evidence": {
+    "cite": "app.go:79",
+    "quote": "mux.Handle(\"/\", handle(whoamiHandler, verbose))"
+  }
+}

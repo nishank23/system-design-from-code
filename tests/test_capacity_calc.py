@@ -44,6 +44,21 @@ def component(scenario_result, name):
 
 
 class PassTests(unittest.TestCase):
+    def test_unknown_peak_does_not_hide_independent_storage_demand(self):
+        model = {"baseline": {"status": "unknown", "load": None, "data_gb": 6}, "target": "10x",
+                 "components": [{"name": "disk", "type": "storage", "limit": 50, "per_gb": 1},
+                                {"name": "writes", "type": "throughput", "limit": 25, "per_request": 1}]}
+        result = capacity_calc.analyze(model)
+        disk, writes = result["target"]["components"]
+        self.assertEqual(disk["utilization"], 1.2)
+        self.assertIsNone(writes["utilization"])
+        self.assertFalse(result["target_ready"])
+        self.assertEqual(writes["conditional_limit"]["today"], 2.5)
+        model["baseline"].update(load=2, status="assumed", source="explicitly requested hypothetical")
+        numeric = capacity_calc.analyze(model)["target"]
+        self.assertEqual(numeric["load"], 20)
+        self.assertEqual(numeric["components"][1]["utilization"], 0.8)
+
     def test_first_failure_matches_each_fixture(self):
         for name, want in WANT.items():
             with self.subTest(fixture=name):

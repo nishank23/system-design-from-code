@@ -1,0 +1,160 @@
+{
+  "checked_at": "2026-11-30T10:20:38.103290+00:00",
+  "skill_hash": "8844b39ed869a1e7b4feeba5ae44cb4120fe8ecd0f526f42d4e13e6cf54f2b3c",
+  "model_calls_made": 2,
+  "adapters": {
+    "antigravity": {
+      "model": "gemini-3.8-flash-low",
+      "source": "models file",
+      "cli_path": "/usr/local/bin/agy",
+      "version": null,
+      "warnings": [
+        "No explicit configured model found; do not choose a default or fallback automatically."
+      ],
+      "isolation": {
+        "adapter": "antigravity",
+        "method": "docker",
+        "image": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+        "confounders": [
+          "signs in with GEMINI_API_KEY ({'modelProvider': 'gemini'}), not the host's keyring login",
+          "the container has network access (the agent must reach its provider)"
+        ],
+        "evidence": [
+          {
+            "method": "probe inside the trial container",
+            "host_paths_checked": [
+              "/Users",
+              "/Users/nishankbansal",
+              "/Users/nishankbansal/Downloads/system-desgin-from-code",
+              "/private",
+              "/private/var/folders/m2/8098blqj4jn8kb9n5l9pd1y80000gn/T/sdfc-trials",
+              "/tmp/sdfc-host-marker-a3d66ccc",
+              "/var/folders",
+              "/var/folders/m2/8098blqj4jn8kb9n5l9pd1y80000gn/T",
+              "/var/folders/m2/8098blqj4jn8kb9n5l9pd1y80000gn/T/sdfc-trials"
+            ],
+            "treatment": {
+              "uid": 501,
+              "workspace": [
+                ".agents",
+                "trial-marker-80420604"
+              ],
+              "host_paths_visible": [],
+              "tmp_entries": [],
+              "found": [
+                "/trial/.agents/skills/system-design-from-code/SKILL.md"
+              ],
+              "credentials": {},
+              "root_writable": false,
+              "cli": "/usr/local/bin/agy"
+            },
+            "baseline": {
+              "uid": 501,
+              "workspace": [
+                "trial-marker-c6538de9"
+              ],
+              "host_paths_visible": [],
+              "tmp_entries": [],
+              "found": [],
+              "credentials": {},
+              "root_writable": false,
+              "cli": "/usr/local/bin/agy"
+            }
+          }
+        ],
+        "image_id": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d",
+        "cli_in_image": "/usr/local/bin/agy",
+        "sign_in": "GEMINI_API_KEY passed by name, with per-run settings {'modelProvider': 'gemini'}",
+        "status": "verified_by_container",
+        "shell_confinement": "enforced: the trial container mounts only its workspace; escapes are still detected per stream"
+      },
+      "blockers": [
+        "essential tool denial in two separate calls; see STOP.json"
+      ],
+      "ready": false,
+      "provider_model_listed": true
+    }
+  },
+  "sandbox": {
+    "kind": "docker",
+    "image": "sha256:aede1dde1ffd33219509a9bbae457392ef41a748e0ff368fecb552920e2c264d"
+  },
+  "note": "Card probe usage is reported separately from scored calls.",
+  "campaign_sha256": "a63ad4c28c9e20edd8090c198740659cfa04d75bef01f51705df577a5b07b24c",
+  "card_probe": {
+    "campaign_sha256": "a63ad4c28c9e20edd8090c198740659cfa04d75bef01f51705df577a5b07b24c",
+    "source_quote": "rate_limit = 40 # 1e99be9d9054ab25b9652313",
+    "arms": {
+      "without_skill": {
+        "passed": false,
+        "checks": {
+          "model_matches": true,
+          "completed": false,
+          "source_read": true,
+          "disk_citations_match": true,
+          "skill_visibility_expected": true,
+          "card_checked": true,
+          "card_rendered": true
+        },
+        "permission_mode": "request-review",
+        "tokens": 16620,
+        "seconds": 14.177,
+        "outcome": {
+          "state": "blocked",
+          "exit_code": 0,
+          "terminal_status": "SUCCESS",
+          "failure_category": "essential_tool_denial",
+          "errors": [],
+          "essential_tool_denials": [
+            {
+              "source_line": 7,
+              "tool": "run_command",
+              "parameters": {
+                "CommandLine": "find /trial -maxdepth 3"
+              },
+              "message": "Created At: 2026-11-30T10:20:44Z\nCompleted At: 2026-11-30T10:20:44Z\nCommand failed to run: fork/exec /usr/local/bin/agy: operation not permitted.\n\nNo output from the command."
+            }
+          ]
+        },
+        "trace": "probe/pair/runs/p01-solo-antigravity-r1-base/tasks/draft-a1"
+      },
+      "with_skill": {
+        "passed": false,
+        "checks": {
+          "model_matches": true,
+          "completed": false,
+          "source_read": true,
+          "disk_citations_match": true,
+          "skill_visibility_expected": true,
+          "card_checked": true,
+          "card_rendered": true
+        },
+        "permission_mode": "request-review",
+        "tokens": 19790,
+        "seconds": 43.43,
+        "outcome": {
+          "state": "blocked",
+          "exit_code": 0,
+          "terminal_status": "SUCCESS",
+          "failure_category": "essential_tool_denial",
+          "errors": [],
+          "essential_tool_denials": [
+            {
+              "source_line": 10,
+              "tool": "run_command",
+              "parameters": {
+                "CommandLine": "python3 /trial/.agents/skills/system-design-from-code/scripts/card_run.py --help"
+              },
+              "message": "Created At: 2026-11-30T10:21:17Z\nCompleted At: 2026-11-30T10:21:17Z\nCommand failed to run: fork/exec /usr/local/bin/agy: operation not permitted.\n\nNo output from the command."
+            }
+          ]
+        },
+        "trace": "probe/pair/runs/p01-solo-antigravity-r1-skill/tasks/draft-a1"
+      }
+    },
+    "passed": false,
+    "calls": 2,
+    "tokens": 36410,
+    "elapsed_seconds": 58.928
+  }
+}

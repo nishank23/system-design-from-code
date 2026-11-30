@@ -65,11 +65,17 @@ class DemoTests(unittest.TestCase):
         done = subprocess.run([sys.executable, "-B", str(support.SCRIPTS / "card_run.py"), "--demo"],
                               capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertTrue(done.stdout.startswith("## Decision: change a setting\n"), done.stdout)
-        for text in ("database connection pool breaks first at 1000 rps; the target is 2000 rps",
-                     "`app/db.py:6` `pool_size` from `10` to `25`",
-                     "database connection limit at 1250 rps, not enough for the target", "checks: pass (0 failures)"):
-            self.assertIn(text, done.stdout)
+        sync, threaded = done.stdout.split("## threaded_postgres")
+        self.assertIn("## Decision: measure first", sync)
+        self.assertIn("4 simultaneous across all workers", sync)
+        self.assertNotIn("from `10` to `25`", sync)
+        self.assertIn("## Decision: change a setting", threaded)
+        self.assertIn("10 checked out, 40 waiting", threaded)
+        self.assertIn("`pool_size` from `10` to `25`", threaded)
+        readme = (ROOT / "README.md").read_text()
+        for output in (sync, threaded):
+            self.assertIn("checks: pass (0 failures)", output)
+            self.assertIn(output[output.index("## Decision:"):output.index("stage durations:")].strip(), readme)
 
 
 if __name__ == "__main__":

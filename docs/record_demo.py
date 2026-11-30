@@ -21,9 +21,13 @@ COLUMNS, WIDTH, HEIGHT, SIZE = 96, 1180, 560, 17
 def screens(output):
     """The lines on screen after each step: the command typed, then one more output line at a time."""
     lines = [f"$ {COMMAND}"]
+    steps = [lines.copy()]
     for line in output.splitlines():
-        lines += textwrap.wrap(line, COLUMNS, subsequent_indent="  ") or [""]
-    return [lines[:n] for n in range(1, len(lines) + 1)]
+        if line.startswith("## ") and not line.startswith("## Decision:"):
+            lines = []
+        lines.extend(textwrap.wrap(line, COLUMNS, subsequent_indent="  ") or [""])
+        steps.append(lines.copy())
+    return steps
 
 
 def main(argv=None):
@@ -36,6 +40,7 @@ def main(argv=None):
     if demo.returncode:
         sys.exit(f"error: the demo failed:\n{demo.stdout}{demo.stderr}")
     steps = screens(demo.stdout)
+    height = max(HEIGHT, 48 + max(map(len, steps)) * (SIZE + 9))
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         playlist = []
@@ -43,11 +48,12 @@ def main(argv=None):
             draws = []  # one drawtext per line: drawtext shows a newline in a text file as a box
             for n, line in enumerate(lines):
                 (tmp / f"{i}-{n}.txt").write_text(line)
-                draws.append(f"drawtext=fontfile={args.font}:textfile={tmp / f'{i}-{n}.txt'}:fontcolor=0xe6e6e6:"
+                draws.append(f"drawtext=expansion=none:fontfile={args.font}:textfile={tmp / f'{i}-{n}.txt'}:fontcolor=0xe6e6e6:"
                              f"fontsize={SIZE}:x=24:y={24 + n * (SIZE + 9)}")
-            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c=0x1e1e1e:s={WIDTH}x{HEIGHT}",
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c=0x1e1e1e:s={WIDTH}x{height}",
                             "-frames:v", "1", "-vf", ",".join(draws), str(tmp / f"{i}.png")], check=True)
-            hold = 1.5 if i == 0 else 3.5 if i == len(steps) - 1 else 0.25
+            page_end = i == len(steps) - 1 or len(steps[i + 1]) < len(lines)
+            hold = 1.5 if i == 0 else 5 if page_end else 0.3
             playlist += [f"file '{tmp / f'{i}.png'}'", f"duration {hold}"]
         playlist.append(f"file '{tmp / f'{len(steps) - 1}.png'}'")  # the concat demuxer drops the last duration
         (tmp / "frames.txt").write_text("\n".join(playlist) + "\n")

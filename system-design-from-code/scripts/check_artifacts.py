@@ -27,6 +27,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple, Optional
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -234,6 +235,17 @@ def check_citations(repo, model, where="model.json", required=True):
         else:
             errors = (evidence_error(repo, entry) for entry in evidence)
             failures += [f"{where} component '{name}': {error}" for error in errors if error]
+        if c.get("worker_dispatch") is not None:
+            error = evidence_error(repo, c["worker_dispatch"])
+            if error:
+                failures.append(f"{where} component '{name}' worker_dispatch: {error}")
+        pool = c.get("checkout_pool")
+        if isinstance(pool, dict):
+            for field in ("additional_evidence", "contention", "peak_sessions"):
+                if field in pool:
+                    error = evidence_error(repo, pool[field])
+                    if error:
+                        failures.append(f"{where} component '{name}' {field}: {error}")
         bound = capacity_calc.replica_factor(c)
         if bound:
             error = evidence_error(repo, bound)
@@ -298,6 +310,22 @@ def limit_error(component):
         if not re.match(r"https?://\S+\.\S+$", str(component.get("source_url") or "")) or not dated:
             return "limit_basis 'documented' needs source_url (http or https) and checked (YYYY-MM-DD); add both"
         return None
+    pool = component.get("checkout_pool")
+    if isinstance(pool, dict):
+        threads = pool.get("threads")
+        if type(threads) is int and threads > 1:
+            thread_settings = [entry for entry in component.get("evidence") or []
+                               if isinstance(entry, dict) and "thread" in str(entry.get("quote")).lower()]
+            if threads not in quote_numbers({"evidence": thread_settings}):
+                return f"checkout_pool.threads {threads} needs a cited thread setting; use null when unresolved"
+        factors = [pool.get(k) for k in ("workers", "replicas", "pool_size", "max_overflow")]
+        if all(type(n) is int for n in factors):
+            workers, replicas, size, overflow = factors
+            if size == 0 or overflow == -1:
+                return "an unlimited checkout pool cannot have a finite configured connection limit"
+            configured = workers * replicas * (size + overflow)
+            if limit != configured:
+                return f"checkout_pool configures {configured} connection slots, inconsistent with limit {limit}"
     found = quote_numbers(component)
     known = lambda value: any(math.isclose(value, n, rel_tol=1e-9) for n in found)  # noqa: E731
     factors = component.get("limit_factors")
@@ -840,6 +868,12 @@ def check_capacity(capacity, fresh):
 
     def differences(result):
         found = []
+        if not same(capacity.get("database_budgets"), result.get("database_budgets")):
+            found.append(f"capacity.json database_budgets {why}")
+        if result.get("baseline", {}).get("status") == "unknown" and result["baseline"].get("load") is None:
+            for key in ("baseline", "target", "target_ready"):
+                if key not in capacity or not same(capacity[key], result[key]):
+                    found.append(f"capacity.json {key} {why}")
         if not same(capacity.get("first_failure"), result["first_failure"]):
             found.append(f"capacity.json first_failure {why}")
         for i, scenario in enumerate(result["scenarios"]):
@@ -1036,6 +1070,16 @@ def measured_sources(model, deployment):
              for c in model.get("components") or [] if isinstance(c, dict) and c.get("basis") == "measured"]
     rows += [(f"jobs_per_success for '{endpoint}' on '{component}'", jobs.get("source"))
              for endpoint, component, jobs in measured_fanout(model)]
+    for c in model.get("components") or []:
+        pool = c.get("checkout_pool") if isinstance(c, dict) else None
+        if isinstance(c, dict) and isinstance(c.get("worker_dispatch"), dict):
+            rows.append((f"component '{c['name']}' worker observation", c["worker_dispatch"].get("cite")))
+        sample = pool.get("contention") if isinstance(pool, dict) else None
+        if isinstance(sample, dict):
+            rows.append((f"component '{c.get('name')}' checkout contention", sample.get("cite")))
+        peak = pool.get("peak_sessions") if isinstance(pool, dict) else None
+        if isinstance(peak, dict):
+            rows.append((f"component '{c.get('name')}' peak sessions", peak.get("cite")))
     if isinstance(deployment, dict) and deployment.get("spend_status") == "measured":
         rows.append(("deployment.json spend_source", deployment.get("spend_source")))
     return rows
@@ -1206,6 +1250,38 @@ def traffic_check(limit, component):
     return check
 
 
+def peak_measurement(unit, limit=None):
+    check = unfinished_measurement()
+    check.update(input="baseline.load", method="live", what=f"Measure today's peak in {unit}",
+                 source="workload logs", window="7 days", outcome="Rerun the target with that peak as baseline.load")
+    if unit.lower() in capacity_calc.SECOND_UNITS:
+        check.update(what="Count requests per minute and divide by 60", source="ingress access logs across all replicas",
+                     window="the busiest minute in 7 days")
+    if limit and limit["unit"] == unit and limit["today"] is not None:
+        check.update(threshold={"operator": "at least", "value": limit["today"], "unit": unit},
+                     outcome="the target can reach this limit. Rerun with that peak as baseline.load")
+    return check
+
+
+def unknown_limit_card(model, result):
+    target = result["target"]
+    base = result["baseline"]
+    check = peak_measurement(base["load_unit"])
+    context = "Today's peak is unknown."
+    if target["load"] is not None:
+        point = capacity_calc.fmt_point(target["load"], target["load_unit"])
+        context = f"The supplied peak gives a target of {point}."
+        check.update(what="Measure sustainable throughput", input=None, source="a representative load test",
+                     window="steady load within the service latency and error objectives", method="load_test",
+                     threshold={"operator": "below", "unit": target["load_unit"], "value": target["load"]},
+                     outcome="the deployment falls short of the target")
+    return {"decision": "measure first", "component": None, "label": "deployment capacity", "break_point": None,
+            "context": f"{context} The source establishes no resource ceiling for {target['name']} traffic. "
+                       "The breakpoint and target readiness are unknown.",
+            "conditional": True, "evidence": model.get("workload_evidence", {}), "change": None,
+            "cost": {"currency": "USD", "amount": 0}, "check_first": check, "next_limit": next_limit("unknown")}
+
+
 def next_limit(status=None, component=None, point=None, shortfall=False):
     return {"status": status, "component": component["name"] if component else None,
             "label": component["label"] if component else None, "break_point": point, "shortfall": shortfall}
@@ -1353,7 +1429,10 @@ def plan_match(at, subject, component, decision, card, plan, verified=None, file
         if decision == "change a setting":
             try:
                 old, new = float(change["old"]), float(change["new"])
-                if old and (old == component["limit"] or old in (component.get("limit_factors") or []) or given is None):
+                pool = component.get("checkout_pool")
+                if pool and change.get("setting") == "pool_size" and pool.get("max_overflow") is not None:
+                    given = (new + pool["max_overflow"]) * pool["workers"] * pool["replicas"]
+                elif old and (old == component["limit"] or old in (component.get("limit_factors") or []) or given is None):
                     given = component["limit"] * new / old
             except (TypeError, KeyError, ValueError, OverflowError):
                 pass
@@ -1470,6 +1549,8 @@ def flip_reason(robust, components):
         return (components.get(n) or {}).get("label") or n
 
     def plan(p):
+        if "worker_outcome" in p:
+            return decision_card.format_outcome(p["worker_outcome"])
         return "keep" if p["action"] == "keep" else f"{p['intervention']} on '{name(p['component'])}'"
     d = robust.get("deciding_input")
     if d:
@@ -1504,6 +1585,107 @@ def card_break_point(component, base, row, target):
     return " to ".join(options[0] or options[1])
 
 
+class PoolSizing(NamedTuple):
+    explanation: str
+    max_pool_size: Optional[int]
+    measurement: Optional[dict]
+
+
+def pool_sizing(component, components, *, setting=None):
+    """Per-process admission and database budget for a pool_size increase.
+
+    The concurrency model's limit is configured capacity. Its arrival-rate projection
+    alone cannot establish that callers of any one pool can fill it.
+    """
+    pool = component.get("checkout_pool")
+    if pool is None and setting != "pool_size" and not (
+        component.get("type") == "concurrency" and
+        any(isinstance(e, dict) and re.search(r"\bpool_size\b", e.get("quote", ""))
+            for e in component.get("evidence", []))
+    ):
+        return None
+    pool = pool or {}
+    size, overflow = pool.get("pool_size"), pool.get("max_overflow")
+    workers, replicas = pool.get("workers"), pool.get("replicas")
+    slots = size + overflow if size and overflow is not None and overflow >= 0 else None
+    count = workers * replicas if workers and replicas else None
+    worker_class, threads = pool.get("worker_class"), pool.get("threads")
+    per_request, extra = pool.get("simultaneous_per_request"), pool.get("additional_per_worker")
+    bound = capacity_calc.checkout_callers(pool)
+    sample = capacity_calc.checkout_sample(pool)
+    note = f"{component['limit']:g} configured connection slots."
+    if count and slots:
+        note = f"{replicas} {'replica' if replicas == 1 else 'replicas'} × {workers} workers × {slots} slots = {count * slots} configured connections."
+    if bound is not None:
+        note += f" Per-worker checkout bound: {threads} × {per_request} + {extra} = {bound}"
+        note += f" ({bound * count} simultaneous across all workers)." if count else "."
+    measure = "peak waiters per worker while all checkout slots are occupied"
+    check = {"what": measure, "source": "per-process checkout attempts, acquisitions and releases",
+             "window": "the peak traffic window", "threshold": {"operator": "above", "value": 0, "unit": "waiters"},
+             "outcome": "trace the contending callers and check the database budget"}
+    if sample:
+        held, waiting = sample
+        if slots and held == slots and waiting > 0:
+            note += f" Sample: {held} checked out, {waiting} waiting (`{pool['contention']['cite']}`)."
+            if bound is not None and held + waiting > bound:
+                return PoolSizing(note + " Observed callers exceed the modeled bound.", None, check)
+            if bound is None:
+                bound = held + waiting  # A demonstrated demand level, sufficient for sizing up to this count.
+        elif slots and held > slots:
+            return PoolSizing(note + " Observed checkouts exceed configured slots.", None, check)
+    if slots and bound is not None and bound <= slots:
+        return PoolSizing(note + " A larger pool cannot serve another caller.", None, check)
+    if bound is None and slots:
+        # Unknown extra callers cannot remove concurrency already provided by the request threads.
+        traced = (threads * per_request if worker_class in ("sync", "gthread") and threads and per_request else 0)
+        if traced + (extra or 0) > slots:
+            bound = traced + (extra or 0)
+            note += f" Traced callers can request at least {bound} checkouts per worker."
+    if bound is None or slots is None:
+        return PoolSizing(note + " Measure concurrent demand at one pool.", None, check)
+    if count is None:
+        check.update(what="maximum number of processes owning this pool across replicas",
+                     source="deployed worker configuration and replica bounds",
+                     threshold={"operator": "above", "value": 0, "unit": "processes"},
+                     outcome="divide the available database budget by that count before sizing the pool")
+        return PoolSizing(note + " Deployment-wide pool count is unknown.", None, check)
+    shared = components.get(pool.get("downstream"), {})
+    pools = capacity_calc.pool_count(component)
+    budget = capacity_calc.database_budget(component, components)
+    if budget and not env_defaults(shared) and shared.get("limit_basis") != "assumed":
+        reserve, available = budget["reserved"], budget["available"]
+        maximum = min(bound - overflow, budget["pool_size_ceiling"])
+        note += f" Database budget {shared['limit']:g} less {reserve} reserved"
+        for client, sessions in budget["peak_sessions"].items():
+            note += f" less {sessions} for {client} at peak"
+        note += f" = {available:g} across {pools:g} pools."
+        if budget["peak_sessions"]:
+            note += f" After overflow, pool_size ceiling {budget['pool_size_ceiling']}."
+            if pool.get("proposed_pool_size", 0) and pool["proposed_pool_size"] > budget["pool_size_ceiling"]:
+                note += f" Proposed {pool['proposed_pool_size']} exceeds it."
+        safe = min(maximum, budget["guaranteed_pool_size_ceiling"])
+        proposed = min(pool.get("proposed_pool_size") or maximum, maximum)
+        if budget["unverified_client_maxima"] and proposed > max(size, safe):
+            clients = ", ".join(budget["unverified_client_maxima"])
+            note += f" Overlap with {clients} unknown; guaranteed ceiling {safe:g}."
+            check.update(what=f"simultaneous peak sessions by client for {clients}",
+                         source="pg_stat_activity grouped by application_name on the shared instance",
+                         window="samples during the web traffic peak, including idle sessions",
+                         threshold={"operator": "at most", "value": available - pools * (proposed + overflow),
+                                    "unit": "sessions"},
+                         outcome=f"pool_size {proposed:g} fits the connection budget")
+            return PoolSizing(note, int(safe) if safe > size else None, check)
+        if safe > size:
+            if budget["unverified_client_maxima"]:
+                note += f" Allowing configured sibling maxima leaves a ceiling of {safe:g}."
+            return PoolSizing(note, int(safe), None)
+    check.update(what="connection budget available to these pools after other clients and reservations",
+                 source="database connection limits and peak session counts by client",
+                 threshold={"operator": "at least", "value": (slots + 1) * pools, "unit": "connections"},
+                 outcome="one more slot per pool fits")
+    return PoolSizing(note, None, check)
+
+
 def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     """Draft structured decision fields from the model. Missing inputs remain null until the agent supplies them."""
     normal = json.loads(json.dumps(model))
@@ -1512,6 +1694,8 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     if rows[None] is None:
         raise ValueError("model.json has no target; set the load the decision is for")
     target, base = result["target"], normal["baseline"]
+    if not normal["components"]:
+        return {"cards": [unknown_limit_card(normal, result)]}
     first = capacity_calc.target_subject(target, result["first_failure"].get("component"))
     if not first:
         raise ValueError("no first failure is modelled; write the card by hand")
@@ -1552,6 +1736,14 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         else:
             raise ValueError(f"'{first}' {reason}, but another component is over the warn level at the target; "
                              "write the card by hand")
+    worker = row.get("worker_check") if decision in ("change a setting", "add capacity") else None
+    if worker and worker["outcome"]["action"] == "measure first":
+        decision = "measure first"
+    sizing = None
+    if decision in ("change a setting", "add capacity"):
+        sizing = pool_sizing(component, {c["name"]: c for c in normal["components"]})
+    if sizing and sizing.measurement:
+        decision = "measure first"
     split = target["load_factor"] != target["data_factor"]
     phrase = card_break_point(component, base, row, target)
     goal = target["name"] if counted else capacity_calc.fmt_point(target["load"], target["load_unit"])
@@ -1610,6 +1802,12 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     change = None
     if decision == "change a setting":
         change = {"path": None, "setting": None, "old": None, "new": None}
+        pool = component.get("checkout_pool") or {}
+        proposal = pool.get("proposed_pool_size")
+        if sizing and proposal and sizing.max_pool_size and proposal > pool["pool_size"]:
+            source_line = next((e["cite"] for e in evidence if re.search(r"\bpool_size\b", e["quote"])), None)
+            change.update(path=source_line, setting="pool_size", old=pool["pool_size"],
+                          new=min(proposal, sizing.max_pool_size))
     elif decision == "add capacity":
         change = {"description": None, "limit": None}
     elif decision == "change the code":
@@ -1620,13 +1818,27 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
             check.update(ranged_measurement(robust))
         elif component["type"] == "cpu" and component.get("basis") != "measured":
             check.update(what="container CPU seconds per request at peak", input="cpu_ms")
-    if defaults:
+    if base["load"] is None:
+        check = peak_measurement(base["load_unit"], conditional)
+        if target["ready"] is None:
+            context += " Target readiness is unknown."
+    if defaults and base["load"] is not None:
         check["environment"] = list(defaults)
         if not check["what"]:
             check.update(what=f"the deployed values of {_names(defaults)}",
                          source="the running process's environment or its deployment config",
                          threshold={"operator": "below", "value": component["limit"] * row["utilization"],
                                     "unit": "units"}, outcome="the target fails")
+    if worker:
+        check.update(worker, source="request traces", window="the target traffic window")
+        receipt = component.get("worker_dispatch")
+        context += f" Mean worker time of {component['hold_ms']:g} ms occupies {row['utilization']:.0%} of worker capacity."
+        if receipt:
+            sample = capacity_calc.worker_sample(receipt)
+            context += (f" At {sample['rps']:g} rps with {sample['workers']:g} workers, dispatch queue "
+                        f"{sample['dispatch_queue_ms']:g} ms, downstream wait {sample['downstream_queue_ms']:g} ms, "
+                        f"CPU {sample['cpu_utilization']:.0%}, database {sample['database_utilization']:.0%} "
+                        f"(`{receipt['cite']}`).")
     after = next_limit("known", component, phrase) if decision == "keep" else next_limit()
     if decision == "measure first":
         after = next_limit("unknown")
@@ -1634,10 +1846,19 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         proposal = proposed_capacity_fields(normal, step or first_step(read_next_plan(out)), component, target)
         if proposal:
             change, check, after = proposal
+    if worker and decision == "change a setting":
+        change.update(setting="workers", old=component["limit"], new=worker["outcome"]["workers"],
+                      path=source.get("cite"))
     card = {"decision": decision, "component": first, "label": label, "break_point": phrase,
             "context": context, "conditional": guessed, "evidence": source, "change": change,
             "cost": {"currency": currency, "amount": delta if number(delta) else None},
             "check_first": check, "next_limit": after}
+    if "worker_dispatch" in component:
+        card["worker_slots"] = True
+    if sizing:
+        card["pool_note"] = sizing.explanation
+        if sizing.measurement and base["load"] is not None:
+            check.update(sizing.measurement)
     work = card_work(row, base)
     if work:
         card["work"] = work
@@ -1746,7 +1967,7 @@ def check_metric_source(at, check, repo):
     return errors
 
 
-def check_measurement(at, check, repo, out, component, defaults, calculated, conditional):
+def check_measurement(at, check, repo, out, component, defaults, calculated, conditional, missing_peak=False):
     """Check the observation and any outcome implied by the calculator's threshold."""
     errors = []
     if not nonempty(check.get("what")):
@@ -1800,7 +2021,7 @@ def check_measurement(at, check, repo, out, component, defaults, calculated, con
     elif isinstance(check.get("outcome"), dict):
         errors.append(f"{at} Check first has a structured outcome without a computed decision threshold or ranges; "
                       "use the check_first fields from the draft")
-    if not calculated and component.get("type") == "cpu" and component.get("basis") != "measured" and check.get("input") not in (
+    if not calculated and not missing_peak and component.get("type") == "cpu" and component.get("basis") != "measured" and check.get("input") not in (
         "cpu_ms", "background_cpu_ms", "background_vcpu"
     ):
         errors.append(f"{at} Check first must name the CPU measurement that replaces the assumed CPU time; set check_first.input to cpu_ms")
@@ -1862,6 +2083,18 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         rows = {end: target_rows(normal, end) for end in (None, "low", "high")}
     except (ValueError, KeyError, TypeError, AttributeError):
         normal, rows = None, None  # the rejected model is reported by the capacity checks
+    if normal and not normal["components"] and fresh and fresh[0].get("target"):
+        card = unknown_limit_card(normal, fresh[0])
+        if document != {"cards": [card]}:
+            failures.append(f"{where} without a modeled resource limit must keep the generated measure-first card")
+        if card["evidence"]:
+            error = evidence_error(repo, card["evidence"])
+            if error:
+                failures.append(f"model.json workload_evidence: {error}")
+        words = len(decision_card.render_card(card).split())
+        if words > MAX_CARD_WORDS:
+            failures.append("workload_evidence quote is too long for the card")
+        return failures, {"cards": [{"decision": "measure first", "component": None, "words": words}]}
     if rows and rows[None] is None:
         failures.append("model.json has no target; a decision card needs the load the decision is for: set target, for example \"10x\"")
     components = {c["name"]: c for c in normal["components"]} if normal else {}
@@ -1962,6 +2195,50 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} is about '{subject}'; the first card is about the first failure '{first}' or a component that can fail at the target: "
                             "start again from the draft capacity_calc.py --emit-card writes")
         observation = card.get("check_first") or {}
+        change = card.get("change")
+        setting = change.get("setting") if isinstance(change, dict) else None
+        sizing = pool_sizing(component, components, setting=setting)
+        worker = row.get("worker_check") if not (guessed or today or defaults or (robust and robust["action_changes"])) else None
+        if decision == "change the code":
+            worker = None  # A separately supported demand reduction does not raise worker capacity.
+        if worker:
+            outcome = worker["outcome"]
+            if outcome["action"] == "measure first" and decision in ("change a setting", "add capacity"):
+                failures.append(f"{at} worker occupancy alone cannot justify a change; keep measure first")
+            if outcome["action"] == "change" and decision == "change a setting" and (
+                    setting != "workers" or str(change.get("old")) != str(component["limit"])
+                    or str(change.get("new")) != str(outcome["workers"])):
+                failures.append(f"{at} use the supported setting of {outcome['workers']} workers")
+        pool_measure = sizing and sizing.measurement and decision == "measure first" and row.get("status") in ("warn", "fail") and not (
+            guessed or today or defaults or (robust and robust["action_changes"]) or
+            (not first_step(plan) and row.get("status") == "fail" and top_driver(component)))
+        budget = fresh[0].get("database_budgets", {}).get(subject, {}) if fresh else {}
+        shared_change = setting == "pool_size" and (budget.get("peak_sessions") or budget.get("unverified_client_maxima"))
+        if (shared_change or card.get("pool_note")) and (not sizing or card.get("pool_note") != sizing.explanation):
+            failures.append(f"{at} pool_note differs from the modeled checkout arithmetic")
+        if pool_measure:
+            required = sizing.measurement if budget.get("unverified_client_maxima") else ("what", "threshold")
+            if card.get("pool_note") != sizing.explanation or any(observation.get(k) != v for k, v in sizing.measurement.items()
+                                                          if k in required):
+                failures.append(f"{at} keep the pool arithmetic and deciding measurement from the draft: {sizing.measurement['what']}")
+        change_errors = check_change(at, repo, decision, change)
+        if decision == "add capacity" and sizing and sizing.measurement:
+            failures.append(f"{at} adding pool capacity is unsupported. {sizing.explanation}")
+        if not change_errors and decision == "change a setting" and setting == "pool_size":
+            try:
+                old, proposed = float(change["old"]), float(change["new"])
+            except (ValueError, KeyError, TypeError, OverflowError):
+                old, proposed = 0, math.nan
+            if not proposed.is_integer() or proposed < 0:
+                failures.append(f"{at} pool_size must be a nonnegative integer")
+            elif component.get("checkout_pool", {}).get("pool_size") not in (None, old):
+                failures.append(f"{at} old pool_size must match the modeled pool")
+            elif proposed == 0 or proposed > old:
+                if not sizing or sizing.max_pool_size is None:
+                    reason = sizing.explanation if sizing else "No pool caller model."
+                    failures.append(f"{at} pool_size increase unsupported. {reason}")
+                elif proposed == 0 or proposed > sizing.max_pool_size:
+                    failures.append(f"{at} pool_size must fit the caller and downstream bounds (at most {sizing.max_pool_size:g}). {sizing.explanation}")
         if n == 1 and today and decision in DECISIONS:
             storage = components[subject]["type"] == "storage"
             unit = "GB" if storage else base["load_unit"]
@@ -1975,8 +2252,9 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             elif observation.get("method") == "load_test":
                 failures.append(f"{at} Check first must name a measurement from the running system, not a load test: "
                                 "the model cannot say the system works at today's load; set check_first.method to live")
-        elif guessed and decision in DECISIONS and decision != "measure first":
-            failures.append(f"{at} decision '{decision}' rests on a guessed load: baseline.status is "
+        elif guessed and decision in DECISIONS:
+            if decision != "measure first":
+                failures.append(f"{at} decision '{decision}' rests on a guessed load: baseline.status is "
                             f"{base.get('status')}; the decision is measure first until a measured or user-provided "
                             "baseline establishes today's traffic")
         elif n == 1 and defaults and decision in DECISIONS:
@@ -2001,7 +2279,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
                                     ", ".join(over) + " of its limit" if over else
                                     f"{', '.join(risky)} can fail there at the low end of an assumed input")
                                 + "; keep the decision the draft gives")
-            elif decision not in allowed:
+            elif decision not in allowed and not pool_measure and not (worker and decision == "measure first"):
                 failures.append(f"{at} decision '{decision}' does not match capacity.json: '{subject}' {reason}; "
                                 f"the decision is {' or '.join(sorted(allowed))}")
         evidence = card.get("evidence")
@@ -2026,7 +2304,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         if "change" not in card:
             failures.append(f"{at} is missing Change")
         else:
-            failures.extend(check_change(at, repo, decision, card["change"]))
+            failures.extend(change_errors)
         cost = card.get("cost")
         amount = cost.get("amount") if isinstance(cost, dict) else None
         if not isinstance(cost, dict) or "amount" not in cost or (amount is not None and not number(amount)) or not re.fullmatch("[A-Z]{3}", str(cost.get("currency", ""))):
@@ -2035,11 +2313,18 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} Cost needs billing evidence for this setting change in its plan step; write 'unknown'")
         elif amount and not priced:
             failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; write 'unknown'")
-        calculated = None
+        calculated = worker
         if n == 1 and not guessed and robust and robust["action_changes"]:
             if decision == "measure first" or isinstance(observation.get("outcome"), dict):
                 calculated = ranged_measurement(robust)
-        failures += check_measurement(at, observation, repo, out, component, defaults if n == 1 else [], calculated, target_limit if guessed else None)
+        missing_peak = base.get("load") is None
+        cutoff = target_limit if guessed else None
+        if missing_peak and cutoff and cutoff["unit"] != base["load_unit"]:
+            cutoff = {**cutoff, "today": None}
+        if missing_peak and observation.get("input") != "baseline.load":
+            failures.append(f"{at} Check first must measure the missing peak load")
+        failures += check_measurement(at, observation, repo, out, component, defaults if n == 1 and not missing_peak else [],
+                                      calculated, cutoff, missing_peak)
         after = card.get("next_limit") or {}
         following = after.get("component")
         if after.get("status") == "known":
@@ -2054,7 +2339,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         if n == 1 and decision in CHANGES:
             verified = priced if isinstance(priced, dict) else {}
             if decision == "change a setting" and not first_step(plan):
-                if amount is not None or setting_delta(next_plan, component, verified) is not None:
+                if (worker and setting == "workers") or setting == "pool_size" or amount is not None or setting_delta(next_plan, component, verified) is not None:
                     failures += plan_match(at, subject, component, decision, card, next_plan, verified, "next.json")
             else:
                 failures += plan_match(at, subject, component, decision, card, plan, verified)

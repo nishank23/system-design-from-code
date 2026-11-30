@@ -42,7 +42,14 @@ jobs:
       - name: card_run.py --demo
         run: |
           python system-design-from-code/scripts/card_run.py --demo | tee demo.txt
-          grep -qxF '## Decision: change a setting' demo.txt
-          grep -qF 'database connection pool breaks first at 1000 rps; the target is 2000 rps' demo.txt
-          grep -qF '`app/db.py:6` `pool_size` from `10` to `25`' demo.txt
-          grep -qF 'checks: pass (0 failures)' demo.txt
+          sed '/^## threaded_postgres$/,$d' demo.txt > sync.txt
+          sed -n '/^## threaded_postgres$/,$p' demo.txt > threaded.txt
+          grep -qxF '## Decision: measure first' sync.txt
+          grep -qF '4 simultaneous across all workers' sync.txt
+          grep -qF 'Above 1.4 ms, measure pre-dispatch queue delay versus downstream wait' sync.txt
+          grep -qF 'checks: pass (0 failures)' sync.txt
+          grep -qxF '## Decision: change a setting' threaded.txt
+          grep -qF '10 checked out, 40 waiting' threaded.txt
+          grep -qF '`app/db.py:6` `pool_size` from `10` to `25`' threaded.txt
+          grep -qF 'checks: pass (0 failures)' threaded.txt
+          sha256sum -c calibration/predictions.sha256

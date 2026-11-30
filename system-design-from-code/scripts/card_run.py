@@ -2,7 +2,7 @@
 """Run the card workflow with the calculator, renderer and artifact checker.
 
 --demo runs it end to end, with no agent, on the docker_postgres test project of a repository checkout
-(tests/fixtures/docker_postgres) at 100x its traffic, and prints the decision card.
+and a threaded variant at 100x traffic, and prints both checked cards.
 """
 import argparse
 import contextlib
@@ -34,8 +34,8 @@ def draft(out):
     model = capacity_calc.load(out / "model.json")
     result = capacity_calc.analyze(model)
     path = out / "decision.draft.json"
-    capacity_calc.emit_card(model, result, path)
     (out / "capacity.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    capacity_calc.emit_card(model, result, path)
     print(path.read_text(encoding="utf-8"), end="")
 
 
@@ -65,6 +65,11 @@ def project_next(out, card, plan):
 
 def finish(repo, out):
     path = out / "decision.json"
+    if not path.exists():
+        model = capacity_calc.load(out / "model.json")
+        capacity_calc.validate_model(model)
+        if model["baseline"]["load"] is None or not model["components"]:
+            shutil.copyfile(out / "decision.draft.json", path)
     document = check_artifacts.load(out, "decision.json")
     cards = document.get("cards") if isinstance(document, dict) else None
     if isinstance(cards, list) and cards and isinstance(cards[0], dict) and cards[0].get("decision") in check_artifacts.CHANGES:
@@ -89,40 +94,68 @@ DEMO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "docker_post
 
 
 def demo():
-    """The card workflow on a copy of the docker_postgres test project, with the agent's part written in: the model
-    it would write, and the change, measurement and plan it would fill into the draft."""
-    if not DEMO.is_dir():
-        print(f"error: --demo needs a repository checkout; {DEMO} is missing", file=sys.stderr)
-        return 2
-    with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp) / "docker_postgres"
-        shutil.copytree(DEMO / "repo", repo)
-        out = repo / ".scale-plan" / "demo"
-        with contextlib.redirect_stdout(io.StringIO()):
-            if main(["start", "--repo", str(repo), "--out", str(out)]):
-                return 2
-            coverage = json.loads((out / "infra-coverage.json").read_text())
-            for entry in coverage["files"]:  # the agent reads each file before citing it
-                entry["read_status"] = "complete"
-            (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=1) + "\n")
-            main(["traffic", "--repo", str(repo), "--out", str(out)])
-            model = json.loads((DEMO / "artifacts" / "model.json").read_text())
-            model["target"] = "100x"
-            (out / "model.json").write_text(json.dumps(model, indent=1) + "\n")
-            if main(["draft", "--repo", str(repo), "--out", str(out)]):
-                return 2
-        document = json.loads((out / "decision.draft.json").read_text())
-        card = document["cards"][0]
-        card["change"] = {"path": "app/db.py:6", "setting": "pool_size", "old": 10, "new": 25}
-        card["check_first"].update(what="connections in use at the daily peak", source="pg_stat_activity on the "
-                                   "running database", window="the daily peak hour",
-                                   threshold={"operator": "above", "value": 8, "unit": "connections"},
-                                   outcome="this change is not enough")
-        (out / "decision.json").write_text(json.dumps(document, indent=1) + "\n")
-        step = {"title": "pool_size 10 to 25 on 4 workers", "changes": {card["component"]: {"limit": 100}},
-                "monthly_cost_delta": 0}
+    """Run the two example deployments through the same start, traffic, draft and finish commands."""
+    for fixture in (DEMO, DEMO.with_name("threaded_postgres")):
+        if not (fixture / "card-model.json").is_file():
+            print(f"error: --demo needs a repository checkout; missing fixture {fixture}", file=sys.stderr)
+            return 2
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / fixture.name
+            shutil.copytree(DEMO / "repo", repo)
+            if fixture != DEMO:
+                shutil.copytree(fixture / "repo", repo, dirs_exist_ok=True)
+            print(f"## {fixture.name}\n")
+            status = demo_card(repo, fixture)
+            if status:
+                return status
+    return 0
+
+
+def demo_card(repo, fixture):
+    out = repo / ".scale-plan" / "demo"
+    with contextlib.redirect_stdout(io.StringIO()):
+        if main(["start", "--repo", str(repo), "--out", str(out)]):
+            return 2
+        coverage = json.loads((out / "infra-coverage.json").read_text())
+        for entry in coverage["files"]:  # the agent reads each file before citing it
+            entry["read_status"] = "complete"
+        (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=1) + "\n")
+        main(["traffic", "--repo", str(repo), "--out", str(out)])
+        shutil.copy2(fixture / "card-model.json", out / "model.json")
+        if main(["draft", "--repo", str(repo), "--out", str(out)]):
+            return 2
+    document = json.loads((out / "decision.draft.json").read_text())
+    card = document["cards"][0]
+    components = {c["name"]: c for c in capacity_calc.load(out / "model.json")["components"]}
+    pool = next(c for c in components.values() if "checkout_pool" in c)
+    topology = pool["checkout_pool"]
+    result = capacity_calc.load(out / "capacity.json")
+    target = result["target"]
+    if card["decision"] == "change a setting":
+        sizing = check_artifacts.pool_sizing(pool, components)
+        card["change"] = {"path": "app/db.py:6", "setting": "pool_size", "old": topology["pool_size"],
+                          "new": card["change"]["new"] or min(25, sizing.max_pool_size)}
+        demand = next(r["demand"] for r in target["components"] if r["name"] == pool["name"])
+        pools = topology["workers"] * topology["replicas"]
+        new_size = card["change"]["new"]
+        configured = pools * (new_size + topology["max_overflow"])
+        card["context"] += (f" At the assumed {pool['hold_ms']:g} ms, the target needs {demand:g} slots. "
+                            f"{pools} pools of {new_size} supply {configured}.")
+        card["check_first"].update(what="peak waiters with all ten slots checked out",
+                                   source="SQLAlchemy pool instrumentation per worker", window="the peak hour",
+                                   threshold={"operator": "at most", "value": 0, "unit": "waiters"},
+                                   outcome="keep the current setting")
+        step = {"title": f"pool_size {topology['pool_size']} to {new_size} on {pools} pools", "changes": {card["component"]: {"limit": configured}},
+                "monthly_cost_delta": None, "cost_status": "unknown"}
         (out / "next.json").write_text(json.dumps({"steps": [step]}) + "\n")
-        return main(["finish", "--repo", str(repo), "--out", str(out)])
+    elif card["component"] != pool["name"]:
+        sizing = check_artifacts.pool_sizing(pool, components)
+        threshold_ms = card["check_first"]["threshold"]["value"]
+        card["context"] = (f"the target is {target['load']:g} {target['load_unit']}. At {threshold_ms:g} ms/request, "
+                           f"{topology['workers']} workers reach {result['warn_at']:.0%} utilization. {sizing.explanation}")
+        card["check_first"].update(source="worker request start and finish times", window="the peak hour")
+    (out / "decision.json").write_text(json.dumps(document, indent=1) + "\n")
+    return main(["finish", "--repo", str(repo), "--out", str(out)])
 
 
 def main(argv=None):

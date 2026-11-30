@@ -1,0 +1,44 @@
+{
+  "name": "whoami",
+  "target": "10x",
+  "baseline": {
+    "load": null,
+    "load_unit": "rps",
+    "load_kind": "rate",
+    "rate_basis": "second",
+    "status": "unknown",
+    "source": null
+  },
+  "components": [
+    {
+      "name": "response egress",
+      "label": "response egress",
+      "type": "throughput",
+      "limit": 100,
+      "limit_basis": "assumed",
+      "per_request": 1,
+      "ranges": {
+        "per_request": {
+          "low": 0.001,
+          "high": 10
+        }
+      },
+      "basis": "assumed",
+      "verify_with": "Peak response MiB/s divided by effective egress capacity",
+      "evidence": [
+        {
+          "cite": "app.go:184",
+          "quote": "size *= MB"
+        },
+        {
+          "cite": "app.go:204",
+          "quote": "io.Copy(w, content)"
+        },
+        {
+          "cite": "content.go:34",
+          "quote": "p[n] = contentCharset[int(r.cur)%len(contentCharset)]"
+        }
+      ]
+    }
+  ]
+}
