@@ -593,6 +593,58 @@ class PoolCallerTests(CardCommands, unittest.TestCase):
             self.assertIn("at most 20" if size == 25 else "pool_size ceiling 20", stdout)
         self.assertIn("from `10` to `20`", (out / "decision.md").read_text())
 
+    def test_current_sessions_do_not_underbudget_reporting_at_target(self):
+        fixture = support.FIXTURES / "threaded_postgres/shared"
+        def receipt(name):
+            return {"cite": f"{name}:1", "quote": (fixture / name).read_text().strip()}
+
+        for overlap, per_request, demand, ceiling in ((True, 2, 160, 20), (False, 2, 160, 20),
+                                                      (True, 1.5, 120, 30)):
+            with self.subTest(target_overlap=overlap, modeled_sessions=demand):
+                model = self.shared_model()
+                reports = model["components"][-1]
+                reports["per_request"] = per_request  # target rps × checkouts per request × hold seconds
+                pool = reports["checkout_pool"]
+                pool["peak_sessions"] = receipt("reporting-current.json")
+                if overlap:
+                    pool["target_overlap"] = receipt("reporting-overlap.json")
+                out, draft, run = self.workflow(model, threaded=True, shared=True)
+                result = json.loads((out / "capacity.json").read_text())
+                budget = result["database_budgets"][POOL_NAME]
+                self.assertEqual(next(r["demand"] for r in result["target"]["components"]
+                                      if r["name"] == "reports"), demand)
+                self.assertEqual(budget["guaranteed_pool_size_ceiling"], ceiling)
+                self.assertEqual(budget["peak_sessions"], {})
+                if overlap:
+                    self.assertEqual(budget["modeled_peak_sessions"], {"reports": demand})
+                    self.assertEqual(budget["available"], 240 - demand)
+                    size = min(25, ceiling)
+                    self.assertEqual(draft["change"]["new"], size)
+                    write_card(out, fill(draft, change={**SETTING, "new": size}, check=LIVE_CHECK))
+                    (out / "next.json").write_text(json.dumps({"steps": [{**RAISE_POOL[0],
+                        "changes": {POOL_NAME: {"limit": 4 * size}}}]}))
+                else:
+                    self.assertEqual(draft["decision"], "measure first")
+                    check = draft["check_first"]
+                    self.assertEqual(check["threshold"]["value"], 140)
+                    self.assertIn("application_name", check["source"])
+                    self.assertIn("2000 rps", check["window"])
+                    write_card(out, draft)
+                code, stdout, stderr = run("finish")
+                self.assertEqual(code, 0, stdout + stderr)
+                card = (out / "decision.md").read_text()
+                self.assertIn("40 at 20 rps", card)
+                self.assertIn(f"{demand} modeled", card)
+                if ceiling >= 25:
+                    self.assertIn("from `10` to `25`", card)
+                    continue
+                write_card(out, fill({**draft, "decision": "change a setting"},
+                                     change=SETTING, check=LIVE_CHECK))
+                (out / "next.json").write_text(json.dumps({"steps": RAISE_POOL}))
+                code, stdout, stderr = run("finish")
+                self.assertEqual(code, 1, stdout + stderr)
+                self.assertIn("at most 20", stdout)
+
     def test_sibling_config_without_overlap_asks_for_peak_sessions(self):
         model = self.shared_model()
         del model["components"][-1]["checkout_pool"]["peak_sessions"]

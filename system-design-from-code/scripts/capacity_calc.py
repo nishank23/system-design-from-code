@@ -150,20 +150,24 @@ def checkout_sample(pool):
     return held, waiting
 
 
-def peak_sessions(component):
-    receipt = component["checkout_pool"].get("peak_sessions")
+def session_evidence(component, field):
+    receipt = component["checkout_pool"].get(field)
     if receipt is None:
         return None
     if not isinstance(receipt, dict) or not _evidence_entry(receipt):
-        fail("peak_sessions needs a cited per-client peak-session observation")
-    sample = json.loads(receipt["quote"])
+        fail(f"{field} needs a citation and JSON quote")
+    sample = json.loads(receipt.get("quote", ""))
     if (not isinstance(sample, dict) or sample.get("client") != component["name"]
-            or sample.get("downstream") != component["checkout_pool"].get("downstream")
-            or type(sample.get("sessions")) is not int or sample["sessions"] < 0):
-        fail("peak_sessions needs matching client, downstream and nonnegative sessions")
+            or sample.get("downstream") != component["checkout_pool"].get("downstream")):
+        fail(f"{field} needs matching client and downstream")
+    if field == "peak_sessions" and (type(sample.get("sessions")) is not int or sample["sessions"] < 0):
+        fail("peak_sessions needs nonnegative sessions")
     if "replicas" in sample and (type(sample["replicas"]) is not int or sample["replicas"] < 1):
-        fail("peak_sessions.replicas must be a positive integer")
-    _text(sample.get("during_peak_of"), "peak_sessions.during_peak_of")
+        fail(f"{field}.replicas must be a positive integer")
+    _text(sample.get("during_peak_of"), f"{field}.during_peak_of")
+    if field == "target_overlap" or "load" in sample or "load_unit" in sample:
+        _number(sample.get("load"), f"{field}.load")
+        _text(sample.get("load_unit"), f"{field}.load_unit")
     return sample
 
 
@@ -173,7 +177,7 @@ def pool_count(component):
     return pool["workers"] * replicas if replicas and pool.get("workers") else None
 
 
-def database_budget(component, components):
+def database_budget(component, components, target=None):
     """Budget one database instance, counting other pool owners once at the subject's peak."""
     pool = component["checkout_pool"]
     downstream = pool.get("downstream")
@@ -181,31 +185,59 @@ def database_budget(component, components):
     if database.get("type") != "concurrency" or database["name"] == component["name"]:
         return None
     reservations = {pool.get("reserved_connections")}
-    occupied, uncertain = {}, {}
+    occupied, projected, uncertain, projections = {}, {}, {}, {}
+    target = target or {}
+    demands = {row["name"]: row["demand"] for row in target.get("components", [])}
     for peer in components.values():
         other = peer.get("checkout_pool", {})
         if peer["name"] == component["name"] or other.get("downstream") != downstream:
             continue
         reservations.add(other.get("reserved_connections"))
-        sample = peak_sessions(peer)
+        sample = session_evidence(peer, "peak_sessions")
+        overlap = session_evidence(peer, "target_overlap")
         count = pool_count(peer)
         size, overflow = other.get("pool_size"), other.get("max_overflow")
         maximum = count * (size + overflow) if count and size and overflow is not None and overflow >= 0 else None
         fleet = (replica_factor(peer) or {}).get("max_replicas", other.get("replicas"))
-        if (sample and sample["during_peak_of"] == component["name"]
-                and sample.get("replicas", other.get("replicas")) == fleet):
-            if maximum is not None and sample["sessions"] > maximum:
-                fail("peak_sessions exceeds configured fleet capacity")
-            occupied[peer["name"]] = sample["sessions"]
+
+        def same_fleet_peak(receipt):
+            return (receipt and receipt["during_peak_of"] == component["name"]
+                    and receipt.get("replicas", other.get("replicas")) == fleet)
+
+        def at_target(receipt):
+            return (same_fleet_peak(receipt) and "load" in receipt and receipt["load"] == target.get("load")
+                    and receipt["load_unit"] == target.get("load_unit"))
+
+        seen = sample["sessions"] if same_fleet_peak(sample) else None
+        if seen is not None and maximum is not None and seen > maximum:
+            fail("peak_sessions exceeds configured fleet capacity")
+        demand = demands.get(peer["name"])
+        required = math.ceil(demand) if demand is not None else None
+        overlap_known = bool(at_target(sample) or at_target(overlap))
+        if overlap_known and required is not None and (seen is None or required > seen):
+            # Project concurrent demand, bounded by the peer fleet's admission limit.
+            projected[peer["name"]] = min(required, maximum) if maximum is not None else required
+        elif at_target(sample) or (overlap_known and required is not None and seen is not None):
+            occupied[peer["name"]] = seen
+        elif seen is not None and "load" not in sample and seen == maximum:
+            # A legacy receipt at the full fleet limit also covers its worst possible overlap.
+            occupied[peer["name"]] = seen
         else:
             uncertain[peer["name"]] = maximum
+        if required is not None and target.get("load") is not None and (
+                overlap or (seen is not None and ("load" in sample or seen < required))):
+            projections[peer["name"]] = {"modeled_sessions": required, "load": target["load"],
+                                         "load_unit": target["load_unit"], "overlap_established": overlap_known}
+            if seen is not None:
+                projections[peer["name"]].update(observed_sessions=seen, observed_load=sample.get("load"),
+                                                 observed_unit=sample.get("load_unit"))
     reservations.discard(None)
     if len(reservations) > 1:
         fail(f"conflicting reserved_connections for {downstream}")
     if not reservations:
         return None
     reserve = reservations.pop()
-    available = database["limit"] - reserve - sum(occupied.values())
+    available = database["limit"] - reserve - sum(occupied.values()) - sum(projected.values())
     worst = sum(v if v is not None else database["limit"] for v in uncertain.values())
     count, overflow = pool_count(component), pool.get("max_overflow")
 
@@ -214,7 +246,9 @@ def database_budget(component, components):
             return None
         return max(0, int(slots // count) - overflow)
 
-    return {"reserved": reserve, "peak_sessions": occupied, "unverified_client_maxima": uncertain,
+    return {**({"target_projections": projections} if projections else {}),
+            **({"modeled_peak_sessions": projected} if projected else {}),
+            "reserved": reserve, "peak_sessions": occupied, "unverified_client_maxima": uncertain,
             "available": available, "pools": count, "pool_size_ceiling": ceiling(available),
             "guaranteed_pool_size_ceiling": ceiling(available - worst)}
 
@@ -233,7 +267,8 @@ def validate_checkout_pool(c, where):
                                                   _evidence_entry(pool["additional_evidence"])):
         fail(f"{where}.checkout_pool needs additional_evidence for additional callers sharing this pool")
     checkout_sample(pool)
-    peak_sessions(c)
+    session_evidence(c, "peak_sessions")
+    session_evidence(c, "target_overlap")
     for key in ("worker_class", "downstream"):
         if pool.get(key) is not None:
             _text(pool[key], f"{where}.checkout_pool.{key}")
@@ -1653,11 +1688,11 @@ def analyze(model, plan=None, prices=None):
               "first_failure": _failure(model["components"], model["baseline"], threshold),
               "warnings": warnings}
     components = {c["name"]: c for c in model["components"]}
-    budgets = {name: database_budget(c, components) for name, c in components.items() if "checkout_pool" in c}
-    if any(budgets.values()):
-        result["database_budgets"] = {name: b for name, b in budgets.items() if b is not None}
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
+    budgets = {name: database_budget(c, components, result["target"]) for name, c in components.items() if "checkout_pool" in c}
+    if any(budgets.values()):
+        result["database_budgets"] = {name: b for name, b in budgets.items() if b is not None}
     if target and model["baseline"]["load"] is not None and (model["baseline"]["status"] in ("assumed", "unknown")
                    or target["load_factor"] != target["data_factor"]):
         for component, row in zip(model["components"], result["target"]["components"]):

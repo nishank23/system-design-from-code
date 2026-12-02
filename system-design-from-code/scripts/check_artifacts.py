@@ -241,7 +241,7 @@ def check_citations(repo, model, where="model.json", required=True):
                 failures.append(f"{where} component '{name}' worker_dispatch: {error}")
         pool = c.get("checkout_pool")
         if isinstance(pool, dict):
-            for field in ("additional_evidence", "contention", "peak_sessions"):
+            for field in ("additional_evidence", "contention", "peak_sessions", "target_overlap"):
                 if field in pool:
                     error = evidence_error(repo, pool[field])
                     if error:
@@ -1074,6 +1074,9 @@ def measured_sources(model, deployment):
         pool = c.get("checkout_pool") if isinstance(c, dict) else None
         if isinstance(c, dict) and isinstance(c.get("worker_dispatch"), dict):
             rows.append((f"component '{c['name']}' worker observation", c["worker_dispatch"].get("cite")))
+        overlap = pool.get("target_overlap") if isinstance(pool, dict) else None
+        if isinstance(overlap, dict):
+            rows.append((f"component '{c['name']}' target overlap", overlap.get("cite")))
         sample = pool.get("contention") if isinstance(pool, dict) else None
         if isinstance(sample, dict):
             rows.append((f"component '{c.get('name')}' checkout contention", sample.get("cite")))
@@ -1591,7 +1594,7 @@ class PoolSizing(NamedTuple):
     measurement: Optional[dict]
 
 
-def pool_sizing(component, components, *, setting=None):
+def pool_sizing(component, components, *, setting=None, target=None):
     """Per-process admission and database budget for a pool_size increase.
 
     The concurrency model's limit is configured capacity. Its arrival-rate projection
@@ -1651,15 +1654,23 @@ def pool_sizing(component, components, *, setting=None):
         return PoolSizing(note + " Deployment-wide pool count is unknown.", None, check)
     shared = components.get(pool.get("downstream"), {})
     pools = capacity_calc.pool_count(component)
-    budget = capacity_calc.database_budget(component, components)
+    budget = capacity_calc.database_budget(component, components, target)
     if budget and not env_defaults(shared) and shared.get("limit_basis") != "assumed":
         reserve, available = budget["reserved"], budget["available"]
         maximum = min(bound - overflow, budget["pool_size_ceiling"])
+        for client, projection in budget.get("target_projections", {}).items():
+            observed = projection.get("observed_sessions")
+            observation = f"{observed} observed; " if observed is not None else ""
+            if projection.get("observed_load") is not None:
+                observation = f"observed {observed} at {projection['observed_load']:g} {projection['observed_unit']}; "
+            note += (f" {client}: {observation}{projection['modeled_sessions']} modeled"
+                     f" at {projection['load']:g} {projection['load_unit']}.")
         note += f" Database budget {shared['limit']:g} less {reserve} reserved"
-        for client, sessions in budget["peak_sessions"].items():
+        overlapping = {**budget["peak_sessions"], **budget.get("modeled_peak_sessions", {})}
+        for client, sessions in overlapping.items():
             note += f" less {sessions} for {client} at peak"
         note += f" = {available:g} across {pools:g} pools."
-        if budget["peak_sessions"]:
+        if overlapping:
             note += f" After overflow, pool_size ceiling {budget['pool_size_ceiling']}."
             if pool.get("proposed_pool_size", 0) and pool["proposed_pool_size"] > budget["pool_size_ceiling"]:
                 note += f" Proposed {pool['proposed_pool_size']} exceeds it."
@@ -1670,7 +1681,9 @@ def pool_sizing(component, components, *, setting=None):
             note += f" Overlap with {clients} unknown; guaranteed ceiling {safe:g}."
             check.update(what=f"simultaneous peak sessions by client for {clients}",
                          source="pg_stat_activity grouped by application_name on the shared instance",
-                         window="samples during the web traffic peak, including idle sessions",
+                         window=(f"during the {target['load']:g} {target['load_unit']} web peak, including idle sessions"
+                                 if target and target.get("load") is not None
+                                 else "samples during the web traffic peak, including idle sessions"),
                          threshold={"operator": "at most", "value": available - pools * (proposed + overflow),
                                     "unit": "sessions"},
                          outcome=f"pool_size {proposed:g} fits the connection budget")
@@ -1741,7 +1754,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         decision = "measure first"
     sizing = None
     if decision in ("change a setting", "add capacity"):
-        sizing = pool_sizing(component, {c["name"]: c for c in normal["components"]})
+        sizing = pool_sizing(component, {c["name"]: c for c in normal["components"]}, target=target)
     if sizing and sizing.measurement:
         decision = "measure first"
     split = target["load_factor"] != target["data_factor"]
@@ -2197,7 +2210,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         observation = card.get("check_first") or {}
         change = card.get("change")
         setting = change.get("setting") if isinstance(change, dict) else None
-        sizing = pool_sizing(component, components, setting=setting)
+        sizing = pool_sizing(component, components, setting=setting, target=target)
         worker = row.get("worker_check") if not (guessed or today or defaults or (robust and robust["action_changes"])) else None
         if decision == "change the code":
             worker = None  # A separately supported demand reduction does not raise worker capacity.
@@ -2213,7 +2226,8 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             guessed or today or defaults or (robust and robust["action_changes"]) or
             (not first_step(plan) and row.get("status") == "fail" and top_driver(component)))
         budget = fresh[0].get("database_budgets", {}).get(subject, {}) if fresh else {}
-        shared_change = setting == "pool_size" and (budget.get("peak_sessions") or budget.get("unverified_client_maxima"))
+        shared_change = setting == "pool_size" and (budget.get("peak_sessions") or budget.get("modeled_peak_sessions")
+                                                    or budget.get("unverified_client_maxima"))
         if (shared_change or card.get("pool_note")) and (not sizing or card.get("pool_note") != sizing.explanation):
             failures.append(f"{at} pool_note differs from the modeled checkout arithmetic")
         if pool_measure:

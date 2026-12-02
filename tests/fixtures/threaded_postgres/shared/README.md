@@ -11,3 +11,5 @@ PYTHONPATH=tests python3 -B -m unittest test_decision_card.PoolCallerTests
 ```
 
 The tests also remove the observation, retain the original single-service fixture, and route reports to an independent instance using the separate overlay. Without the observation, 25 fits only if reports uses at most 140 sessions during the web peak. Check timestamp-aligned session counts by application name on the shared instance.
+
+The target-load regression uses `reporting-current.json` for the 40 sessions observed at 20 rps. At 2,000 rps, two reporting checkouts per request held for 40 ms model 160 concurrent checkouts. The separate synthetic schedule in `reporting-overlap.json` establishes that this workload runs during the web target. The card budgets 160 once, rejects 25, and accepts 20. Removing the schedule produces **measure first**: count open sessions by application name in the same 2,000 rps web window, including idle sessions. Four pools of 25 fit if reporting has at most 140 sessions. The shared-instance positive control models 120 overlapping sessions and accepts 25.

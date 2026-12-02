@@ -132,7 +132,7 @@ def demo_card(repo, fixture):
     result = capacity_calc.load(out / "capacity.json")
     target = result["target"]
     if card["decision"] == "change a setting":
-        sizing = check_artifacts.pool_sizing(pool, components)
+        sizing = check_artifacts.pool_sizing(pool, components, target=target)
         card["change"] = {"path": "app/db.py:6", "setting": "pool_size", "old": topology["pool_size"],
                           "new": card["change"]["new"] or min(25, sizing.max_pool_size)}
         demand = next(r["demand"] for r in target["components"] if r["name"] == pool["name"])
@@ -149,7 +149,7 @@ def demo_card(repo, fixture):
                 "monthly_cost_delta": None, "cost_status": "unknown"}
         (out / "next.json").write_text(json.dumps({"steps": [step]}) + "\n")
     elif card["component"] != pool["name"]:
-        sizing = check_artifacts.pool_sizing(pool, components)
+        sizing = check_artifacts.pool_sizing(pool, components, target=target)
         threshold_ms = card["check_first"]["threshold"]["value"]
         card["context"] = (f"the target is {target['load']:g} {target['load_unit']}. At {threshold_ms:g} ms/request, "
                            f"{topology['workers']} workers reach {result['warn_at']:.0%} utilization. {sizing.explanation}")
