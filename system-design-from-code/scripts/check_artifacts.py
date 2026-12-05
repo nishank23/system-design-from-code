@@ -311,6 +311,7 @@ def limit_error(component):
             return "limit_basis 'documented' needs source_url (http or https) and checked (YYYY-MM-DD); add both"
         return None
     pool = component.get("checkout_pool")
+    found = quote_numbers(component)
     if isinstance(pool, dict):
         threads = pool.get("threads")
         if type(threads) is int and threads > 1:
@@ -326,7 +327,14 @@ def limit_error(component):
             configured = workers * replicas * (size + overflow)
             if limit != configured:
                 return f"checkout_pool configures {configured} connection slots, inconsistent with limit {limit}"
-    found = quote_numbers(component)
+            # A literal pool plus overflow is a per-worker factor. Require
+            # both operands from one engine, never just their arithmetic sum.
+            if overflow > 0 and component.get("limit_factors"):
+                quotes = [e.get("quote") for e in component.get("evidence") or [] if isinstance(e, dict)]
+                if any(isinstance(q, str) and "create_engine(" in q and
+                       re.search(rf"\bpool_size\s*=\s*{size}\s*[,)]", q) and
+                       re.search(rf"\bmax_overflow\s*=\s*{overflow}\s*[,)]", q) for q in quotes):
+                    found.add(size + overflow)
     known = lambda value: any(math.isclose(value, n, rel_tol=1e-9) for n in found)  # noqa: E731
     factors = component.get("limit_factors")
     if factors is None:
@@ -747,6 +755,17 @@ KIND_TYPES = {"pool": "concurrency", "workers": "concurrency", "concurrency": "c
               "rate_limit": "throughput", "cpu": "cpu", "memory": "memory", "storage": "storage"}
 
 
+def coverage_settings(model, unread, candidates):
+    """First blocking setting per unread file, shared with guided review."""
+    types = {c.get("type") for key in ("components", "unmodeled_limits")
+             if isinstance(model.get(key), list) for c in model[key] if isinstance(c, dict)}
+    settings = {}
+    for c in candidates:
+        if c["path"] in unread and KIND_TYPES.get(c["kind"]) in types:
+            settings.setdefault(c["path"], c)
+    return settings
+
+
 def check_coverage(repo, out, coverage, report, light=False, card_model=None):
     """Infrastructure coverage. In a card run (card_model is its model.json), an unread infrastructure file that
     holds a candidate setting for a component type the model has fails; other unread files are warnings."""
@@ -774,12 +793,12 @@ def check_coverage(repo, out, coverage, report, light=False, card_model=None):
             if coverage.get("computed_by") else coverage.get("status")
         if isinstance(card_model, dict) and unread:
             import scan_repo  # imported here: scan_repo imports this module
-            types = {c.get("type") for c in card_model.get("components") or [] if isinstance(c, dict)}
-            settings = {}
-            for c in scan_repo.scan(repo, out)["candidates"]:
-                if c["path"] in unread and KIND_TYPES.get(c["kind"]) in types:
-                    settings.setdefault(c["path"], c)
+            settings = coverage_settings(card_model, unread, scan_repo.scan(repo, out)["candidates"])
             for path, c in settings.items():
+                if card_model.get("standalone_version") == 2:
+                    failures.append(f"Review {path}:{c['line']} in --interactive mode. Confirm whether "
+                                    f"{c['setting']}={c['value']} belongs to another deployment.")
+                    continue
                 failures.append(f"infra-coverage.json lists {path} unread, but {path}:{c['line']} sets "
                                 f"{c['setting']}={c['value']}, a {KIND_TYPES[c['kind']]} limit model.json has "
                                 f"components for; read it, then set its read_status to complete")
@@ -1253,7 +1272,7 @@ def traffic_check(limit, component):
     return check
 
 
-def peak_measurement(unit, limit=None):
+def peak_measurement(unit, limit=None, *, standalone=False):
     check = unfinished_measurement()
     check.update(input="baseline.load", method="live", what=f"Measure today's peak in {unit}",
                  source="workload logs", window="7 days", outcome="Rerun the target with that peak as baseline.load")
@@ -1263,13 +1282,16 @@ def peak_measurement(unit, limit=None):
     if limit and limit["unit"] == unit and limit["today"] is not None:
         check.update(threshold={"operator": "at least", "value": limit["today"], "unit": unit},
                      outcome="the target can reach this limit. Rerun with that peak as baseline.load")
+    if standalone:
+        check["outcome"] = check["outcome"].replace(" as baseline.load", " in guided mode")
     return check
 
 
 def unknown_limit_card(model, result):
     target = result["target"]
     base = result["baseline"]
-    check = peak_measurement(base["load_unit"])
+    guided = model.get("standalone_version") == 2
+    check = peak_measurement(base["load_unit"], standalone=guided)
     context = "Today's peak is unknown."
     if target["load"] is not None:
         point = capacity_calc.fmt_point(target["load"], target["load_unit"])
@@ -1278,8 +1300,12 @@ def unknown_limit_card(model, result):
                      window="steady load within the service latency and error objectives", method="load_test",
                      threshold={"operator": "below", "unit": target["load_unit"], "value": target["load"]},
                      outcome="the deployment falls short of the target")
+    ceiling = "The source establishes no resource ceiling"
+    if model.get("unmodeled_limits"):
+        ceiling = ("Configured limits need demand measurements" if guided
+                   else "Configured limits lack measured demand per request")
     return {"decision": "measure first", "component": None, "label": "deployment capacity", "break_point": None,
-            "context": f"{context} The source establishes no resource ceiling for {target['name']} traffic. "
+            "context": f"{context} {ceiling} for {target['name']} traffic. "
                        "The breakpoint and target readiness are unknown.",
             "conditional": True, "evidence": model.get("workload_evidence", {}), "change": None,
             "cost": {"currency": "USD", "amount": 0}, "check_first": check, "next_limit": next_limit("unknown")}
@@ -1699,6 +1725,12 @@ def pool_sizing(component, components, *, setting=None, target=None):
     return PoolSizing(note, None, check)
 
 
+def needs_cpu_measurement(model, component, row):
+    return (model.get("standalone_version") == 2 and component.get("type") == "cpu"
+            and component.get("basis") == "assumed"
+            and (row.get("status") in ("warn", "fail") or "cpu_observation" in model))
+
+
 def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     """Draft structured decision fields from the model. Missing inputs remain null until the agent supplies them."""
     normal = json.loads(json.dumps(model))
@@ -1725,7 +1757,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     guessed = guessed_load(base)
     defaults = env_defaults(component)
     step = first_step(plan)
-    if today or flips or guessed or defaults:
+    if today or flips or guessed or defaults or needs_cpu_measurement(normal, component, row):
         decision = "measure first"
     else:
         allowed, reason = decision_for(first, rows, base.get("status"))
@@ -1832,7 +1864,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         elif component["type"] == "cpu" and component.get("basis") != "measured":
             check.update(what="container CPU seconds per request at peak", input="cpu_ms")
     if base["load"] is None:
-        check = peak_measurement(base["load_unit"], conditional)
+        check = peak_measurement(base["load_unit"], conditional, standalone=model.get("standalone_version") == 2)
         if target["ready"] is None:
             context += " Target readiness is unknown."
     if defaults and base["load"] is not None:
@@ -1878,7 +1910,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     if component["type"] == "storage" and counted and row.get("break_users") is not None:
         card["break_users"] = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
     document = {"cards": [card]}
-    previous = compare_runs.previous_run(out) if out else None
+    previous = compare_runs.previous_run(out) if out and not model.get("standalone") else None
     if previous:
         new = {"model.json": model, "capacity.json": result, "plan.json": plan, "prices.json": prices,
                "decision.json": document, "decision.md": decision_card.render(document)}
@@ -2281,6 +2313,9 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             if decision != "measure first":
                 failures.append(f"{at} decision '{decision}' does not hold across the assumed ranges: "
                                 f"{flip_reason(robust, components)}; the decision is measure first")
+        elif n == 1 and needs_cpu_measurement(model, component, row):
+            if decision != "measure first":
+                failures.append(f"{at} measure service CPU demand before recommending capacity")
         elif subject and judged and decision in DECISIONS:
             allowed, reason = decision_for(subject, rows, base.get("status"))
             over = [f"{name} at {row['utilization']:.0%}" for name, row in rows[None].items() if row["status"] != "ok"]
@@ -2374,7 +2409,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} the change does not reach the target: '{c.get('label') or name}' still fails there (breaks at {point}); say so on the card or add a card for it")
     # One line about the previous run, as compare_runs.py prints it, when there is one.
     since = (cards[0].get("since_last_run") or "")
-    previous = compare_runs.previous_run(out)
+    previous = None if model.get("standalone") else compare_runs.previous_run(out)
     try:
         line = compare_runs.compare(previous, out)["since_last_run"] if previous else None
     except (OSError, ValueError):
@@ -2686,6 +2721,17 @@ def main(argv=None):
     docs = {n: art[n] for n in ("REPORT.md", "architecture.md", "decision.md") if art[n]}
     if modelled:
         failures += check_citations(repo, model) + check_limits(model) + check_labels(model)
+        if model.get("standalone") or "route_import" in model or "cpu_observation" in model:
+            import source_model
+            failures += source_model.check_source(repo, out, model)
+        if "unmodeled_limits" in model:
+            limits = model["unmodeled_limits"]
+            if not isinstance(limits, list) or not all(isinstance(c, dict) and number(c.get("limit"))
+                                                       and c["limit"] > 0 for c in limits):
+                failures.append("model.json unmodeled_limits needs a list of positive configured limits")
+            else:
+                pending = {"components": limits}
+                failures += check_citations(repo, pending, "unmodeled_limits") + check_limits(pending, "unmodeled_limits")
         failures += check_fanout_sources(repo, model)
         failures += check_cpu(model, art["deployment.json"]) + check_cpu_limits(repo, out, model)
         failures += check_outbound_holds(repo, out, model)

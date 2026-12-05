@@ -1,5 +1,43 @@
 # What breaks first at 10× traffic?
 
+## Quick start without an agent
+
+From this checkout, replace `./my-service` with one service's directory. The command runs offline with Python 3.9+ and the standard library.
+
+```sh
+python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x
+```
+
+With the sync Flask example and no peak, expect **measure first** and `checks: pass (0 failures)`. The card asks for the busiest minute's request count divided by 60. The terminal prints a guided rerun command. Each run saves its evidence and `decision.md` under the service’s `.scale-plan/<UTC timestamp>/`. Use `--out` to choose a new directory elsewhere.
+
+```sh
+python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x --peak-rps 20
+python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x --interactive
+python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x --metrics metrics/peak.csv --timestamp time --count requests --bucket-seconds 3600
+```
+
+The supplied 20 requests/s gives a 200 requests/s target and **keep** for the sync example. The CLI labels that peak user-provided. Only `--interactive` asks questions. Press Enter for unknown, type `view` to inspect a file during review, or `q` to cancel.
+
+The last command expects at least 24 hours of hourly counts for one labeled workload. Use `--rate` for requests/s. A measured export must be inside the service directory and match HEAD in Git or predate the run outside Git.
+
+Supported deployments use literal Compose settings for Gunicorn, Flask, SQLAlchemy and Postgres, or Terraform for Python Lambda and DynamoDB. Lambda uses `--peak-invocations-per-second`. Threaded hold times and DynamoDB write units need separate measurements. Ambiguous deployments stay pending. [Input and review details](system-design-from-code/references/reporting.md#standalone-source-analysis) · [Install the agent workflow](#install)
+
+### Optional measurements
+
+For a Flask API with a traffic series and matching per-route connection holds, try the raw exports on a fresh copy.
+
+```sh
+sample=$(mktemp -d)
+cp -R tests/fixtures/measured_routes/repo "$sample/shop"
+python3 -B system-design-from-code/scripts/card_run.py analyze --repo "$sample/shop" --target 10x --metrics metrics/requests.csv --route-peak metrics/route_peak.json
+```
+
+Expect a busiest-hour mean of 50 requests/s and a modeled demand of 39.5 connections for 20 slots at 10×. Search accounts for 91% of demand. [Export fields and pool selection](system-design-from-code/references/reporting.md#measured-routes)
+
+For a Python 3.12 sync service with a Compose `cpus` quota, add `--cpu-observation metrics/cpu.json` to the quick start. Capture service CPU seconds and successful requests over the same low-load windows. The CLI shows the sample spread, headroom warning and modeled saturation separately when CPU limits the target. [CPU capture and export format](system-design-from-code/references/reporting.md#measured-service-cpu)
+
+## Worked example
+
 Four synchronous Gunicorn workers each have a SQLAlchemy pool of ten. This Flask route checks out one connection per request. It can use **four connections at once**. Here is the checked card when the example pushes a supplied peak of 20 requests/s to 2,000 (100×).
 
 ## Decision: measure first
@@ -17,7 +55,7 @@ python3 system-design-from-code/scripts/card_run.py --demo
 
 Both cards should end with `checks: pass (0 failures)`. The demo needs neither an agent nor a database.
 
-**Try your own repository.** [Install the skill](#install), open your signed-in coding agent in the repository you want to analyze, and ask:
+**Run with an agent.** [Install the skill](#install), open your signed-in coding agent in the repository you want to analyze, and ask:
 
 > Use system-design-from-code. What breaks first at 10× our peak traffic? Give me one checked card under 150 words, including the generated text. Name the measurement that would change the decision. Save the card under .scale-plan/ and leave the application code alone.
 

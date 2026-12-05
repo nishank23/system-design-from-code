@@ -8,6 +8,45 @@ In the run directory (`.scale-plan/<UTC timestamp>/` unless the user names one) 
 
 Use the skill's scripts for every calculation, check and rendering step (`card_run.py`, `stage.py`, `scan_repo.py`, `ingest_metrics.py`, `capacity_calc.py`, `fetch_prices.py`, `check_prices.py`, `check_artifacts.py`, `compare_runs.py`, `decision_card.py`, `render_report.py`). Do not write your own scripts or reimplement theirs; if one cannot do what a step needs, record that as a blocker. Write no sensitivity or costing file either: `"sensitivity": true` in `model.json` puts the what-if table in `capacity.json`, and usage rows there hold the cost per scenario and per price tier.
 
+## Standalone source analysis
+
+Run `python3 "<skill>/scripts/card_run.py" analyze --repo <repo> --target 10x --out <new-directory>` on one deployment. The opt-in action uses `source_model.py` to check scanner candidates against a Compose Gunicorn/Flask/SQLAlchemy/Postgres request or a Terraform Python Lambda writing to a provisioned DynamoDB table. It reads literal settings only. It does not compare neighboring runs.
+
+`standalone.py` creates a new UTC directory under the target's `.scale-plan/` when you omit `--out`. Use one of `--peak-rps` for HTTP, `--peak-invocations-per-second` for Lambda, or `--metrics FILE --timestamp COLUMN --bucket-seconds N` with `--count COLUMN` or `--rate COLUMN` for HTTP. Give the workload in a column named `workload` or use `--workload` with the scoped export name or traffic column. The checker replays the original export with `ingest_metrics.py`. Measurement files must be unchanged from HEAD in Git or predate the run outside Git.
+
+`model.json` keeps a missing peak null. Only the matching Python 3.12 sync single-key lookup uses the assumed hold range in `limits.md`. The checkout caller bound describes possible demand, never observed contention. `unmodeled_limits` holds cited settings without sufficient demand evidence to calculate a rate. See `unresolved_inputs` for the required measurements. The checker verifies their citations and limits. A checked measure-first card can still have unknown readiness.
+
+In `--interactive` mode, type `view` to inspect a blocking file or confirm an alternative deployment only after reviewing the whole file. Enter leaves the answer unknown. Review cannot resolve conflicting launch settings by itself. For one sync replica, `--worker-sample FILE` accepts a repository JSON observation with `workload` equal to the handler citation printed by the command, a dated `window` such as `2026-11-01T12:00:00Z/PT5M`, target `rps`, `workers`, `mean_worker_ms`, `dispatch_queue_ms`, `downstream_queue_ms`, and fractions `cpu_utilization` and `database_utilization` from that window. Only a supported intervention produces `next.json`. The CLI never applies the change.
+
+`infra-coverage.json` distinguishes automated source inspection from human review. Ambiguous launches and required unread files leave the run pending with a nonzero exit and no checked card. Resolve the named sources and use a new output directory.
+
+### Measured routes
+
+`observations.py` imports one measured Flask workload. Use `--metrics metrics/requests.csv --route-peak metrics/route_peak.json`. The defaults are `ts`, `requests` per bucket, and the dated route window length in seconds. The original series must cover at least a day. The breakdown must match the same workload and busiest bucket. Each route supplies `requests_per_second` and `db_connection_hold_ms_mean`. Route totals must match within 1e-9 relative tolerance. A gap stops the run and reports the missing rate. Select an ambiguous engine with `--pool app/db.py:engine` or use guided review. One bounded, zero-overflow pool serves the selected routes. The checker replays both exports, hashes and source mapping. Confirm the actual pool scope and profile the dominant query before forecasting an improvement.
+
+Zero-rate routes still need a matching handler and valid hold measurement. They contribute no demand. The importer maps Flask method and path to the imported engine, the checkout and its queries. It treats typed Flask parameters and named APM parameters as the same path segment. Each handler must execute its queries on one directly checked-out connection. The checkout hold covers the whole request's use of that connection, even when it executes multiple statements.
+
+### Measured service CPU
+
+For a Compose service with a literal `cpus` limit, run once to find the handler citation. During a steady low-load replay of that handler, sample the service containers' cumulative CPU seconds and successful request counts at the same two instants. Sum deltas across the configured replicas once. Exclude the database and load generator. Request latency, connection hold time and host utilization use different scopes.
+
+Pass the saved export with `--cpu-observation metrics/cpu.json`. For example, one service replica at one vCPU could record the following window.
+
+```json
+{
+  "service": "api", "scope": "service", "workload": "app/main.py:9",
+  "replicas": 1, "vcpu_per_replica": 1,
+  "windows": [
+    {"window": "2026-12-01T11:00:00Z/2026-12-01T11:00:10Z",
+     "cpu_seconds": 1, "successful_requests": 1000, "errors": 0, "dropped": 0}
+  ]
+}
+```
+
+For cumulative samples put `cpu_seconds` and `successful_requests` inside both `before` and `after` objects in place of the two totals. On Linux with cgroup v2, divide each service container's `cpu.stat` value for `usage_usec` by 1,000,000 to get CPU seconds. Count completions for the same workload across those replicas. Discard captures spanning a process restart or replica change. Keep errors and drops as whole window counts.
+
+Use disjoint intervals. A counter reset within or between windows invalidates the input. Windows with errors, drops or more than 50% CPU utilization are excluded. With no clean window the estimate stays assumed. The importer divides 1,000 times total accepted CPU seconds by total accepted successes. The model records observed requests/s and sample spread separately. Its peak projection assumes the same service CPU milliseconds per successful request as at low load, including incidental work. The checker replays the source file named by `cpu_source` and compares the accepted and excluded windows.
+
 ## Decision card
 
 Author cards in `decision.json` using the draft from `card_run.py draft`. For the standalone workflow, `capacity_calc.py --emit-card <out>/decision.draft.json` writes the same draft, and `python3 "<skill>/scripts/decision_card.py" <out>/decision.json` renders it after editing. The checker validates the fields and requires an exact match with the rendered Markdown. Each card is at most 150 words, in exactly this shape:

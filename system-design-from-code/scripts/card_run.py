@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import io
 import json
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -17,7 +18,9 @@ import capacity_calc
 import check_artifacts
 import decision_card
 import scan_repo
+import source_model
 import stage
+import standalone
 
 
 def mark(out, name, action):
@@ -158,21 +161,98 @@ def demo_card(repo, fixture):
     return main(["finish", "--repo", str(repo), "--out", str(out)])
 
 
+def analyze(repo, args):
+    if not re.fullmatch(r"[1-9]\d*x", args.target or ""):
+        raise ValueError("analyze needs --target as a positive integer multiplier, e.g. 10x")
+    standalone.validate_traffic_options(args)
+    out = standalone.directory(repo, args.out.resolve() if args.out else None)
+    print(f"Run directory {out}", flush=True)
+    mark(out, "1 read", "start")
+    scan_repo.bootstrap(repo, out)
+    coverage = check_artifacts.load(out, "infra-coverage.json")
+    src = source_model.Sources(repo, out)
+    target = int(args.target[:-1])
+    if args.route_peak:
+        if args.cpu_observation:
+            raise ValueError("CPU scope requires a Compose service. Import route data separately.")
+        model = standalone.routes(args, src, target, out)
+    else:
+        if args.pool:
+            raise ValueError("--pool requires --route-peak")
+        model = source_model.infer(src, target)
+    src.record(coverage)
+    standalone.write(out / "infra-coverage.json", coverage)
+    print("Automated source inspection. Conclusions apply only to this workload.")
+    for message in src.notes + src.pending:
+        print(message)
+    if model is None:
+        print("Pending workload selection. No card checked.")
+        standalone.rerun(args, repo)
+        return 2
+    model["standalone_version"] = 2
+    standalone.show(model)
+    failures = standalone.review(src, coverage, model, out, args.interactive)
+    mark(out, "1 read", "end")
+    mark(out, "2 traffic", "start")
+    if not failures and not src.pending and not args.route_peak:
+        standalone.traffic(args, src, model, out)
+        standalone.cpu(src, model, out, args.cpu_observation)
+        if args.worker_sample and model["baseline"]["load"] is None:
+            print("Pending worker sample. A peak in requests/s is required to match the sample to the target.")
+            standalone.rerun(args, repo)
+            return 2
+        if args.worker_sample:
+            standalone.worker_sample(src, model, out, args.worker_sample)
+    standalone.write(out / "model.json", model)
+    with contextlib.redirect_stdout(io.StringIO()):
+        draft(out)
+    if failures or src.pending:
+        for failure in failures:
+            print(failure)
+        print("Pending source review. Draft only, no card checked.")
+        if src.pending:
+            print("Resolve the conflicting or unsupported settings above before rerunning.")
+        standalone.rerun(args, repo)
+        return 2
+    needs_trace = standalone.needs_dispatch(model, out)
+    if needs_trace:
+        rate = model["baseline"]["load"] * model["scenarios"][0]
+        print(f"At {rate:g} requests/s, separate dispatch delay from downstream wait. "
+              "Worker occupancy alone cannot justify more workers.")
+        if args.interactive:
+            path = standalone.ask("Path to a worker dispatch observation for this target, if available?")
+            if path:
+                standalone.worker_sample(src, model, out, Path(path))
+                standalone.write(out / "model.json", model)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    draft(out)
+                needs_trace = False
+    standalone.complete(out, model)
+    status = finish(repo, out)
+    if not status and not args.interactive and (model["baseline"]["load"] is None or needs_trace):
+        standalone.rerun(args, repo)
+    return status
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", nargs="?", choices=("start", "traffic", "draft", "finish"))
+    parser.add_argument("action", nargs="?", choices=("start", "traffic", "draft", "finish", "analyze"))
+    standalone.options(parser)
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--demo", action="store_true", help="run the docker_postgres test project end to end")
     args = parser.parse_args(argv)
     if args.demo:
         return demo()
-    if not (args.action and args.repo and args.out):
-        parser.error("give an action with --repo and --out, or --demo")
-    repo, out = args.repo.resolve(), args.out.resolve()
+    if not args.action or not args.repo or (args.action != "analyze" and not args.out):
+        parser.error("give an action with --repo and --out (optional for analyze), or --demo")
+    repo = args.repo.resolve()
     if not repo.is_dir():
         parser.error(f"{repo} is not a directory")
     try:
+        if args.action == "analyze":
+            return analyze(repo, args)
+        out = args.out.resolve()
         if args.action == "start":
             mark(out, "1 read", "start")
             return scan_repo.main([str(repo), "--out", str(out), "--bootstrap", "--brief"])
@@ -183,6 +263,9 @@ def main(argv=None):
             draft(out)
         else:
             return finish(repo, out)
+    except (KeyboardInterrupt, EOFError):
+        print("Cancelled. No card checked.", file=sys.stderr)
+        return 130
     except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
