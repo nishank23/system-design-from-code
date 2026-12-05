@@ -1,0 +1,22 @@
+services:
+  stations:
+    build: .
+    cpus: "0.25"
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:${CAL_PORT:-18271}:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://stations:localonly@weather:5432/stations
+    depends_on:
+      - weather
+  weather:
+    image: postgres:16
+    cpus: "1.00"
+    mem_limit: 512m
+    command: postgres -c max_connections=64 -c superuser_reserved_connections=4
+    environment:
+      POSTGRES_USER: stations
+      POSTGRES_PASSWORD: localonly
+      POSTGRES_DB: stations
+    volumes:
+      - ./stations.sql:/docker-entrypoint-initdb.d/stations.sql:ro

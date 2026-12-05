@@ -1,0 +1,6 @@
+{
+  "service": "stations", "port": 8000, "ready_path": "/stations/1",
+  "request": {"method":"GET","path":"/stations/{id}","ids":2000},
+  "ramp": {"start":100,"step":100,"max":1000,"step_seconds":10},
+  "target_rps":400, "peak_rps":40, "runs":3
+}
