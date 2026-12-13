@@ -25,6 +25,26 @@ def docker_ready():
         return False
 
 
+class FakeCodexTests(unittest.TestCase):
+    def test_fake_cli_writes_a_renderable_card_even_without_the_skill(self):
+        """Keep the test image's CLI in sync with the shared renderer even on hosts without Docker."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = root / "inputs"
+            inputs.mkdir()
+            renderer = inputs / "decision_card.py"
+            shutil.copy2(runner.SCRIPTS / renderer.name, renderer)
+            cli = Path(__file__).resolve().parent / "sandbox/codex"
+            subprocess.run([sys.executable, "-B", cli, "ordinary task"], cwd=root,
+                           check=True, capture_output=True)
+            out = root / "out"
+            self.assertEqual(set(runner.scoring.CARD_ARTIFACTS) - {p.name for p in out.iterdir()}, set())
+            self.assertEqual(len(json.loads((out / "decision.json").read_text())["cards"]), 1)
+            original = (out / "decision.md").read_text()
+            subprocess.run([sys.executable, "-B", renderer, out / "decision.json"], check=True)
+            self.assertEqual((out / "decision.md").read_text(), original)
+
+
 @unittest.skipUnless(docker_ready(), "no docker daemon")
 class SandboxCase(unittest.TestCase):
     @classmethod

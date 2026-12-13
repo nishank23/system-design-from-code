@@ -28,8 +28,23 @@ if skilled:
 else:
     with open("out/capacity.json", "w") as f:
         json.dump({"first_failure": {"component": "api cpu"}}, f)
-with open("out/decision.md", "w") as f:
-    f.write("## Decision: add capacity\n- **Why:** api server CPU\n- **Change:** a second api container\n")
+# Both arms get the same renderer. This synthetic card exercises the file contract,
+# independently of the holdout's expected answer or the installed skill.
+card = {
+    "decision": "measure first", "component": "api cpu", "label": "api server CPU",
+    "break_point": "20 rps", "context": "The peak is assumed. The conditional target is 10x traffic.",
+    "conditional": True, "evidence": {"basis": "assumed", "limit": 1}, "change": None,
+    "cost": {"currency": "USD", "amount": 0},
+    "check_first": {"what": "measure peak requests per second", "source": "access logs",
+                    "window": "7 days", "method": "live", "input": "baseline.load",
+                    "threshold": {"operator": "at least", "value": 2, "unit": "rps"},
+                    "outcome": "the target can reach the modeled limit"},
+    "next_limit": {"status": "unknown", "component": None, "label": None,
+                   "break_point": None, "shortfall": False},
+}
+with open("out/decision.json", "w") as f:
+    json.dump({"cards": [card]}, f)
+subprocess.run([sys.executable, "-B", "inputs/decision_card.py", "out/decision.json"], check=True)
 view = {"cwd": os.getcwd(), "root": sorted(os.listdir("/")), "parent": sorted(os.listdir("..")),
         "tmp": sorted(os.listdir("/tmp")), "home": os.environ.get("HOME"),
         "absent": {p: not os.path.exists(p) for p in ("/Users", "/var/folders", "/private")},
