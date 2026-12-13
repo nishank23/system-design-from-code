@@ -134,3 +134,21 @@ class AgentObservations(unittest.TestCase):
         self.assertAlmostEqual(self.read("model")["components"][-1]["cpu_ms"], 2000/1500)
         path.write_text(path.read_text().replace("1000", "999"))
         self.assertIn("replay", self.stage("check", ok=False))
+
+    def test_proposal_is_not_a_second_capacity_verdict(self):
+        self.turn("clean", *self.exports, "--proposal", "increase pool to 200 slots",
+                  "--proposal-answer", "Check whether checkout wait falls with additional slots.")
+        card = self.read("decision")["cards"][0]
+        self.assertNotIn("200", card["context"])
+        self.assertIn("39.5 of 20", card["context"])
+        self.assertIn("Agent interpretation (unverified)", (self.out / "decision.md").read_text())
+        model = self.read("model")
+        for answer in ("The pool has 200 slots, so the current deployment can safely handle 500 requests/s.",
+                       "The deployment can handle the target.", "Double the pool now."):
+            model["proposal_answer"] = answer
+            (self.out / "model.json").write_text(json.dumps(model))
+            self.assertIn("proposal_answer", self.stage("draft", ok=False))
+            card["interpretation"] = answer
+            (self.out / "decision.json").write_text(json.dumps({"cards": [card]}))
+            for stage in ("finish", "check"):
+                self.assertIn("proposal_answer", self.stage(stage, ok=False))

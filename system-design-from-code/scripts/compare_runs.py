@@ -70,6 +70,7 @@ def scope(model):
     result = {k: info[k] for k in ("workload", "service", "environment")}
     if any(not isinstance(v, str) or not v.strip() for v in result.values()):
         raise ValueError("Identify workload, service and environment")
+    result.update(route=model.get("selection", {}).get("route"))
     result.update(load_unit=base["load_unit"], load_kind=base.get("load_kind", "rate"),
                   rate_basis=base.get("rate_basis", "second"))
     return result
@@ -105,6 +106,9 @@ def check_scope(run, model):
     """A scope is agent-supplied. Verify it against every identity the observation carries."""
     try:
         identity = scope(model)
+        selection = model.get("selection", {})
+        if selection.get("service", identity["service"]) != identity["service"]:
+            return ["Selected Compose service differs from conversation scope"]
         obs = model["baseline"].get("observation", {})
         if obs and identity["workload"] != obs["workload"]:
             return ["Workload differs from the traffic export"]

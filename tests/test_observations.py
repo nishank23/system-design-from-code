@@ -125,6 +125,22 @@ class Routes(ImportCase):
         self.export.write_text(json.dumps(doc))
         self.assertIn("requests/s missing", self.cli(*self.args, ok=False))
 
+    def test_literal_probe_in_traffic_does_not_use_the_pool(self):
+        path = self.repo / "app/routes.py"
+        path.write_text(path.read_text() + '\n@app.get("/health")\ndef health():\n    return "OK"\n')
+        self.cli(*self.args)
+        doc = json.loads(self.export.read_text())
+        doc["routes"]["GET /catalog/search"]["requests_per_second"] = 25
+        doc["routes"]["GET /health"] = dict(requests_per_second=5, db_connection_hold_ms_mean=0)
+        self.export.write_text(json.dumps(doc))
+        self.assertIn("Weighted hold 67 ms/request", self.cli(*self.args))
+        row = self.load("capacity")["target"]["components"][0]
+        self.assertAlmostEqual(row["demand"], 33.5)
+        probe = next(e for e in row["endpoint_work"] if e["endpoint"] == "GET /health")
+        self.assertEqual((probe["traffic"], probe["demand"]), (50, 0))
+        path.write_text(path.read_text().replace('return "OK"', 'return engine.connect()'))
+        self.assertIn("checkout", self.replay())
+
     def test_explicit_pool_review(self):
         shutil.copytree(self.repo / "app", self.repo / "other")
         path = self.repo / "other/routes.py"

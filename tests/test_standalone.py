@@ -228,3 +228,30 @@ class StandaloneTests(unittest.TestCase):
         sample.write_text(json.dumps(dict(observation, dispatch_queue_ms=0)))
         self.assertIn("Decision: measure first", self.invoke(*args))
         self.assertFalse((self.out / "next.json").exists())
+
+    def test_service_and_handler_selection_with_replay(self):
+        compose = self.repo / "docker-compose.yml"
+        compose.write_text(compose.read_text().replace("  db:\n", "  webui:\n    build: ./ui\n  db:\n"))
+        app = self.repo / "app/main.py"
+        app.write_text(app.read_text() + '\n@app.get("/health")\ndef status():\n    return "OK"\n')
+        route = "/items/<int:item_id>"
+        self.assertIn("api, webui", self.invoke(status=2))
+        self.assertIn("/health", self.invoke("--service", "api", status=2))
+        self.assertIn("--route", self.invoke("--service", "api", "--route", "/typo", status=2))
+        text = self.invoke("--interactive", answers=f"api\n{route}\n20\n")
+        self.assertIn("Excludes other traffic", text)
+        self.assertEqual(self.load()["selection"], dict(service="api", route=route))
+        self.assertEqual(self.load("capacity")["target"]["load"], 200)
+        args = ("--service", "api", "--route", route, "--peak-rps", "20")
+        self.assertIn("Decision: keep", self.invoke(*args))
+        app.write_text(app.read_text().replace('return "OK"', 'return engine.connect()'))
+        cmd = [sys.executable, "-B", support.SCRIPTS / "check_artifacts.py", "--repo", self.repo,
+               "--out", self.out, "--mode", "card"]
+        checked = subprocess.run(cmd, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertIn("other callers", checked.stdout)
+        self.assertIn("--route-peak", self.invoke(*args, status=2))
+        app.write_text(app.read_text().replace('return engine.connect()', 'return "OK"'))
+        compose.write_text(compose.read_text().replace("build: ./ui", "build: ./ui\n    environment:\n"
+                                                      "      DATABASE_URL: postgresql://app@db:5432/other"))
+        self.assertIn("overlapping sessions", self.invoke(*args, status=2))

@@ -781,7 +781,7 @@ def coverage_settings(model, unread, candidates):
     return settings
 
 
-def check_coverage(repo, out, coverage, report, light=False, card_model=None):
+def check_coverage(repo, out, coverage, report, light=False, card_model=None, *, persist=True):
     """Infrastructure coverage. In a card run (card_model is its model.json), an unread infrastructure file that
     holds a candidate setting for a component type the model has fails; other unread files are warnings."""
     discovered, refs = discover_infra(repo, out)
@@ -820,7 +820,8 @@ def check_coverage(repo, out, coverage, report, light=False, card_model=None):
             computed["warnings"] = [f"{path} is unread; it holds no setting for a modelled component type"
                                     for path in unread if path not in settings]
         coverage.update(computed, declared_status=declared, computed_by="check_artifacts.py")
-        (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
+        if persist:
+            (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
     for n, line in enumerate(report.splitlines(), 1):
         if status != "complete" and COVERAGE_CLAIM.search(line):
             failures.append(f"REPORT.md:{n} claims complete infrastructure coverage; computed status is {status}: say {status}")
@@ -1311,13 +1312,37 @@ def peak_measurement(unit, limit=None, *, standalone=False):
     return check
 
 
-def proposal_context(model, context):
-    """Include the agent's interpretation in Why, independently of the selected resource."""
-    answer = model.get("proposal_answer")
+def proposal_fields(model):
+    """Keep requests and agent reasoning out of the calculated explanation."""
+    fields = {}
     proposal = model.get("conversation", {}).get("proposal")
     if proposal:
-        context += f" Proposed: {proposal}."
-    return f"{context} {answer.strip()}" if answer and "pool_proposal" not in model else context
+        fields["request"] = proposal
+    if model.get("selection"):
+        fields["selection"] = model["selection"]
+    if model.get("proposal_answer"):
+        fields["interpretation"] = model["proposal_answer"]
+    return fields
+
+
+def check_interpretation(model, card):
+    """Reject obvious competing claims. Free text is never evidence of readiness."""
+    answer = model.get("proposal_answer")
+    if not isinstance(answer, str):
+        return []
+    note = " ".join(answer.lower().split())
+    # Leave numeric results to the calculator, including when the target is unknown.
+    if (re.search(r"\d[\d.,]*\s*(?:%|x\b|rps|requests?\b|req/|jobs?\b|slots?\b|connections?\b|ms\b|workers?\b)", note)
+            or re.search(r"\b(?:capacity|limit|pool(?:_size| size)?|breakpoint|throughput|demand)\s*(?:is|of|has|=|:)\s*\d", note)):
+        return ["proposal_answer must leave quantities to the model and calculated fields"]
+    if re.search(r"\b(?:safe(?:ly)?|guaranteed|production.ready|target.ready|can (?:handle|sustain|serve)|"
+                 r"(?:fits|meets|handles|exceeds|fails|supports) (?:the |this )?target|no bottleneck|enough capacity)\b", note):
+        return ["proposal_answer cannot declare capacity or readiness. Explain the mechanism and what to measure"]
+    if card.get("decision") not in CHANGES and re.search(
+            r"(?:^|[.!?] |\b(?:should|recommend|must) )(?:yes|increase|raise|double|"
+            r"resize|deploy|ship|upgrade|add|scale up)\b|\brecommend (?:increasing|raising|doubling|adding)\b", note):
+        return ["proposal_answer cannot recommend a change on a keep or measure-first card"]
+    return []
 
 
 def unknown_limit_card(model, result):
@@ -1341,7 +1366,7 @@ def unknown_limit_card(model, result):
         ceiling = "Demand measurements are needed"
     context += f" {ceiling} for {target['name']} traffic. The breakpoint and target readiness are unknown."
     return {"decision": "measure first", "component": None, "label": "deployment capacity", "break_point": None,
-            "context": proposal_context(model, context),
+            "context": context, **proposal_fields(model),
             "conditional": True, "evidence": model.get("workload_evidence", {}), "change": None,
             "cost": {"currency": "USD", "amount": None if "conversation" in model else 0},
             "check_first": check, "next_limit": next_limit("unknown")}
@@ -2068,22 +2093,20 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         change.update(setting="workers", old=component["limit"], new=worker["outcome"]["workers"],
                       path=source.get("cite"))
     card = {"decision": decision, "component": first, "label": label, "break_point": phrase,
-            "context": proposal_context(normal, context), "conditional": guessed, "evidence": source, "change": change,
+            "context": context, **proposal_fields(normal), "conditional": guessed, "evidence": source, "change": change,
             "cost": {"currency": currency, "amount": delta if number(delta) else None},
             "check_first": check, "next_limit": after}
-    if "conversation" in normal and "route_import" in normal:
+    if "route_import" in normal:
         seconds = normal["route_import"]["bucket_seconds"]
         bucket = "busiest-hour mean" if seconds == 3600 else f"busiest {seconds:g} s mean"
         kind = "Hypothetical mix, unchanged holds" if "hypothetical_mix" in normal else "Exported mix"
-        card["context"] += (f" {kind}, {bucket}. {component['hold_ms']:g} ms weighted hold, "
+        card["context"] += (f" {kind}, {bucket}. {component['hold_ms'] * component['per_request']:g} ms weighted hold per request, "
                             f"{row['demand']:g} of {row['limit']:g} slots assuming one pool.")
     if "pool_proposal" in normal:
         proposal = result["pool_proposal"]
         reviewed = comps[proposal["component"]]
         assessment = pool_sizing(reviewed, comps, target=target)
         card["pool_proposal"] = dict(proposal, supported_size=assessment.max_pool_size)
-        if normal.get("proposal_answer"):
-            card["interpretation"] = normal["proposal_answer"]
     if queue:
         card["queue"] = queue
     if "worker_dispatch" in component:
@@ -2313,6 +2336,12 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         rows = {end: target_rows(normal, end) for end in (None, "low", "high")}
     except (ValueError, KeyError, TypeError, AttributeError):
         normal, rows = None, None  # the rejected model is reported by the capacity checks
+    if normal:
+        failures += check_interpretation(normal, cards[0])
+        for i, card in enumerate(cards):
+            expected = proposal_fields(normal) if i == 0 else {}
+            if {k: card[k] for k in ("request", "interpretation", "selection") if k in card} != expected:
+                failures.append(f"{where} card {i + 1} must preserve the selection, proposal and proposal_answer from the draft")
     if normal and not normal["components"] and fresh and fresh[0].get("target"):
         card = unknown_limit_card(normal, fresh[0])
         if document != {"cards": [card]}:
@@ -2349,7 +2378,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} cannot be rendered: {exc}; give that field the type the draft has")
             continue
         before = len(failures)
-        if n == 1 and normal and "conversation" in normal and fresh and judged:
+        if n == 1 and normal and ("conversation" in normal or normal.get("standalone_version") == 2) and fresh and judged:
             expected = card_document(normal, fresh[0], plan=plan)["cards"][0]
             if card.get("context") != expected["context"]:
                 failures.append(f"{at} keep the scoped proposal, measurement and scenario from the draft")
@@ -2362,11 +2391,8 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures += proposal_evidence(repo, out, components[proposal["component"]], components, proposal)
             if decision not in CHANGES and out and (Path(out) / "next.json").exists():
                 failures.append(f"{at} the requested pool increase is not an endorsed step. Omit next.json")
-        elif "pool_proposal" in card or "interpretation" in card:
-            failures.append(f"{at} unexpected pool_proposal or interpretation")
-        elif n == 1 and normal and normal.get("proposal_answer"):
-            if squash(normal["proposal_answer"]) not in squash(card.get("context") or ""):
-                failures.append(f"{at} Why must retain the proposal_answer from the draft in context")
+        elif "pool_proposal" in card:
+            failures.append(f"{at} unexpected pool_proposal")
         words = sum(any(ch.isalnum() or ch == "_" for ch in word) for word in rendered.split())
         if words > MAX_CARD_WORDS:
             failures.append(f"{at} has {words} words; at most {MAX_CARD_WORDS}: cut {words - MAX_CARD_WORDS} from context, change or check_first")
@@ -2910,7 +2936,7 @@ def load(out, name):
     return json.loads(text) if name.endswith(".json") else text
 
 
-def main(argv=None):
+def main(argv=None, *, persist=True):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", required=True)
     ap.add_argument("--out", required=True)
@@ -2972,7 +2998,7 @@ def main(argv=None):
         failures += check_deployment(repo, out, art["deployment.json"], plan, model)
     coverage_failures, computed_coverage = check_coverage(repo, out, art["infra-coverage.json"],
                                                           art["REPORT.md"] or "", light,
-                                                          model if args.mode == "card" and modelled else None)
+                                                          model if args.mode == "card" and modelled else None, persist=persist)
     failures += coverage_failures
     if light and art["plan.json"] is None:
         computed_plan = {"skipped": f"{args.mode} mode"}
@@ -3017,7 +3043,11 @@ def main(argv=None):
                 failures.append(f"decision.md is missing; {MAKE['decision.md']}")
     elif art["decision.md"] is not None and args.mode != "card":
         failures.append(f"decision.json is missing; {MAKE['decision.json']}")
-    if args.mode == "card" and "conversation" in model and not failures:
+    if not persist:
+        for failure in failures:
+            print(f"FAIL {failure}")
+        return int(bool(failures))
+    if args.mode == "card" and not failures:
         computed["fingerprint"] = compare_runs.fingerprint(out)
     return report_failures(out, args.mode, failures, computed)
 

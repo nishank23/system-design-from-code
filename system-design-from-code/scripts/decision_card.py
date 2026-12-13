@@ -352,8 +352,14 @@ def fields(card):
                                                            card.get("component") == card["pool_proposal"]["component"]
                                                            and card["pool_proposal"]["available"] is not None
                                                            and "Database budget" in card["pool_note"])
-        if card.get("interpretation"):
-            result["Agent interpretation"] = text(card["interpretation"], "interpretation")
+    if card.get("selection"):
+        scope = card["selection"]
+        selected = " ".join(code(scope[k]) for k in ("service", "route") if k in scope)
+        result["Scope"] = f"{selected} only. Excludes other traffic. Verify shared headroom."
+    if card.get("request"):
+        result["User proposal"] = code(text(card["request"], "request"))
+    if card.get("interpretation"):
+        result["Agent interpretation (unverified)"] = text(card["interpretation"], "interpretation")
     if card.get("since_last_run"):
         result["Since last run"] = text(card["since_last_run"], "since_last_run")
     return result

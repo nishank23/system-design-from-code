@@ -52,7 +52,7 @@ The supplied 20 requests/s gives a 200 requests/s target and **keep** for the sy
 
 The last command expects at least 24 hours of hourly counts for one labeled workload. Use `--rate` for requests/s. A measured export must be inside the service directory and match HEAD in Git or predate the run outside Git.
 
-Supported deployments use literal Compose settings for Gunicorn, Flask, SQLAlchemy and Postgres, or Terraform for Python Lambda and DynamoDB. Lambda uses `--peak-invocations-per-second`. Threaded hold times and DynamoDB write units need separate measurements. Ambiguous deployments stay pending. [Input and review details](system-design-from-code/references/reporting.md#standalone-source-analysis) · [Install the agent workflow](#install)
+Supported deployments use literal Compose settings for Gunicorn, Flask, SQLAlchemy and Postgres, or Terraform for Python Lambda and DynamoDB. Lambda uses `--peak-invocations-per-second`. Threaded hold times and DynamoDB write units need separate measurements. For several builds or GET handlers, select the exact Compose service and Flask path with `--service api --route '/items/<int:item_id>'` or use `--interactive`. Supply the peak for that route. Shared database clients and complex handlers still need review. [Input and review details](system-design-from-code/references/reporting.md#standalone-source-analysis) · [Install the agent workflow](#install)
 
 ### Optional measurements
 
@@ -67,6 +67,18 @@ python3 -B system-design-from-code/scripts/card_run.py analyze --repo "$sample/s
 Expect a busiest-hour mean of 50 requests/s and a modeled demand of 39.5 connections for 20 slots at 10×. Search accounts for 91% of demand. [Export fields and pool selection](system-design-from-code/references/reporting.md#measured-routes)
 
 For a Python 3.12 sync service with a Compose `cpus` quota, add `--cpu-observation metrics/cpu.json` to the quick start. Capture service CPU seconds and successful requests over the same low-load windows. The CLI shows the sample spread, headroom warning and modeled saturation separately when CPU limits the target. [CPU capture and export format](system-design-from-code/references/reporting.md#measured-service-cpu)
+
+### Compare proposed changes
+
+On the measured example above, compare independent hypotheses against the same checked run. This command reads the card and rechecks its sources without changing the original run.
+
+```sh
+python3 -B system-design-from-code/scripts/compare_options.py --repo "$sample/shop" --run "$sample/shop"/.scale-plan/* --endpoint "GET /catalog/search" --query-hold-ms 30 --cache-hit 0.8 --pool-size 60 --workers 8
+```
+
+At 500 requests/s, a 30 ms mean search checkout would bring demand to 12.5 slots. If 80% of searches skipped checkout, demand would be 10.7. Both are hypothetical. Increasing the pool to 60 leaves demand at 39.5. The export alone cannot tell us whether more workers help. Profile search first. At this mix the mean hold must drop below 35 ms to stay under 70% utilization without resizing.
+
+For your own card, pass one exact run directory. Add `--format json` for the numbers and assumptions. [Options and cost inputs](system-design-from-code/references/reporting.md#compare-proposals)
 
 ## Worked example
 
@@ -180,6 +192,7 @@ Standard-library Python scripts in `system-design-from-code/scripts/` do the mec
 | `fetch_prices.py`, `check_prices.py` | Fetch official prices and confirm each one is on its saved page |
 | `check_artifacts.py` | Confirms quotes match the cited lines and the card matches the numbers |
 | `compare_runs.py` | Explains what changed since the last run |
+| `compare_options.py` | Replays one checked HTTP card and compares independent proposed changes |
 | `render_report.py` | Builds `report.html` |
 
 Recheck a finished card from the skill checkout. Substitute the analyzed repository, the output directory and the run start time from `run.json`. For a full report, use `--mode full`.

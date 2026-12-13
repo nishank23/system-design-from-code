@@ -2010,6 +2010,9 @@ def emit_card(model, result, path):
     side = {name: json.loads((out / name).read_text()) if (out / name).is_file() else None
             for name in ("plan.json", "prices.json")}
     document = check_artifacts.card_document(model, result, out, side["plan.json"], side["prices.json"])
+    failures = check_artifacts.check_interpretation(model, document["cards"][0])
+    if failures:
+        raise ValueError(" ".join(failures))
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 

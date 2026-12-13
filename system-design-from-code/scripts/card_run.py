@@ -62,6 +62,8 @@ def import_observations(repo, out, args):
     if not args.metrics:
         args.workload = None  # A scope label alone is not an export column mapping.
     standalone.validate_traffic_options(args)
+    if args.route is not None and (args.route_peak or args.handler):
+        raise ValueError("--route selects a Compose GET handler. Use --pool for measured routes.")
     if args.trace and not args.route_peak:
         raise ValueError("--trace needs --route-peak and --metrics")
     if args.route_peak and args.cpu_observation:
@@ -79,12 +81,18 @@ def import_observations(repo, out, args):
                      load_unit="rps", load_kind="rate", rate_basis="second"))
         standalone.traffic(args, src, model, out)
     else:
-        model = source_model.infer(src, 1)
+        selection = {"route": args.route} if args.route is not None else {}
+        if any(re.fullmatch(r"(docker-)?compose(\..+)?\.ya?ml", p.name) for p in src.files):
+            selection["service"] = args.service
+        model = source_model.infer(src, 1, selection=selection)
         if model and not src.pending:
             standalone.traffic(args, src, model, out)
             standalone.cpu(src, model, out, args.cpu_observation)
     if not model or src.pending:
-        raise ValueError(" ".join(src.pending) or "Trace the handler and deployment before importing")
+        reason = " ".join(src.pending) or "Trace the handler and deployment before importing"
+        if args.cpu_observation:
+            reason = "Cannot match the CPU service. " + reason
+        raise ValueError(reason)
     model.update(conversation=scope, standalone_version=2)
     previous = compare_runs.resolve_card(out, model, args.previous)
     old = {}
@@ -226,14 +234,19 @@ def analyze(repo, args):
     coverage = check_artifacts.load(out, "infra-coverage.json")
     src = source_model.Sources(repo, out)
     target = int(args.target[:-1])
+    selection = {k: getattr(args, k) for k in ("service", "route") if getattr(args, k) is not None}
     if args.route_peak:
+        if selection:
+            raise ValueError("Use --pool for route exports. --service and --route select source handlers.")
         if args.cpu_observation:
             raise ValueError("CPU scope requires a Compose service. Import route data separately.")
         model = standalone.routes(args, src, target, out)
     else:
         if args.pool:
             raise ValueError("--pool requires --route-peak")
-        model = source_model.infer(src, target)
+        model = source_model.infer(src, target, selection=selection, choose=standalone.ask if args.interactive else None)
+        for key, value in src.selection.items():
+            setattr(args, key, value)
     src.record(coverage)
     standalone.write(out / "infra-coverage.json", coverage)
     print("Automated source inspection. Conclusions apply only to this workload.")
@@ -293,7 +306,8 @@ def main(argv=None):
     parser.add_argument("action", nargs="?", choices=("start", "traffic", "draft", "finish", "analyze"))
     standalone.options(parser)
     group = parser.add_argument_group("traffic: optional scoped observation import")
-    group.add_argument("--service")
+    parser.add_argument("--service", help="Compose build name for analyze or service label for traffic")
+    parser.add_argument("--route", help="literal Compose GET path, e.g. /items/<int:item_id>")
     group.add_argument("--environment")
     group.add_argument("--previous", type=Path, help="select a checked sibling with the same scope")
     group.add_argument("--proposal", help="the change the user asked about")
@@ -305,8 +319,9 @@ def main(argv=None):
     parser.add_argument("--out", type=Path)
     parser.add_argument("--demo", action="store_true", help="run the docker_postgres test project end to end")
     args = parser.parse_args(argv)
-    scoped = any(value is not None for value in (args.service, args.environment, args.previous, args.proposal,
-                                                args.proposal_answer, args.handler, args.mix, args.trace))
+    selectors = args.service is not None or args.route is not None
+    scoped = (selectors and args.action != "analyze") or any(value is not None for value in (
+        args.environment, args.previous, args.proposal, args.proposal_answer, args.handler, args.mix, args.trace))
     if scoped and args.action != "traffic":
         parser.error("Use scoped observation flags with traffic")
     if args.demo:

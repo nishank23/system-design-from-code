@@ -771,7 +771,8 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
             if action == "start":
                 self.read_infra(repo, out)
         card = json.loads(stdout)["cards"][0]
-        self.assertIn(answer, card["context"])
+        self.assertNotIn(answer, card["context"])
+        self.assertEqual(answer, card["interpretation"])
         card["context"] += " Assumes a steady workload."
         self.assertIsNone(card["check_first"]["threshold"])
         self.assertIn(decision_card.THRESHOLD_HINT, stderr)
@@ -787,7 +788,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
         status, stdout, stderr = run("finish")
         self.assertEqual(status, 0, stdout + stderr)
         self.assertIn(answer, (out / "decision.md").read_text())
-        card["context"] = card["context"].replace(answer, "")
+        del card["interpretation"]
         write_card(out, card)
         status, stdout, _ = run("finish")
         self.assertEqual(status, 1)

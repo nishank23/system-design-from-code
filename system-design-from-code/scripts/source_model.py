@@ -31,6 +31,7 @@ class Sources:
         self.pending = []
         self.notes = []
         self.workload = None
+        self.selection = {}
         self.candidates = {(c["path"], c["line"], c["setting"]): c
                            for c in scan_repo.scan(repo, out)["candidates"]}
 
@@ -173,14 +174,58 @@ def single_lookup(fn, block, connection):
                                        if isinstance(c, ast.Call)) == ["dict", "jsonify"]
 
 
-def flask_query(src, root, path, app):
+def select(src, key, choices, requested, choose, description):
+    """Only literal identifiers from this source are valid selectors."""
+    value = requested.get(key)
+    if len(choices) == 1 and value is None:
+        return next(iter(choices))
+    menu = ", ".join(sorted(choices)) or "(none)"
+    if value is None and choices and choose:
+        value = choose(f"Which --{key} for {description}? {menu}")
+    if value not in choices:
+        raise Unsupported(f"Select one {description} with --{key}. Choices: {menu}.")
+    src.selection[key] = value
+    return value
+
+
+def literal_response(fn):
+    """A plain, argument-free response has no handler checkout."""
+    return (len(fn.decorator_list) == 1 and len(fn.body) == 1 and isinstance(fn.body[0], ast.Return)
+            and isinstance(fn.body[0].value, ast.Constant) and isinstance(fn.body[0].value.value, str)
+            and not fn.args.defaults and not fn.args.kwonlyargs and not fn.returns and not fn.args.args
+            and not fn.args.posonlyargs and not fn.args.vararg and not fn.args.kwarg)
+
+
+def flask_query(src, root, path, app, requested, choose):
     tree = src.python(path)
     if not imported(tree, "flask", "Flask") or not imported(tree, "sqlalchemy", "text") or not any(
             ast.unparse(node) == f"{app} = Flask(__name__)" for node in tree.body):
         raise Unsupported(f"Identify a Flask application in {path}.")
-    fn = one((f for f in tree.body if isinstance(f, ast.FunctionDef) and any(
-        isinstance(d, ast.Call) and ast.unparse(d.func) == f"{app}.get" for d in f.decorator_list)),
-        f"Flask GET handler in {path}")
+    handlers = {}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for dec in node.decorator_list:
+            if not isinstance(dec, ast.Call) or ast.unparse(dec.func) != f"{app}.get":
+                continue
+            if (len(node.decorator_list) != 1 or len(dec.args) != 1 or dec.keywords
+                    or not isinstance(dec.args[0], ast.Constant) or not isinstance(dec.args[0].value, str)
+                    or not dec.args[0].value.startswith("/") or dec.args[0].value in handlers
+                    or node.name in {h.name for h in handlers.values()}):
+                raise Unsupported(f"Resolve duplicate or dynamic Flask routes in {path}:{node.lineno}.")
+            handlers[dec.args[0].value] = node
+    route = select(src, "route", handlers, requested, choose, f"Flask GET handler in {path}")
+    fn = handlers[route]
+    for other, peer in handlers.items():
+        if peer is fn:
+            continue
+        # Even an endpoint called /health can use the same engine. Only a
+        # literal response can be excluded from the checkout demand here.
+        if not literal_response(peer):
+            raise Unsupported(f"Trace other callers at GET {other} in {path}. Supply --metrics and --route-peak "
+                              "for the shared mix, or review the service with an agent.")
+        src.notes.append(f"Excluded GET {other} at {path}:{peer.lineno} from the selected route. "
+                         "Check its worker load separately.")
     receipt = src.cite(path, fn.decorator_list[0].lineno)
     src.workload = receipt
     imp = one((i for i in tree.body if isinstance(i, ast.ImportFrom) and i.module and
@@ -204,7 +249,7 @@ def flask_query(src, root, path, app):
     if len(settings) != len(call.keywords) or set(settings) - {"pool_size", "max_overflow"}:
         raise Unsupported(f"Review SQLAlchemy pool overrides in {db}.")
     if not single_lookup(fn, block, item.optional_vars.id) or \
-            len([i for i in tree.body if not isinstance(i, (ast.ImportFrom, ast.Import))]) != 2 or \
+            len([i for i in tree.body if not isinstance(i, (ast.ImportFrom, ast.Import))]) != 1 + len(handlers) or \
             len([i for i in engine.body if not isinstance(i, (ast.ImportFrom, ast.Import))]) != 1:
         raise Unsupported(f"Measure the actual queries, other callers and mean holds in {path} and {db}.")
     evidence = [src.cite(path, imp.lineno), receipt, src.cite(path, block.lineno),
@@ -212,9 +257,11 @@ def flask_query(src, root, path, app):
     return db, settings, evidence
 
 
-def postgres(src, compose):
+def postgres(src, compose, requested, choose):
     services = compose_services(src, compose)
-    name, web = one(((k, s) for k, s in services.items() if "build" in s), f"built service in {compose}")
+    choices = {k: s for k, s in services.items() if "build" in s}
+    name = select(src, "service", choices, requested, choose, f"built service in {compose}")
+    web = choices[name]
     context = web["build"][0]
     if not re.fullmatch(r"[\w./-]+", context) or ".." in Path(context).parts or Path(context).is_absolute():
         raise Unsupported(f"Identify the build context in {compose}.")
@@ -222,7 +269,7 @@ def postgres(src, compose):
     docker = root / "Dockerfile"
     (module, app), options, cmd, runtime, copy = launch(src, docker)
     handler = root / Path(*module.split(".")).with_suffix(".py")
-    db, settings, evidence = flask_query(src, root, handler, app)
+    db, settings, evidence = flask_query(src, root, handler, app, requested, choose)
     url, url_line = web.get("environment.DATABASE_URL", ("", 0))
     parsed = urlsplit(url)
     host = parsed.hostname
@@ -236,7 +283,7 @@ def postgres(src, compose):
                        "deploy", "deploy.replicas", "scale", "cpus", "mem_limit"):
             src.unresolved(f"Resolve {key} at {compose}:{web[key][1]} before using the Docker CMD.")
     for p in sorted(src.files):
-        if p.name == "gunicorn.conf.py" or (p.suffix == ".py" and p not in (db, handler)
+        if (p.name == "gunicorn.conf.py" and root in p.parents) or (p.suffix == ".py" and p not in (db, handler)
                                             and root in p.parents and any(l.strip() for l in src.read(p))):
             src.unresolved(f"Review {p} for launch overrides or additional callers of {db}.")
     if src.pending:
@@ -282,7 +329,9 @@ def postgres(src, compose):
     elif command:
         raise Unsupported(f"Resolve Postgres command overrides at {compose}:{pg_line}.")
     shared = [k for k, s in services.items() if k not in (name, host) and
-              any(f"@{host}" in v or f"//{host}" in v or v == host for v, _ in s.values())]
+              (any(f"@{host}" in v.lower() or f"//{host}" in v.lower() or v.lower() == host for v, _ in s.values())
+               or "env_file" in s or any("$" in v for v, _ in s.values())
+               or ("build" in s and Path(s["build"][0]) == Path(context) and "environment.DATABASE_URL" not in s))]
     if shared or set(server) - {"_line", "command", "image", "environment", "volumes", "ports", "cpus", "mem_limit",
                                 "environment.POSTGRES_USER", "environment.POSTGRES_PASSWORD", "environment.POSTGRES_DB"}:
         src.unresolved(f"Resolve other clients {shared} or Postgres overrides in {compose}. Measure overlapping sessions.")
@@ -447,14 +496,18 @@ def serverless(src, paths):
     return rows
 
 
-def infer(src, target, *, worker_checks=True):
+def infer(src, target, *, worker_checks=True, selection=None, choose=None):
     compose = sorted(p for p in src.files if re.fullmatch(r"(docker-)?compose(\..+)?\.ya?ml", p.name))
     terraform = sorted(p for p in src.files if p.suffix == ".tf")
     try:
         if compose and terraform or len(compose) > 1:
             raise Unsupported("Resolve competing deployments or overrides in " + ", ".join(map(str, compose + terraform)))
         if compose:
-            rows = postgres(src, compose[0])
+            rows = postgres(src, compose[0], selection or {}, choose)
+            if src.selection:
+                src.notes.append("Selected workload only. Verify the peak and other callers before sizing the service.")
+        elif selection:
+            raise Unsupported("--service and --route require a Compose deployment.")
         elif terraform:
             rows = serverless(src, terraform)
         else:
@@ -474,7 +527,8 @@ def infer(src, target, *, worker_checks=True):
         worker["worker_dispatch"] = None
         worker["evidence"] = [e for e in worker["evidence"] if "pool_size" not in e["quote"]]
         worker["limit_source"] = "Configured in " + worker["evidence"][0]["cite"]
-    return {"name": src.workload["cite"], "standalone": True, "target": f"{target}x", "scenarios": [target],
+    return {**({"selection": src.selection} if src.selection else {}),
+            "name": src.workload["cite"], "standalone": True, "target": f"{target}x", "scenarios": [target],
             "baseline": {"status": "unknown", "load": None, "load_unit": unit, "load_kind": "rate",
                          "rate_basis": "second"}, "workload_evidence": src.workload,
             "components": [r for r in rows if "hold_ms" in r or "cpu_ms" in r],
@@ -503,17 +557,24 @@ def check_source(repo, out, model):
     if "cpu_observation" in model and (not guided or not model.get("standalone") or "route_import" in model):
         return ["CPU observation replay requires a standalone service model with a configured quota"]
     if "route_import" in model:
+        if "selection" in model:
+            return ["Measured routes require --pool instead of a source selection"]
         import observations
         return observations.replay_routes(src, model)
     # Runs saved before guided analysis used the full engine quote on workers.
-    expected = infer(src, 1, worker_checks=guided)
+    selection = model.get("selection", {})
+    if (not isinstance(selection, dict) or set(selection) - {"service", "route"}
+            or any(not isinstance(v, str) or not v.strip() for v in selection.values())
+            or "selection" in model and (not selection or not guided)):
+        return ["Invalid standalone service or route selection"]
+    expected = infer(src, 1, worker_checks=guided, selection=selection)
     if src.pending or not expected:
         return [f"Standalone source review pending. {message}" for message in src.pending]
     failures = []
     if "cpu_observation" in model and (model.get("name") != expected["name"] or not expected["components"]):
         failures.append("CPU observation must match the current handler and configured service")
-    for key in ("workload_evidence", "unmodeled_limits"):
-        if model.get(key) != expected[key]:
+    for key in ("workload_evidence", "unmodeled_limits", "selection"):
+        if model.get(key) != expected.get(key):
             failures.append(f"model.json {key} differs from the current standalone source analysis")
     fields = ("name", "type", "limit", "limit_factors", "checkout_pool", "caller_bound", "evidence")
     if guided and expected["components"]:

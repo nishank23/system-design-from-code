@@ -112,7 +112,7 @@ def traced_routes(src, trace):
     return groups
 
 
-def pool_routes(src):
+def pool_routes(src, entries):
     """Index direct Flask handlers by their imported SQLAlchemy engine."""
     groups = {}
     for path in sorted(src.files):
@@ -125,6 +125,7 @@ def pool_routes(src):
                 and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                 and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "Flask"}
         imports = engine_imports(src, path, tree)
+        literal, pools = {}, {}
         for fn in tree.body:
             if not isinstance(fn, ast.FunctionDef):
                 continue
@@ -135,12 +136,25 @@ def pool_routes(src):
                         isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str)):
                     continue
                 label = route_key(d.func.attr.upper() + " " + d.args[0].value)
+                owner = ast.unparse(d.func.value)
+                if source_model.literal_response(fn) and d.func.attr == "get" and len(d.args) == 1 and not d.keywords:
+                    if label in entries:
+                        if label in literal.setdefault(owner, {}):
+                            raise ValueError(f"Duplicate route {label}")
+                        literal[owner][label] = [src.cite(path, d.lineno), src.cite(path, fn.body[0].lineno)]
+                    continue
                 (db, engine, line), checkout, queries = route_checkout(fn, imports, f"{path}:{d.lineno} for {label}")
                 key = f"{db}:{engine}"
+                pools.setdefault(owner, set()).add(key)
                 routes = groups.setdefault(key, {})
                 if label in routes:
                     raise ValueError(f"Duplicate route {label} for {key}")
                 routes[label] = [src.cite(path, i) for i in (line, d.lineno, checkout, *queries)]
+        for owner, labels in literal.items():
+            for key in pools.get(owner, set()):
+                if labels.keys() & groups[key].keys():
+                    raise ValueError(f"Duplicate routes for {key}")
+                groups[key].update(labels)
     return groups
 
 
@@ -178,7 +192,7 @@ def route_model(src, target, spec, choose=None):
         raise ValueError(f"Incomplete or inconsistent route mix: {total:g} of {peak:g} requests/s. "
                          f"{abs(peak-total):g} requests/s {'missing' if peak > total else 'excess'}. "
                          "Export every route for the same bucket. Shares were not normalized.")
-    groups = traced_routes(src, spec["trace"]) if "trace" in spec else pool_routes(src)
+    groups = traced_routes(src, spec["trace"]) if "trace" in spec else pool_routes(src, entries)
     choices = [key for key, handlers in groups.items() if set(handlers) == set(entries)]
     pool = spec.get("pool")
     if not choices:
@@ -215,11 +229,15 @@ def route_model(src, target, spec, choose=None):
     endpoints, locations = [], {}
     for key, (name, rate, hold) in sorted(entries.items()):
         receipts = groups[pool][key]
-        locations[name] = receipts[3]["cite"]
+        # A literal handler has only its registration and return statement.
+        literal = len(receipts) == 2
+        if literal and hold != 0:
+            raise ValueError(f"{name} returns a literal. Verify the nonzero checkout hold or trace middleware.")
+        locations[name] = receipts[1 if literal else 3]["cite"]
         evidence.extend(e for e in receipts if e not in evidence)
         if rate:
             endpoints.append({"name": name, "share": rate / peak,
-                              "components": {POOL: {"per_request": 1, "hold_ms": hold}}})
+                              "components": {POOL: {"per_request": 0 if literal else 1, "hold_ms": hold}}})
     if not any(e["components"][POOL]["hold_ms"] for e in endpoints):
         raise ValueError("No positive observed connection demand. Measure mean holds for the active routes.")
     src.reviewed.add(db)

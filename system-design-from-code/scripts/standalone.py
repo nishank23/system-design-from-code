@@ -56,7 +56,7 @@ def directory(repo, explicit):
 def rerun(args, repo):
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("card_run.py").resolve()),
            "analyze", "--repo", str(repo), "--target", args.target, "--interactive"]
-    for key in ("peak_rps", "peak_invocations_per_second", "metrics", "timestamp", "bucket_seconds",
+    for key in ("service", "route", "peak_rps", "peak_invocations_per_second", "metrics", "timestamp", "bucket_seconds",
                 "count", "rate", "workload", "worker_sample", "route_peak", "pool", "cpu_observation"):
         value = getattr(args, key)
         if value is not None:
@@ -318,12 +318,10 @@ def complete(out, model):
         capacity_calc.validate_model(model)
         bucket = "busiest-hour mean" if info["bucket_seconds"] == 3600 else f"busiest {info['bucket_seconds']:g} s mean"
         row = result["target"]["components"][0]
-        print(f"{bucket} {model['baseline']['load']:g} requests/s. Weighted hold {component['hold_ms']:g} ms. "
+        print(f"{bucket} {model['baseline']['load']:g} requests/s. Weighted hold {component['hold_ms'] * component['per_request']:g} ms/request. "
               f"Target {row['demand']:g} of {component['limit']} slots.")
         for endpoint in row["endpoint_work"]:
             print(f"{endpoint['endpoint']}  {endpoint['share']:.2%} of requests, {endpoint['duration_ms']:g} ms mean hold")
-        if "conversation" not in model:
-            card["context"] += f" The peak is the {bucket}. Demand reaches {row['demand']:g} slots."
     if not check["what"]:
         row = next(r for r in result["target"]["components"] if r["name"] == component["name"])
         worker = row.get("worker_check")
