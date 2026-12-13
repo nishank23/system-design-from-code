@@ -1,4 +1,36 @@
-# What breaks first at 10× traffic?
+# Four sync Gunicorn workers, `pool_size=10`. Can this route use 4 or 40 connections at once?
+
+One replica. Gunicorn runs with `--workers 4`. Each worker has its own pool with `max_overflow=0`. Each request takes one checkout at `with engine.connect() as conn:`. No other callers share the pool.
+
+**Four.** Each worker handles one request at a time. Raising the pool from 10 to 25 takes the configured maximum from 40 to 100. The route still has four callers.
+
+**Would you try 25 with 50 threads per worker?** A local sample found 10 slots occupied and 40 callers waiting in one worker. At an assumed 40 ms per checkout, the target needs 80 slots. The threaded database budget allows 240. Now a trial of 100 slots makes sense.
+
+System Design from Code is a coding-agent skill. **[Try your own proposed change](#install)** in your service repo.
+
+> Use system-design-from-code. Should we raise our checkout pool from 10 to 25 at 10× traffic? Trace the callers, give me a checked card and tell me what would change your answer.
+
+The built-in demo uses **100×** (20 → 2,000 requests/s). Run from the checkout root with Python 3.9+ alone.
+
+```sh
+python3 -B system-design-from-code/scripts/card_run.py --demo
+```
+
+Look for **measure first**, then **change a setting**, each with `checks: pass (0 failures)`.
+
+[Both cards](#worked-example) · [Offline quick start and supported stacks](#quick-start-without-an-agent) · [Measurements](#optional-measurements) · [Limits](#limits) · [Evidence](#evidence-so-far)
+
+## Ask your coding agent
+
+If traffic is unknown, start with the decision you need.
+
+> Would more background workers keep receipt emails on time at 10×? I don't know our peak. What can you tell from the deployment and what should I measure?
+
+Then follow up with a measurement.
+
+> Our busiest five minutes yesterday had 9,000 successful checkouts and 1,800 receipt jobs enqueued across all replicas. Does that change your recommendation?
+
+The agent traces the running configuration and workload, then uses Python to compute limits and check a short decision card. Ask for a full report when you need an ordered plan and prices. [Run offline without an agent](#quick-start-without-an-agent)
 
 ## Quick start without an agent
 
@@ -54,10 +86,6 @@ python3 system-design-from-code/scripts/card_run.py --demo
 ```
 
 Both cards should end with `checks: pass (0 failures)`. The demo needs neither an agent nor a database.
-
-**Run with an agent.** [Install the skill](#install), open your signed-in coding agent in the repository you want to analyze, and ask:
-
-> Use system-design-from-code. What breaks first at 10× our peak traffic? Give me one checked card under 150 words, including the generated text. Name the measurement that would change the decision. Save the card under .scale-plan/ and leave the application code alone.
 
 ![Terminal demo showing the synchronous decision and the threaded comparison](docs/demo.gif)
 

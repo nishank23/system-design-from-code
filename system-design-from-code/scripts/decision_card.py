@@ -13,6 +13,23 @@ INPUT_NAMES = {"hold_ms": "mean hold time", "cpu_ms": "CPU seconds per request",
                "background_vcpu": "the background CPU draw", "per_request": "uses per request",
                "per_request_mb": "memory per request", "hit_ratio": "the cache hit ratio"}
 
+THRESHOLD_HINT = ('Set check_first.threshold to a JSON object such as '
+                  '{"operator":"at least","value":50,"unit":"jobs/s"}. '
+                  'Derive the comparison, number and unit from this workload.')
+
+
+def valid_threshold(value):
+    if not isinstance(value, dict):
+        return False
+    number = value.get("value")
+    return (value.get("operator") in ("above", "below", "at least", "at most", ">", ">=", "<", "<=", "=")
+            and type(number) in (int, float) and math.isfinite(number) and isinstance(value.get("unit"), str))
+
+
+def requires_threshold(check, conditional):
+    outcome = check.get("outcome")
+    return not conditional and not (isinstance(outcome, dict) and outcome.get("action") == "measure first")
+
 
 def obj(value, name):
     if not isinstance(value, dict):
@@ -136,12 +153,20 @@ def why(card):
     if pool_note and card.get("decision") != "measure first":
         opening += " " + pool_note
     work = format_work(card["work"]) if card.get("work") else ""
-    return " ".join(part for part in (opening, source, work) if part)
+    queue = card.get("queue")
+    balance = ""
+    if queue:
+        growth = f"Backlog grows by {queue['growth']:g} jobs/s." if queue["growth"] else "No backlog growth."
+        balance = (f"Total {queue['arrivals']:g} jobs/s against {queue['service']:g} jobs/s capacity. "
+                   f"{growth} Saturation at {queue['saturation_ms']:g} ms/job.")
+    return " ".join(part for part in (opening, source, work, balance) if part)
 
 
 def format_change(card):
     value = card.get("change")
     if value is None:
+        if obj(card.get("check_first", {}), "check_first").get("input") in ("residual_job_ms", "residual_utilization"):
+            return "bottleneck identified, remedy unresolved"
         return "none"
     change = obj(value, "change")
     if card.get("decision") == "change a setting":
@@ -154,6 +179,11 @@ def format_change(card):
         if not path or not description:
             endpoint = text(change.get("endpoint"), "change.endpoint") or "the top driver"
             return f"<fill: `path:line` of the code behind {endpoint} and what the change does to its demand>"
+        comparison = change.get("comparison")
+        if comparison:
+            unit = "ms/job" if card.get("queue") else "ms/use"
+            description += (f". Comparison at {code(comparison['cite'])} showed "
+                            f"{comparison['before_ms']:g} → {comparison['after_ms']:g} {unit}.")
         return f"{code(path)} {description}"
     return description or "<fill: the exact resource to add: type, size, count>"
 
@@ -206,19 +236,18 @@ def format_check(check, conditional):
     threshold = check.get("threshold")
     when = ""
     if threshold is not None:
-        threshold = obj(threshold, "check_first.threshold")
-        if threshold.get("value") is not None:
-            value = numeric(threshold["value"], "check_first.threshold.value")
-            unit = text(threshold.get("unit"), "check_first.threshold.unit")
-            if structured:
-                point = f"{str(value).removesuffix('.0')} {unit}".strip()
-            else:
-                point = fmt_users(value) if unit == "active users" else fmt_point(value, unit).strip()
-            operator = text(threshold.get("operator"), "check_first.threshold.operator")
-            when = f"{operator} {point}".strip()
+        if not valid_threshold(threshold):
+            raise ValueError(THRESHOLD_HINT)
+        value = threshold["value"]
+        unit = text(threshold["unit"], "check_first.threshold.unit")
+        if structured:
+            point = f"{str(value).removesuffix('.0')} {unit}".strip()
+        else:
+            point = fmt_users(value) if unit == "active users" else fmt_point(value, unit).strip()
+        operator = threshold["operator"]
+        when = f"{operator} {point}".strip()
 
-    requires_threshold = not conditional and not (structured and outcome.get("action") == "measure first")
-    if not (what and source and window) or requires_threshold and not when:
+    if not (what and source and window) or requires_threshold(check, conditional) and not when:
         if environment_text:
             hint = environment_text + (f", a limit under {value:g} fails at the target" if when else "")
         elif check.get("input") == "cpu_ms":
@@ -278,12 +307,53 @@ def format_next(value, card=None):
     return after + (", not enough for the target" if item.get("shortfall") else "")
 
 
+def format_proposal(p, has_pool_note):
+    total, proposed, bound = p["current_total"], p["proposed_total"], p["caller_bound"]
+    extra = f" plus {p['overflow']} overflow each" if p["overflow"] else ""
+    parts = [f"{p['pools']} pools, size {p['current_size']} → {p['requested_size']}{extra}. "
+             f"Configured maxima {total} → {proposed}."]
+    if has_pool_note:
+        # Why already gives the caller arithmetic and the target overlap check.
+        if p["supported_size"] and p["requested_size"] <= p["supported_size"]:
+            parts.append("Fits the caller and database bounds. Confirm waits.")
+        else:
+            parts.append("Hold off pending the check above.")
+        return " ".join(parts)
+    if bound is not None:
+        parts.append(f"At most {bound} concurrent checkouts ({code(p['caller'])}).")
+    else:
+        parts.append("Caller bound unknown.")
+    if p["database_limit"] is None:
+        parts.append("Database budget unknown.")
+    elif p["reserved"] is None:
+        parts.append(f"Database maximum {p['database_limit']} before reservations.")
+    else:
+        parts.append(f"Database maximum {p['database_limit']}, {p['reserved']} reserved, "
+                     f"{p['available']} left after known demand.")
+        if p["uncertain_clients"]:
+            parts.append(f"Overlap unknown for {', '.join(p['uncertain_clients'])}.")
+    if bound is not None and bound <= total:
+        parts.append("No benefit for these callers. Revisit with more callers, checkout waits and database headroom.")
+    elif p["supported_size"] and p["requested_size"] <= p["supported_size"]:
+        parts.append("Fits the bounds. Confirm per-worker checkout waits.")
+    else:
+        parts.append("Hold off. Verify checkout waits and available sessions at peak.")
+    return " ".join(parts)
+
+
 def fields(card):
     """Ordered display fields for Markdown and HTML views."""
     obj(card, "card")
     result = {"Why": why(card), "Change": format_change(card), "Cost": format_cost(card.get("cost", {})),
               "Check first": format_check(card.get("check_first", {}), card.get("conditional", False)),
               "Next limit after this": format_next(card.get("next_limit", {}), card)}
+    if card.get("pool_proposal"):
+        result["Requested pool increase"] = format_proposal(card["pool_proposal"], card.get("pool_note") and
+                                                           card.get("component") == card["pool_proposal"]["component"]
+                                                           and card["pool_proposal"]["available"] is not None
+                                                           and "Database budget" in card["pool_note"])
+        if card.get("interpretation"):
+            result["Agent interpretation"] = text(card["interpretation"], "interpretation")
     if card.get("since_last_run"):
         result["Since last run"] = text(card["since_last_run"], "since_last_run")
     return result

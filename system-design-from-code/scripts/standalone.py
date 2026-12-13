@@ -147,6 +147,8 @@ def routes(args, src, target, out):
     spec = dict(metrics=str(evidence_path(src, args.metrics)), routes=str(evidence_path(src, args.route_peak)),
                 timestamp=args.timestamp or "ts", bucket_seconds=args.bucket_seconds, workload=args.workload,
                 count=args.count if args.rate else args.count or "requests", rate=args.rate, pool=args.pool)
+    if getattr(args, "trace", None):
+        spec["trace"] = json.loads(args.trace, object_pairs_hook=observations.unique)
     try:
         model, data = observations.route_model(src, target, spec, ask if args.interactive else None)
     except observations.PoolSelectionRequired as exc:
@@ -320,19 +322,8 @@ def complete(out, model):
               f"Target {row['demand']:g} of {component['limit']} slots.")
         for endpoint in row["endpoint_work"]:
             print(f"{endpoint['endpoint']}  {endpoint['share']:.2%} of requests, {endpoint['duration_ms']:g} ms mean hold")
-        card["context"] += f" The peak is the {bucket}. Demand reaches {row['demand']:g} slots."
-        if card["decision"] == "change the code":
-            endpoint = card["change"]["endpoint"]
-            card["change"].update(path=info["locations"][endpoint],
-                                  description="Trial a shorter checkout around the dominant query and replay the route mix")
-            card["cost"]["amount"] = None
-            card["next_limit"] = check_artifacts.next_limit("unknown")
-            check.update(what="mean connection hold across the mix", source=info["routes"],
-                         window="the same peak bucket", threshold={"operator": "at least", "unit": "ms",
-                         "value": component["limit"] * 1000 / result["target"]["load"]},
-                         outcome="the pool still saturates at target")
-            write(out / "decision.json", doc)
-            return
+        if "conversation" not in model:
+            card["context"] += f" The peak is the {bucket}. Demand reaches {row['demand']:g} slots."
     if not check["what"]:
         row = next(r for r in result["target"]["components"] if r["name"] == component["name"])
         worker = row.get("worker_check")

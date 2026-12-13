@@ -1,9 +1,12 @@
 """Runner, scoring and report regressions with a fake executor. No model calls."""
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -522,29 +525,44 @@ class InstallTests(unittest.TestCase):
 
 # ---------------------------------------------------------------- harness relocation
 
-HARNESS_TERMS = __import__("re").compile(
-    r"\b(eval|campaign|trial|manifest|expected|runner|capture|score|codex|antigravity|opencode)", 2)
+# Match evaluator artifacts and instructions, not incidental words in product prose.
+HARNESS_TERMS = re.compile(
+    r"\b(?:scale_agents|run_agents|run_antigravity_holdout|sdfc-trials|system-design-from-code-workspace)\b"
+    r"|\b(?:evals?|holdout|campaigns?|trials?)[/\\]"
+    r"|\b(?:answer(?:s|[-_ ]key)?|expected|reference-model|campaign|rubric|scores?)\.json\b"
+    r"|\b(?:answer[-_ ]key|scoring rubric|hidden tests?|benchmark answers?|grader instructions?)\b"
+    r"|\b(?:from|import)\s+\.*(?:scoring|evaluator|run_agents|evals?|holdout)\b"
+    r"|\b(?:card_score|paired_outcome|_first_failure_check|_baseline_check)\s*\("
+    r"|\b(?:benchmark|holdout|evaluator|grader)[-_ ](?:rubric|key|instructions?|expected answer)\b"
+    r"|\b(?:benchmark|grader|evaluator|holdout)\b[^\n]{0,80}\b(?:expects?|rewards?|requires?|awards?|always|must)\b"
+    r"""|["'](?:deterministic|judgment|measure_first_justified|target_feasibility|coverage_must_not_be)["']\s*:""",
+    re.I)
 
 
-# Justified hits: Google's own name for its Workspace trial accounts in the limits table.
-ALLOWED_TERM_TEXT = ("trial accounts",)
+def function_bodies(source):
+    """Recognize copied scoring functions even under a different filename or function name."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    return {ast.dump(ast.Module(body=node.body, type_ignores=[]))
+            for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and len(node.body) >= 3}
+
+
+SCORING_BODIES = function_bodies(inspect.getsource(scoring))
 
 
 def harness_term_hits(root: Path) -> dict:
     hits = {}
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+    for path in runner.skill_files(root):
         rel = path.relative_to(root).as_posix()
-        found = sorted({m.group(1).lower() for m in HARNESS_TERMS.finditer(rel)}
-                       | {m.group(1).lower() for m in HARNESS_TERMS.finditer(_without_allowed(path.read_text(errors="replace")))})
+        source = path.read_text(errors="replace")
+        found = {m.group().lower() for m in HARNESS_TERMS.finditer(rel + "\n" + source)}
+        if path.suffix == ".py" and SCORING_BODIES.intersection(function_bodies(source)):
+            found.add("copied scoring function")
         if found:
-            hits[rel] = found
+            hits[rel] = sorted(found)
     return hits
-
-
-def _without_allowed(text: str) -> str:
-    for allowed in ALLOWED_TERM_TEXT:
-        text = text.replace(allowed, "")
-    return text
 
 
 class RelocationTests(unittest.TestCase):
@@ -584,14 +602,30 @@ class RelocationTests(unittest.TestCase):
         runner.copy_skill(dest / "pkg")
         self.assertEqual(harness_term_hits(dest / "pkg"), {})
 
-    def test_harness_terms_only_in_files_pending_cleanup(self):
-        """Scripts and file names in the package are already clean; only prose files remain."""
-        dest = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, dest, True)
-        runner.copy_skill(dest / "pkg")
-        offenders = [p for p in harness_term_hits(dest / "pkg")
-                     if not (p == "SKILL.md" or (p.startswith("references/") and p.endswith(".md")))]
-        self.assertEqual(offenders, [])
+    def test_package_leakage_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            runner.copy_skill(pkg)
+            controls = {
+                "data/answer.json": "{}",
+                "data/notes.json": (ROOT / "evals/holdout/workload-mix/answer.json").read_text(),
+                "scripts/helper.py": "from scale_agents import scoring",
+                "scripts/grading.py": "import scoring as local",
+                "scripts/check.py": inspect.getsource(scoring.score).replace("def score(", "def check("),
+                "scripts/partial.py": "result = card_score(task, plan_dir)",
+                "references/path.md": "Read ../campaigns/example/manifest.json",
+                "references/hint.md": "The hidden benchmark expects a specific recommendation.",
+                "SKILL.md": "Use the answer key before drafting.",
+            }
+            for name, body in controls.items():
+                path = pkg / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+            (pkg / "scripts/expected.py").write_text("expected = capture(trial)\n")
+            (pkg / "references/trial.md").write_text("Capture the expected wait during a trial.")
+            hits = harness_term_hits(pkg)
+            self.assertEqual(set(hits), set(controls))
+            self.assertIn("copied scoring function", hits["scripts/check.py"])
 
 
 # ---------------------------------------------------------------- output contract

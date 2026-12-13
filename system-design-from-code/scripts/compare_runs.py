@@ -27,6 +27,7 @@ component got worse at the agreed target, 1 a component got worse there (a capac
 unreadable input, 3 incomparable. Standard library only.
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -44,10 +45,96 @@ COST_LINE = re.compile(r"^\W*Cost\W*:\W*(.+?)\s*$", re.I | re.M)
 MAX_NAMED = 3  # source lines named in the "Since last run" line
 
 
-def previous_run(run):
+def fingerprint(run):
+    """Bind a successful card to the files that were checked, without touching prior runs."""
+    digest = hashlib.sha256()
+    for name in ("model.json", "capacity.json", "decision.json", "decision.md", "next.json", "plan.json"):
+        path = Path(run) / name
+        if path.is_file():
+            digest.update(name.encode() + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def checked(run):
+    art = read_run(run)
+    checks = art["checks.json"] or {}
+    if (checks.get("status") != "pass" or checks.get("mode") != "card" or checks.get("failures") != []
+            or checks.get("computed", {}).get("fingerprint") != fingerprint(run)):
+        raise ValueError(f"{run} is not an intact checked card. Recheck the original evidence.")
+    return art["model.json"]
+
+
+def scope(model):
+    info = model["conversation"]
+    base = model["baseline"]
+    result = {k: info[k] for k in ("workload", "service", "environment")}
+    if any(not isinstance(v, str) or not v.strip() for v in result.values()):
+        raise ValueError("Identify workload, service and environment")
+    result.update(load_unit=base["load_unit"], load_kind=base.get("load_kind", "rate"),
+                  rate_basis=base.get("rate_basis", "second"))
+    return result
+
+
+def bucket(model):
+    return model["baseline"].get("observation", {}).get("bucket_seconds")
+
+
+def resolve_card(run, model, selected=None):
+    """Find a checked sibling in the same scope once. Save its identity for deterministic replay."""
+    parent = run.parent
+    if selected and (selected.resolve().parent != parent or selected.resolve() == run or selected.is_symlink()):
+        raise ValueError("Select a different checked run under the same output parent")
+    candidates = [selected.resolve()] if selected else sorted(
+        (d for d in parent.iterdir() if d != run and not d.is_symlink() and (d / "checks.json").is_file()),
+        key=lambda d: ((d / "capacity.json").stat().st_mtime_ns if (d / "capacity.json").is_file() else 0, d.name),
+        reverse=True)
+    for path in candidates:
+        try:
+            old = checked(path)
+            if scope(old) != scope(model) or (bucket(model) and bucket(old) and bucket(old) != bucket(model)):
+                raise ValueError("Incomparable workload, service, environment, units or bucket duration")
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+            if selected:
+                raise ValueError(f"Cannot use previous card: {exc}") from exc
+            continue
+        return path
+    return None
+
+
+def check_scope(run, model):
+    """A scope is agent-supplied. Verify it against every identity the observation carries."""
+    try:
+        identity = scope(model)
+        obs = model["baseline"].get("observation", {})
+        if obs and identity["workload"] != obs["workload"]:
+            return ["Workload differs from the traffic export"]
+        if "cpu_observation" in model:
+            cpu = next(c for c in model["components"] if c["type"] == "cpu")
+            if identity["service"] != cpu["service"] or identity["workload"] != model["workload_evidence"]["cite"]:
+                return ["CPU service or handler differs from conversation scope"]
+        previous = previous_run(run, model)
+        if "hypothetical_mix" in model:
+            if not previous or not model.get("route_import") or checked(previous).get("route_import") != model["route_import"]:
+                return ["Hypothetical mix must replay the same route evidence as the checked prior run"]
+    except (KeyError, StopIteration, AttributeError, TypeError, OSError, ValueError) as exc:
+        return [f"Invalid conversation scope or checked lineage: {exc}"]
+    return []
+
+
+def previous_run(run, model=None):
     """The run before `run` in the same folder, or None. Folders named by a UTC timestamp are ordered by name;
     any other folder counts when its capacity.json is not newer than this run's."""
     run = Path(run).resolve()
+    if model is None and (run / "model.json").is_file():
+        model = json.loads((run / "model.json").read_text())
+    if model and "conversation" in model:
+        link = model["conversation"].get("previous")
+        if not link:
+            return None
+        path = resolve_card(run, model, run.parent / link["run"])
+        if link["fingerprint"] != fingerprint(path):
+            raise ValueError("Previous card changed since this analysis")
+        return path
     mine = run / "capacity.json"
     others = [d for d in run.parent.iterdir() if d.is_dir() and d != run and (d / "capacity.json").is_file()]
     if RUN_NAME.fullmatch(run.name):
@@ -173,6 +260,8 @@ def _normal(model):
 
 def workload(normal):
     base = normal["baseline"]
+    if "conversation" in normal:
+        return scope(normal)
     return {"load_kind": base.get("load_kind"), "load_unit": base["load_unit"], "rate_basis": base.get("rate_basis")}
 
 
@@ -267,7 +356,12 @@ def judge(old, new):
     the new run's evidence gaps. Raises ValueError when a model is rejected by the calculator."""
     a, b = _normal(old["model.json"]), _normal(new["model.json"])
     kinds = workload(a), workload(b)
-    differs = [f"{key} {kinds[0][key]!r} -> {kinds[1][key]!r}" for key in kinds[0] if kinds[0][key] != kinds[1][key]]
+    differs = [f"{key} {kinds[0].get(key)!r} -> {kinds[1].get(key)!r}"
+               for key in dict.fromkeys([*kinds[0], *kinds[1]]) if kinds[0].get(key) != kinds[1].get(key)]
+    if bucket(a) and bucket(b) and bucket(a) != bucket(b):
+        differs.append("different peak bucket durations")
+    if a.get("hypothetical_mix") != b.get("hypothetical_mix"):
+        differs.append("hypothetical route mix differs")
     old_target, new_target = target_of(a), target_of(b)
     if old_target["load"] is None or new_target["load"] is None:
         differs.append("absolute traffic target unknown for the run without a peak")
@@ -317,6 +411,16 @@ def compare(old_run, new_run, new=None):
     except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as exc:
         result.update(status="unjudged", judge_error=str(exc))
     result["since_last_run"] = since_line(result)
+    a, b = old["model.json"], new["model.json"]
+    if "conversation" in a and "conversation" in b and scope(a) == scope(b):
+        if a["baseline"]["load"] is None and b["baseline"]["load"] is not None:
+            result["since_last_run"] = (f"Since last run: peak now {b['baseline']['load']:g} {b['baseline']['load_unit']}. "
+                                        "Previous absolute target unknown, not comparable.")
+        elif (b.get("hypothetical_mix") and b.get("route_import") == a.get("route_import")
+              and a.get("hypothetical_mix") != b["hypothetical_mix"] and a["target"] == b["target"]):
+            first, last = (art["capacity.json"]["target"]["components"][0] for art in (old, new))
+            result["since_last_run"] = (f"Since last run: hypothetical mix changes demand from {first['demand']:g} "
+                                        f"to {last['demand']:g} slots. Not comparable as observations.")
     return result
 
 

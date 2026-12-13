@@ -4,6 +4,14 @@ Harness reference (in `evals/harness/`, outside the skill package; trials never 
 
 ## Freeze before running
 
+**Compatibility note, 2026-12-13.** The frozen workload-mix rubric marks "measure first" as a miss
+and rewards a specific report optimization. Its 268.5 rps breakpoint and 91% share still reproduce.
+The current intervention policy treats the saturated pool as diagnosed and the remedy as unresolved.
+A code recommendation needs evidence of removable work on the implicated path. Quantifying a gain
+also needs a measured comparison. Keep the original gate, hashes and historical scores intact.
+Use a separately versioned rubric for future claims about this policy. The development controls in
+`evals/tests/test_holdout.py` exercise both outcomes outside the frozen inputs.
+
 Record task prompt, source/content manifest, fixture expectations, rubric/version, skill hash/version, available primitive tools, topology/roles, models/reasoning, permissions, deadlines, call/token limits, output contract, and seeded arm order. Fix each adapter's resolved model for both conditions; no silent fallback or provider switch. Unknown model identity blocks a claimed matched comparison.
 
 Both arms receive the same neutral user task and output-format requirements. Treatment receives the explicitly activated skill package and its helpers. Baseline receives no skill checklist, helper script, expected answer, prior report, or treatment output. Do not leak the expected bottlenecks through baseline task instructions.

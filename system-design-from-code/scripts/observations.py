@@ -76,6 +76,42 @@ def route_checkout(fn, imports, where):
     return imports[engine], checkout.lineno, sorted(c.lineno for c in queries)
 
 
+def engine_imports(src, path, tree):
+    imports = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.level <= 1:
+            module = Path(*node.module.split(".")).with_suffix(".py")
+            db = path.parent / module if node.level else module
+            if db in src.files:
+                for alias in node.names:
+                    name = alias.asname or alias.name
+                    if name in imports:
+                        raise ValueError(f"Ambiguous import of {name} at {path}:{node.lineno}")
+                    imports[name] = (db, alias.name, node.lineno)
+    return imports
+
+
+def traced_routes(src, trace):
+    """The agent identifies handlers. Replay the checkout and every query against the cited function."""
+    if not isinstance(trace, dict) or not trace:
+        raise ValueError("Trace each route to a function definition using path:line")
+    groups = {}
+    for label, cite in trace.items():
+        file, _, line = cite.rpartition(":")
+        path = Path(file)
+        tree = src.python(path)
+        fn = source_model.one((node for node in tree.body if isinstance(node, ast.FunctionDef)
+                               and str(node.lineno) == line), f"handler definition at {cite}")
+        (db, engine, imported), checkout, queries = route_checkout(fn, engine_imports(src, path, tree), cite)
+        routes = groups.setdefault(f"{db}:{engine}", {})
+        key = route_key(label)
+        if key in routes:
+            raise ValueError(f"Duplicate handler mapping for {label}")
+        routes[key] = [src.cite(path, i) for i in (imported, fn.lineno, checkout, *queries)]
+    src.notes.append("Route-to-handler mapping supplied by the agent. Verify the router registration.")
+    return groups
+
+
 def pool_routes(src):
     """Index direct Flask handlers by their imported SQLAlchemy engine."""
     groups = {}
@@ -88,17 +124,7 @@ def pool_routes(src):
         apps = {node.targets[0].id for node in tree.body if isinstance(node, ast.Assign)
                 and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                 and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "Flask"}
-        imports = {}
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and node.module and node.level <= 1:
-                module = Path(*node.module.split(".")).with_suffix(".py")
-                db = path.parent / module if node.level else module
-                if db in src.files:
-                    for alias in node.names:
-                        name = alias.asname or alias.name
-                        if name in imports:
-                            raise ValueError(f"Ambiguous import of {name} at {path}:{node.lineno}")
-                        imports[name] = (db, alias.name, node.lineno)
+        imports = engine_imports(src, path, tree)
         for fn in tree.body:
             if not isinstance(fn, ast.FunctionDef):
                 continue
@@ -152,7 +178,7 @@ def route_model(src, target, spec, choose=None):
         raise ValueError(f"Incomplete or inconsistent route mix: {total:g} of {peak:g} requests/s. "
                          f"{abs(peak-total):g} requests/s {'missing' if peak > total else 'excess'}. "
                          "Export every route for the same bucket. Shares were not normalized.")
-    groups = pool_routes(src)
+    groups = traced_routes(src, spec["trace"]) if "trace" in spec else pool_routes(src)
     choices = [key for key, handlers in groups.items() if set(handlers) == set(entries)]
     pool = spec.get("pool")
     if not choices:
@@ -208,9 +234,25 @@ def route_model(src, target, spec, choose=None):
             "inputs": [{"name": "route rates and mean checkout holds", "status": "measured", "source": path}]}, data
 
 
+def apply_mix(model, shares):
+    """A counterfactual changes only the shares. Preserve the original export and its replay."""
+    endpoints = model["endpoints"]
+    if not isinstance(shares, dict) or set(shares) != {e["name"] for e in endpoints}:
+        raise ValueError("Supply one hypothetical share for each active route in the export")
+    if not math.isclose(math.fsum(number(shares, name) for name in shares), 1, rel_tol=1e-9):
+        raise ValueError("Hypothetical shares must sum to one")
+    model["hypothetical_mix"] = shares
+    for e in endpoints:
+        e["share"] = shares[e["name"]]
+    model["inputs"].append({"name": "hypothetical route shares at unchanged mean holds",
+                            "status": "assumed", "source": "user-requested scenario"})
+
+
 def replay_routes(src, model):
     try:
         expected, _ = route_model(src, 1, model["route_import"])
+        if "hypothetical_mix" in model:
+            apply_mix(expected, model["hypothetical_mix"])
         return [f"Route replay differs from {key}. Reimport both original exports."
                 for key in ("name", "baseline", "components", "inputs", "route_import", "endpoints", "workload_evidence")
                 if model.get(key) != expected[key]]

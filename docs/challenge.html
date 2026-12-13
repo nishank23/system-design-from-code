@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>4 or 40? · System Design from Code</title>
+<style>
+:root{--ink:#11264c;--blue:#224be3;--paper:#f5f8ff;--line:#c3d1ee;--dim:#465d83;--mint:#88f3d1}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0 auto;padding:0 5vw;max-width:1240px;background:var(--paper);color:var(--ink);font:18px/1.48 "Avenir Next","Segoe UI",Arial,sans-serif}
+header,footer,.brand,.actions,.tools,.outputs{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+header,footer{justify-content:space-between;padding:24px 0;border-bottom:1px solid var(--line);font-size:16px}
+.brand{font-weight:700;letter-spacing:-.04em;gap:.65rem}
+button,a{font:inherit;font-weight:600;cursor:pointer;color:var(--blue);background:none;border:0;padding:0;text-underline-offset:4px}
+button{min-height:44px}
+button:hover,a:hover{text-decoration:underline}
+:focus-visible{outline:3px solid #bb4a00;outline-offset:5px}
+h1,h2,p,blockquote{margin:0}
+h1,h2{font-size:clamp(36px,4.4vw,62px);font-weight:700;line-height:1.06;letter-spacing:-.038em;text-wrap:balance}
+h2{font-size:clamp(30px,3vw,44px)}
+h1:focus,h2:focus{outline:none}
+p{max-width:56ch}
+main{padding:clamp(40px,7vw,90px) 0}
+.stage{display:grid;grid-template-columns:1fr 1fr;gap:24px 6%;align-items:center}
+.lead{display:grid;gap:16px;align-self:end}
+.lead p{color:var(--dim)}
+.board{grid-column:2;grid-row:1/3;background:#1538b9;color:white;padding:clamp(24px,3.1vw,46px);border-radius:18px;align-self:stretch;display:flex;flex-direction:column;justify-content:center;gap:26px;min-width:0}
+.board small,.board dt{font-weight:600;font-size:15px;color:#c9daff}
+code,.rack{font:500 .95em/1.55 Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.board code{display:block;padding-top:3px;font-size:clamp(13px,1.4vw,18px)}
+.board b{color:var(--mint);font-weight:700}
+.controls{align-self:start;display:grid;gap:16px}
+.actions button,.primary,.choice{background:var(--blue);color:white;border-radius:12px;transition:background .15s,transform .15s}
+.actions button{font-size:clamp(44px,5vw,68px);line-height:1.3;flex:1;padding:8px}
+.primary,.choice{padding:14px 20px;font-size:17px}
+.choice{background:white;color:var(--ink);border:1.5px solid var(--line);text-align:left}
+.actions button:hover,.primary:hover,.choice:hover{background:#0d2c9a;color:white;transform:translateY(-2px);text-decoration:none}
+.rack{display:grid;gap:18px}
+.row{display:flex;align-items:center}
+.row::before{content:"";height:2px;width:10%;background:var(--mint);order:1}
+.worker{font-size:14px;padding:5px 8px;border:1px solid #99afff;border-radius:6px}
+.slots{order:2;display:flex;flex:1;gap:4px;align-items:center}
+.slots i{flex:1;aspect-ratio:1;border:1px solid #b8caff;border-radius:50%}
+.slots i:first-child{background:var(--mint);border-color:var(--mint);box-shadow:0 0 0 3px #88f3d133}
+.wide .slots{gap:2px}
+.rack-title{display:flex;justify-content:space-between;font-size:16px}
+.board dl{margin:0;display:grid;gap:16px}
+dd{margin:0;font-weight:550;line-height:1.38}
+blockquote{border-left:4px solid var(--blue);padding-left:16px;font-size:16px}
+blockquote strong{display:block}
+.outputs{gap:26px;margin-top:36px;align-items:start}
+.outputs blockquote{flex:1;min-width:min(280px,100%)}
+details{border-top:1px solid var(--line);padding:18px 0}
+summary{cursor:pointer;font-weight:600}
+.tools{justify-content:space-between;margin-top:12px;gap:8px}
+.tools code,.tools p{max-width:85%;font-size:16px;min-width:0}
+footer{border:0;border-top:1px solid var(--line);color:var(--dim);padding:14px 0}
+#status{display:block;color:var(--blue);font-size:15px}
+@media(max-width:800px){
+ body{max-width:610px;font-size:16px}
+ header{padding:10px 0;font-size:14px;gap:8px}
+ main{padding:28px 0}
+ h1{font-size:clamp(32px,8.6vw,42px)}
+ .stage{grid-template-columns:100%;gap:20px}
+ .board{grid-area:auto;padding:21px;gap:15px;border-radius:14px}
+ .board code{font-size:clamp(12px,3.5vw,16px)}
+ .lead,.controls{gap:12px}
+ .actions button{padding:4px}
+ .tools code,.tools p{max-width:100%;font-size:14px}
+ .board small,.board dt{font-size:14px}
+ footer{font-size:14px;gap:8px}
+ .worker{font-size:12px}
+ .rack{gap:15px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;transform:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true" fill="none" stroke="#224be3" stroke-width="3">
+      <path d="M1 5h8l8 12H1m0 12h8l8-12h11"/><circle cx="27" cy="17" r="5" fill="#88f3d1"/>
+    </svg>
+    System Design from Code
+  </div>
+  <button id="reset">Start over</button>
+</header>
+<main>
+<noscript>Enable JavaScript to try the challenge offline.</noscript>
+<section class="stage" id="guess">
+  <div class="lead">
+    <h1 tabindex="-1">How many connections can this route use at once?</h1>
+    <p>One replica. Four synchronous Gunicorn workers. Each request checks out one connection. No other callers use these pools.</p>
+  </div>
+  <div class="board">
+    <div><small>Dockerfile · line 6</small><code>"gunicorn", "--workers", <b>"4"</b></code></div>
+    <div><small>app/db.py · line 6</small><code>pool_size=<b>10</b>, max_overflow=<b>0</b></code></div>
+    <div><small>app/main.py · line 11</small><code>with engine.<b>connect()</b> as conn:</code></div>
+  </div>
+  <div class="controls"><div class="actions"><button id="four">4</button><button id="forty">40</button></div></div>
+</section>
+<section class="stage" id="sync" hidden>
+  <div class="lead">
+    <h2 id="verdict" tabindex="-1"></h2>
+    <p>Each sync worker handles one request at a time, so only one slot per worker can be in use on this path.</p>
+  </div>
+  <div class="board">
+    <div class="rack-title"><strong>Requests</strong><strong id="total"></strong></div>
+    <div class="rack" aria-hidden="true"></div>
+    <p id="bound"></p>
+    <small>Each row is one worker. Mint shows a checkout. Outlines show configured space.</small>
+  </div>
+  <div class="controls">
+    <blockquote><strong>Sync · measure first</strong><span data-card="sync">A larger pool cannot serve another caller.</span></blockquote>
+    <button class="primary" id="expand">Try 25 slots per worker</button>
+    <button class="primary" id="switch" hidden>Switch to 50 threads per worker</button>
+  </div>
+</section>
+<section class="stage" id="threaded" hidden>
+  <div class="lead">
+    <h2 tabindex="-1">Would you try 25 now?</h2>
+    <p>Same handler, one replica, four workers. Each now runs 50 threads and starts with ten slots. Which evidence supports a larger pool?</p>
+  </div>
+  <div class="board">
+    <dl>
+      <div><dt>Gunicorn · gthread</dt><dd><code>"--threads", <b>"50"</b></code></dd></div>
+      <div><dt>Observed · local SQLite QueuePool sample</dt><dd>One process had <b>10 checked out, 40 waiting</b>.</dd></div>
+      <div><dt>Modeled · 100× the supplied 20 requests/s</dt><dd>At 2,000 requests/s and an assumed 40 ms hold, demand is <b>80 slots</b>.</dd></div>
+      <div><dt>Postgres · different deployment</dt><dd>Maximum rises from 50 to 250. Reserving 10 leaves <b>240</b> for these pools.</dd></div>
+    </dl>
+  </div>
+  <div class="controls">
+    <button class="choice" id="threads">The higher thread count alone</button>
+    <button class="choice" id="waits">Full pools with waiters, modeled demand and room in Postgres</button>
+  </div>
+</section>
+<section hidden id="answer">
+  <div class="lead">
+    <h2 tabindex="-1" id="result"></h2>
+    <p>More threads create possible callers. The sample shows actual contention, and 100 configured slots cover the modeled demand of 80 within a budget of 240. Try 25 per worker, then measure real peak waits and database load.</p>
+  </div>
+  <div class="outputs">
+    <blockquote><strong>Sync · measure first</strong><span data-card="sync">At 1.4 ms/request, 4 workers reach 70% utilization.</span></blockquote>
+    <blockquote><strong>Threaded · change a setting</strong><span data-card="threaded">4 pools of 25 supply 100.</span> <span data-card="threaded">At most 0 waiters, keep the current setting.</span></blockquote>
+  </div>
+</section>
+</main>
+<details id="replay">
+  <summary>Reproduce both checked cards</summary>
+  <p>From the repository root with Python 3.9+. Look for two <code>checks: pass (0 failures)</code> lines.</p>
+  <div class="tools"><code id="command">python3 -B system-design-from-code/scripts/card_run.py --demo</code><button data-copy="command">Copy command</button></div>
+</details>
+<details id="apply">
+  <summary>Ask your coding agent about your service</summary>
+  <div class="tools"><p id="prompt">Use system-design-from-code. Should we raise our checkout pool from 10 to 25 at 10× traffic? Trace the callers, give me a checked card and tell me what would change your answer.</p><button data-copy="prompt">Copy prompt</button></div>
+</details>
+<footer>
+  <span>Runs locally. No uploads or tracking.</span>
+  <a id="share" href="./challenge.html" target="_blank" rel="noopener noreferrer">Open unanswered challenge</a>
+  <button id="copyLink" data-copy="share" hidden>Copy clean link</button>
+</footer>
+<output id="status" role="status"></output>
+<script>
+const byId = id => document.getElementById(id);
+const rack = document.querySelector('.rack');
+function show(id) {
+  document.querySelectorAll('main section').forEach(section => section.hidden = section.id !== id);
+  byId('replay').open = id === 'answer';
+  byId('apply').open = false;
+  byId('status').textContent = '';
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    clearTimeout(button.restore);
+    button.textContent = button.dataset.label;
+  }
+  byId(id).querySelector('h1,h2').focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+function draw(expanded) {
+  const slots = expanded ? 25 : 10;
+  rack.classList.toggle('wide', expanded);
+  rack.replaceChildren();
+  for (const label of ['01','02','03','04']) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = '<span class="worker">GET '+label+'</span><span class="slots">'+'<i></i>'.repeat(slots)+'</span>';
+    rack.append(row);
+  }
+  byId('total').textContent = expanded ? '100 configured slots' : '40 configured slots';
+  byId('bound').textContent = expanded ? '4 active requests → 4 of 100 slots' : '4 active requests → 4 of 40 slots';
+  byId('expand').hidden = expanded;
+  byId('switch').hidden = !expanded;
+  show('sync');
+}
+byId('four').onclick = () => {byId('verdict').textContent = 'Right. Four checkouts.'; draw(false)};
+byId('forty').onclick = () => {byId('verdict').textContent = '40 slots, but only 4 callers.'; draw(false)};
+byId('expand').onclick = () => {byId('verdict').textContent = 'Still four checkouts.'; draw(true)};
+byId('switch').onclick = () => show('threaded');
+byId('threads').onclick = () => {byId('result').textContent = 'Threads alone don’t prove a wait.'; show('answer')};
+byId('waits').onclick = () => {byId('result').textContent = 'Yes. The waiters matter.'; show('answer')};
+byId('reset').onclick = () => show('guess');
+const link = new URL(location.href);
+link.username = link.password = link.search = link.hash = '';
+byId('share').href = link.href;
+byId('copyLink').hidden = !/^https?:$/.test(location.protocol);
+for (const button of document.querySelectorAll('[data-copy]')) {
+  button.dataset.label = button.textContent;
+  button.onclick = async () => {
+    const target = byId(button.dataset.copy);
+    const text = target.href || target.textContent;
+    const original = button.dataset.label;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.readOnly = true;
+      button.after(field);
+      field.select();
+      if (!document.execCommand('copy')) {
+        byId('status').textContent = 'Copy the selected text manually.';
+        field.onblur = () => field.remove();
+        return;
+      }
+      field.remove();
+      button.focus();
+    }
+    byId('status').textContent = original.replace('Copy ', 'Copied ') + '.';
+    button.textContent = 'Copied';
+    clearTimeout(button.restore);
+    button.restore = setTimeout(() => button.textContent = original, 1600);
+  };
+}
+</script>
+</body>
+</html>

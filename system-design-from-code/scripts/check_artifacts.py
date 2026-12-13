@@ -19,6 +19,7 @@ no artifacts but whose subfolders do, it exits 2 and names the newest run.
 Exit 0 pass, 1 fail, 2 unreadable input. Standard library only.
 """
 import argparse
+import ast
 import json
 import math
 import os
@@ -235,6 +236,20 @@ def check_citations(repo, model, where="model.json", required=True):
         else:
             errors = (evidence_error(repo, entry) for entry in evidence)
             failures += [f"{where} component '{name}': {error}" for error in errors if error]
+        proof = c.get("avoidable_work")
+        if isinstance(proof, dict):
+            for entry in [proof] + ([proof["comparison"]] if "comparison" in proof else []):
+                error = evidence_error(repo, entry)
+                if error:
+                    failures.append(f"{where} component '{name}' avoidable_work: {error}")
+            receipt = proof.get("comparison")
+            if isinstance(receipt, dict):
+                try:
+                    sample = json.loads(receipt.get("quote", ""))
+                except (TypeError, ValueError):
+                    sample = None
+                if not isinstance(sample, dict) or not dated_window(sample.get("window")):
+                    failures.append(f"{where} component '{name}' comparison needs a dated window")
         if c.get("worker_dispatch") is not None:
             error = evidence_error(repo, c["worker_dispatch"])
             if error:
@@ -1091,6 +1106,9 @@ def measured_sources(model, deployment):
              for endpoint, component, jobs in measured_fanout(model)]
     for c in model.get("components") or []:
         pool = c.get("checkout_pool") if isinstance(c, dict) else None
+        proof = c.get("avoidable_work") if isinstance(c, dict) else None
+        if isinstance(proof, dict) and isinstance(proof.get("comparison"), dict):
+            rows.append((f"component '{c.get('name')}' comparison", proof["comparison"].get("cite")))
         if isinstance(c, dict) and isinstance(c.get("worker_dispatch"), dict):
             rows.append((f"component '{c['name']}' worker observation", c["worker_dispatch"].get("cite")))
         overlap = pool.get("target_overlap") if isinstance(pool, dict) else None
@@ -1193,6 +1211,12 @@ def decision_for(name, rows, baseline_status):
     else:
         allowed, why = set(CHANGES), \
             f"is at {at['utilization']:.0%} of its limit at the target, at or above the warn level"
+    if allowed == set(CHANGES) and at.get("endpoint_remedy"):
+        if at["endpoint_remedy"] == "measure first":
+            why += ", but demand share alone cannot select a remedy"
+        return {at["endpoint_remedy"]}, why
+    if at.get("drivers"):
+        allowed.discard("change the code")
     return allowed, why
 
 
@@ -1287,6 +1311,15 @@ def peak_measurement(unit, limit=None, *, standalone=False):
     return check
 
 
+def proposal_context(model, context):
+    """Include the agent's interpretation in Why, independently of the selected resource."""
+    answer = model.get("proposal_answer")
+    proposal = model.get("conversation", {}).get("proposal")
+    if proposal:
+        context += f" Proposed: {proposal}."
+    return f"{context} {answer.strip()}" if answer and "pool_proposal" not in model else context
+
+
 def unknown_limit_card(model, result):
     target = result["target"]
     base = result["baseline"]
@@ -1304,11 +1337,14 @@ def unknown_limit_card(model, result):
     if model.get("unmodeled_limits"):
         ceiling = ("Configured limits need demand measurements" if guided
                    else "Configured limits lack measured demand per request")
+    if "conversation" in model and not model.get("components"):
+        ceiling = "Demand measurements are needed"
+    context += f" {ceiling} for {target['name']} traffic. The breakpoint and target readiness are unknown."
     return {"decision": "measure first", "component": None, "label": "deployment capacity", "break_point": None,
-            "context": f"{context} {ceiling} for {target['name']} traffic. "
-                       "The breakpoint and target readiness are unknown.",
+            "context": proposal_context(model, context),
             "conditional": True, "evidence": model.get("workload_evidence", {}), "change": None,
-            "cost": {"currency": "USD", "amount": 0}, "check_first": check, "next_limit": next_limit("unknown")}
+            "cost": {"currency": "USD", "amount": None if "conversation" in model else 0},
+            "check_first": check, "next_limit": next_limit("unknown")}
 
 
 def next_limit(status=None, component=None, point=None, shortfall=False):
@@ -1346,6 +1382,50 @@ def proposed_capacity_fields(model, step, component, target):
 def first_step(plan):
     steps = plan.get("steps") if isinstance(plan, dict) else None
     return steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
+
+
+def project_next(model, card, plan):
+    step = first_step(plan)
+    subject = card["component"]
+    changes = step.get("changes") if step else None
+    if not step or len(plan["steps"]) != 1 or not isinstance(changes, dict) or subject not in changes:
+        raise ValueError(f"next.json needs one step with changes for '{subject}'")
+    model = json.loads(json.dumps(model))
+    capacity_calc.validate_model(model)
+    model.pop("endpoints", None)  # Apply the proposal to the compiled components.
+    model["components"] = capacity_calc.apply_step(model["components"], step, 1)
+    result = capacity_calc.analyze(model)
+    target = result["target"]
+    if target is None:
+        raise ValueError("model.json needs a target before projecting next.json")
+    failed = [row for row in target["components"] if row["status"] == "fail"]
+    following = max(failed, key=lambda row: row["utilization"])["name"] if failed else result["first_failure"]["component"]
+    if following is None:
+        return next_limit("none")
+    component = next(c for c in model["components"] if c["name"] == following)
+    row = next(row for row in target["components"] if row["name"] == following)
+    point = card_break_point(component, result["baseline"], row, target)
+    return next_limit("known", component, point, bool(failed))
+
+
+def check_code_projection(at, model, component, card, plan):
+    """Source can establish wasted work without proving how much faster the change will be."""
+    if plan is None:
+        if card.get("next_limit") != next_limit("unknown"):
+            return [f"{at} a code change without a measured projection has an unknown next limit"]
+        return []
+    step = first_step(plan)
+    if "comparison" not in component["avoidable_work"]:
+        return [f"{at} next.json needs a measured avoidable_work comparison, not a hypothetical saving"]
+    expected = {component["name"]: {"hold_ms": capacity_calc.projected_hold(component)}}
+    if not step or not same(step.get("changes"), expected) or step.get("add_components") or step.get("remove_components"):
+        return [f"{at} next.json must apply only the measured change {expected}"]
+    try:
+        if not same(card.get("next_limit"), project_next(model, card, plan)):
+            return [f"{at} next limit differs from the measured code change"]
+    except (ValueError, TypeError, KeyError) as exc:
+        return [f"{at} invalid measured projection: {exc}"]
+    return []
 
 
 def read_next_plan(out):
@@ -1578,6 +1658,8 @@ def flip_reason(robust, components):
         return (components.get(n) or {}).get("label") or n
 
     def plan(p):
+        if "remedy_outcome" in p:
+            return decision_card.format_outcome(p["remedy_outcome"])
         if "worker_outcome" in p:
             return decision_card.format_outcome(p["worker_outcome"])
         return "keep" if p["action"] == "keep" else f"{p['intervention']} on '{name(p['component'])}'"
@@ -1601,6 +1683,37 @@ def card_work(row, base):
         return None
     top = max(work, key=lambda item: ("jobs_per_success" in item, item["demand"]))
     return {**top, "kind": row["type"], "show_rate": "users" not in base}
+
+
+def remedy_check(row, model):
+    """Compare removing work with adding slots at the same mix and target load."""
+    check = {"component": row["name"], "input": "residual_utilization",
+             "what": "target utilization after excluding verified removable work",
+             "source": "per-operation traces", "window": "the peak hour"}
+    warn = model.get("warn_at", 0.7)
+    bound = min(warn, model.get("headroom_threshold", warn))
+    check.update(threshold={"operator": "below", "value": bound * 100, "unit": "%"},
+                 outcome="test removing that work, otherwise check downstream headroom before adding capacity")
+    queue = row.get("queue_balance")
+    if queue:
+        check.update(input="residual_job_ms", what="mean job time excluding verified removable work",
+                     source="task traces separating CPU and downstream waits",
+                     threshold={"operator": "below", "value": queue["headroom_ms"], "unit": "ms/job"},
+                     outcome=f"test removing that work. Otherwise check downstream headroom before testing {queue['slots']} slots")
+    if row["endpoint_remedy"] == "change the code":
+        check["what"] = "mean job time after the edit" if queue else "target utilization after the edit"
+        check["outcome"] = "the edit alone clears this resource's headroom requirement. Otherwise check capacity"
+    return check, queue
+
+
+def code_change(component):
+    proof = component["avoidable_work"]
+    change = {"path": proof["cite"], "description": proof["description"], "endpoint": proof["endpoint"]}
+    if "comparison" in proof:
+        receipt = proof["comparison"]
+        sample = json.loads(receipt["quote"])
+        change["comparison"] = {"cite": receipt["cite"], "before_ms": sample["before_ms"], "after_ms": sample["after_ms"]}
+    return change
 
 
 def card_break_point(component, base, row, target):
@@ -1725,6 +1838,62 @@ def pool_sizing(component, components, *, setting=None, target=None):
     return PoolSizing(note, None, check)
 
 
+def proposal_evidence(repo, out, component, components, request):
+    """Check the literal Gunicorn launch and a single scoped SQLAlchemy checkout."""
+    import observations
+    import source_model
+    facts = component["checkout_pool"]
+    lines = {}
+    for e in component["evidence"]:
+        error, line = cited_text(repo, e["cite"])
+        if error:
+            return [error]
+        lines[e["cite"]] = line
+    launch = [line for line in lines.values() if "gunicorn" in line and "--workers" in line]
+    if len(launch) != 1:
+        return ["pool_proposal needs one effective Gunicorn launch citation"]
+    def option(key, default):
+        values = re.findall(r"--" + key + r"""["'\s,=]+([\w-]+)""", launch[0])
+        return values[0] if len(values) == 1 else default if not values else None
+
+    if (option("workers", None) != str(facts["workers"]) or option("threads", "1") != str(facts["threads"])
+            or option("worker-class", "sync") != facts["worker_class"]):
+        return ["pool_proposal worker count, class or threads differ from the cited launch"]
+    if facts["replicas"] != 1 and not capacity_calc.replica_factor(component) and not any(
+            re.search(r"\breplicas:\s*" + str(facts["replicas"]) + r"\b", line) for line in lines.values()):
+        return ["pool_proposal needs evidence of the replica count"]
+    path, start, end = CITATION.fullmatch(request["caller"]).groups()
+    try:
+        src = source_model.Sources(repo, out)
+        # A second route may be a health check, so trace only the cited function.
+        tree = src.python(Path(path))
+        fn = source_model.one((n for n in tree.body if isinstance(n, ast.FunctionDef) and
+                               n.lineno <= int(start) <= n.end_lineno), "checkout handler")
+        imports = observations.engine_imports(src, Path(path), tree)
+        (db, engine, _), checkout, _ = observations.route_checkout(fn, imports, request["caller"])
+        if not int(start) <= checkout <= int(end or start) or facts.get("simultaneous_per_request") != 1:
+            return ["pool_proposal caller evidence must show the one checkout per request"]
+        calls = [n.value for n in src.python(db).body if isinstance(n, ast.Assign) and
+                 [ast.unparse(t) for t in n.targets] == [engine] and isinstance(n.value, ast.Call)]
+        call = source_model.one(calls, "pool assignment")
+        kw = {k.arg: k.value for k in call.keywords}
+        if ast.unparse(call.func) != "create_engine" or any(
+                k not in kw or ast.unparse(kw[k]) != str(facts[k]) or
+                f"{db}:{kw[k].lineno}" not in lines for k in ("pool_size", "max_overflow")):
+            return ["pool_proposal must match the cited engine size and overflow used by the handler"]
+    except (ValueError, KeyError, OSError, SyntaxError) as exc:
+        return [f"pool_proposal caller trace: {exc}"]
+    database = components.get(facts.get("downstream"))
+    if database:
+        quotes = " ".join(e["quote"] for e in database.get("evidence", []))
+        if not re.search(r"\bmax_connections\s*=\s*" + str(database["limit"]) + r"\b", quotes):
+            return ["pool_proposal needs the downstream max_connections setting"]
+        reserve = facts.get("reserved_connections")
+        if reserve is not None and not re.search(r"\b(?:superuser_)?reserved_connections\s*=\s*" + str(reserve) + r"\b", quotes):
+            return ["pool_proposal needs reservation evidence or null"]
+    return []
+
+
 def needs_cpu_measurement(model, component, row):
     return (model.get("standalone_version") == 2 and component.get("type") == "cpu"
             and component.get("basis") == "assumed"
@@ -1765,9 +1934,8 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         risky = [n for n, r in rows["low"].items() if r["status"] == "fail"]
         if "keep" in allowed and not over and not risky:
             decision = "keep"
-        elif set(CHANGES) <= allowed and not step and rows[None][first]["status"] == "fail" \
-                and top_driver(component):
-            decision = "change the code"  # one endpoint drives at least half its demand: cutting that is the fix
+        elif allowed == {"change the code"}:
+            decision = "change the code"
         elif {"change a setting", "add capacity"} <= allowed:
             # A provisioned rate limit can be billed per configured unit on the same resource.
             supply = provider(step, first) if step else None
@@ -1809,7 +1977,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     else:
         raise ValueError(f"'{first}' has no evidence quote to cite; add one or mark its limit_basis")
     driver = top_driver(component)
-    drives = f" {driver[0]} holds {driver[1]:.0%} of its demand." if driver else ""
+    drives = f" {driver[0]} holds {driver[1]:.0%} of its demand." if driver and not row.get("queue_balance") else ""
     deciding = (robust or {}).get("deciding_input") if flips else None
     comps = {c["name"]: c for c in normal["components"]}
     decides = ""
@@ -1843,7 +2011,8 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
             delta = money(step, "monthly_cost_delta")
         currency = str(cost_plan.get("currency") or "USD").upper() if isinstance(cost_plan, dict) else "USD"
     else:
-        delta, currency = (None if decision == "add capacity" else 0), "USD"
+        unpriced = decision == "add capacity" or (row.get("drivers") and decision != "keep")
+        delta, currency = (None if unpriced else 0), "USD"
     change = None
     if decision == "change a setting":
         change = {"path": None, "setting": None, "old": None, "new": None}
@@ -1856,13 +2025,17 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     elif decision == "add capacity":
         change = {"description": None, "limit": None}
     elif decision == "change the code":
-        change = {"path": None, "description": None, "endpoint": driver[0] if driver else None}
+        change = code_change(component)
+    queue = None
     check = traffic_check(conditional, component) if guessed else unfinished_measurement()
     if not guessed:
         if flips:
             check.update(ranged_measurement(robust))
         elif component["type"] == "cpu" and component.get("basis") != "measured":
             check.update(what="container CPU seconds per request at peak", input="cpu_ms")
+        elif row.get("endpoint_remedy") and not (defaults or today):
+            profile, queue = remedy_check(row, normal)
+            check.update(profile)
     if base["load"] is None:
         check = peak_measurement(base["load_unit"], conditional, standalone=model.get("standalone_version") == 2)
         if target["ready"] is None:
@@ -1885,7 +2058,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
                         f"CPU {sample['cpu_utilization']:.0%}, database {sample['database_utilization']:.0%} "
                         f"(`{receipt['cite']}`).")
     after = next_limit("known", component, phrase) if decision == "keep" else next_limit()
-    if decision == "measure first":
+    if decision == "measure first" or decision == "change the code":
         after = next_limit("unknown")
     if decision == "add capacity":
         proposal = proposed_capacity_fields(normal, step or first_step(read_next_plan(out)), component, target)
@@ -1895,9 +2068,24 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
         change.update(setting="workers", old=component["limit"], new=worker["outcome"]["workers"],
                       path=source.get("cite"))
     card = {"decision": decision, "component": first, "label": label, "break_point": phrase,
-            "context": context, "conditional": guessed, "evidence": source, "change": change,
+            "context": proposal_context(normal, context), "conditional": guessed, "evidence": source, "change": change,
             "cost": {"currency": currency, "amount": delta if number(delta) else None},
             "check_first": check, "next_limit": after}
+    if "conversation" in normal and "route_import" in normal:
+        seconds = normal["route_import"]["bucket_seconds"]
+        bucket = "busiest-hour mean" if seconds == 3600 else f"busiest {seconds:g} s mean"
+        kind = "Hypothetical mix, unchanged holds" if "hypothetical_mix" in normal else "Exported mix"
+        card["context"] += (f" {kind}, {bucket}. {component['hold_ms']:g} ms weighted hold, "
+                            f"{row['demand']:g} of {row['limit']:g} slots assuming one pool.")
+    if "pool_proposal" in normal:
+        proposal = result["pool_proposal"]
+        reviewed = comps[proposal["component"]]
+        assessment = pool_sizing(reviewed, comps, target=target)
+        card["pool_proposal"] = dict(proposal, supported_size=assessment.max_pool_size)
+        if normal.get("proposal_answer"):
+            card["interpretation"] = normal["proposal_answer"]
+    if queue:
+        card["queue"] = queue
     if "worker_dispatch" in component:
         card["worker_slots"] = True
     if sizing:
@@ -1910,7 +2098,7 @@ def card_document(model, result, out=None, plan=None, prices=None, repo=None):
     if component["type"] == "storage" and counted and row.get("break_users") is not None:
         card["break_users"] = capacity_calc.fmt_users(row["break_users"], row.get("break_users_range"))
     document = {"cards": [card]}
-    previous = compare_runs.previous_run(out) if out and not model.get("standalone") else None
+    previous = compare_runs.previous_run(out, model) if out and ("conversation" in model or not model.get("standalone")) else None
     if previous:
         new = {"model.json": model, "capacity.json": result, "plan.json": plan, "prices.json": prices,
                "decision.json": document, "decision.md": decision_card.render(document)}
@@ -2032,11 +2220,8 @@ def check_measurement(at, check, repo, out, component, defaults, calculated, con
     if joint and threshold is not None:
         errors.append(f"{at} Check first needs several measurements; keep check_first.threshold null")
     elif not (threshold is None and (unlimited or joint)):
-        if not isinstance(threshold, dict) or not number(threshold.get("value")) or threshold.get("operator") not in (
-            "above", "below", "at least", "at most", ">", ">=", "<", "<=", "="
-        ) or not isinstance(threshold.get("unit"), str):
-            errors.append(f"{at} Check first needs the threshold that confirms or clears the problem: a number, unit and comparison; "
-                          "set check_first.threshold to {\"operator\": \"above\", \"value\": <number>, \"unit\": \"<unit>\"}")
+        if not decision_card.valid_threshold(threshold):
+            errors.append(f"{at} Check first needs the threshold. {decision_card.THRESHOLD_HINT}")
         elif conditional and conditional["today"] is not None:
             value, unit = threshold["value"], threshold["unit"]
             if not (threshold["operator"] in ("at least", ">=", "above", ">") and unit == conditional["unit"]
@@ -2164,6 +2349,24 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} cannot be rendered: {exc}; give that field the type the draft has")
             continue
         before = len(failures)
+        if n == 1 and normal and "conversation" in normal and fresh and judged:
+            expected = card_document(normal, fresh[0], plan=plan)["cards"][0]
+            if card.get("context") != expected["context"]:
+                failures.append(f"{at} keep the scoped proposal, measurement and scenario from the draft")
+        if n == 1 and normal and "pool_proposal" in normal and fresh and judged:
+            expected = card_document(normal, fresh[0], plan=plan)["cards"][0]
+            for key in ("pool_proposal", "context", "interpretation", "pool_note"):
+                if not same(card.get(key), expected.get(key)):
+                    failures.append(f"{at} keep the generated pool_proposal and {key} from the draft")
+            proposal = expected["pool_proposal"]
+            failures += proposal_evidence(repo, out, components[proposal["component"]], components, proposal)
+            if decision not in CHANGES and out and (Path(out) / "next.json").exists():
+                failures.append(f"{at} the requested pool increase is not an endorsed step. Omit next.json")
+        elif "pool_proposal" in card or "interpretation" in card:
+            failures.append(f"{at} unexpected pool_proposal or interpretation")
+        elif n == 1 and normal and normal.get("proposal_answer"):
+            if squash(normal["proposal_answer"]) not in squash(card.get("context") or ""):
+                failures.append(f"{at} Why must retain the proposal_answer from the draft in context")
         words = sum(any(ch.isalnum() or ch == "_" for ch in word) for word in rendered.split())
         if words > MAX_CARD_WORDS:
             failures.append(f"{at} has {words} words; at most {MAX_CARD_WORDS}: cut {words - MAX_CARD_WORDS} from context, change or check_first")
@@ -2255,8 +2458,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
                     or str(change.get("new")) != str(outcome["workers"])):
                 failures.append(f"{at} use the supported setting of {outcome['workers']} workers")
         pool_measure = sizing and sizing.measurement and decision == "measure first" and row.get("status") in ("warn", "fail") and not (
-            guessed or today or defaults or (robust and robust["action_changes"]) or
-            (not first_step(plan) and row.get("status") == "fail" and top_driver(component)))
+            row.get("endpoint_remedy") or guessed or today or defaults or (robust and robust["action_changes"]))
         budget = fresh[0].get("database_budgets", {}).get(subject, {}) if fresh else {}
         shared_change = setting == "pool_size" and (budget.get("peak_sessions") or budget.get("modeled_peak_sessions")
                                                     or budget.get("unverified_client_maxima"))
@@ -2363,6 +2565,25 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         elif amount and not priced:
             failures.append(f"{at} Cost states an amount but this run has no verified price in prices.json; write 'unknown'")
         calculated = worker
+        queue = None
+        remedy = row.get("endpoint_remedy")
+        if remedy and not (today or defaults or guessed or needs_cpu_measurement(model, component, row)
+                           or (robust and robust["action_changes"])):
+            calculated, queue = remedy_check(row, normal)
+        if not same(card.get("queue"), queue):
+            failures.append(f"{at} keep the calculated queue balance from the draft")
+        if row.get("drivers") and decision == "measure first":
+            if amount is not None or card.get("next_limit") != next_limit("unknown"):
+                failures.append(f"{at} unresolved remedy needs unknown cost and next limit")
+            if n == 1 and (first_step(plan) or (out and (Path(out) / "next.json").exists())):
+                failures.append(f"{at} no next.json or endorsed plan for an unresolved remedy. Keep scenarios separate")
+        if calculated and remedy == "change the code" and decision == remedy:
+            if amount == 0 and not (priced and first_step(plan)):
+                failures.append(f"{at} a code change without billing evidence has unknown cost")
+            if change != code_change(component):
+                failures.append(f"{at} use the cited avoidable_work change for this endpoint")
+            if n == 1:
+                failures += check_code_projection(at, normal, component, card, next_plan)
         if n == 1 and not guessed and robust and robust["action_changes"]:
             if decision == "measure first" or isinstance(observation.get("outcome"), dict):
                 calculated = ranged_measurement(robust)
@@ -2409,10 +2630,14 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
             failures.append(f"{at} the change does not reach the target: '{c.get('label') or name}' still fails there (breaks at {point}); say so on the card or add a card for it")
     # One line about the previous run, as compare_runs.py prints it, when there is one.
     since = (cards[0].get("since_last_run") or "")
-    previous = None if model.get("standalone") else compare_runs.previous_run(out)
+    previous = None
     try:
+        if "conversation" in model or not model.get("standalone"):
+            previous = compare_runs.previous_run(out, model)
         line = compare_runs.compare(previous, out)["since_last_run"] if previous else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        if "conversation" in model:
+            failures.append(f"Cannot verify prior card: {exc}")
         line = None
     if previous and line:
         computed["previous_run"] = str(previous)
@@ -2720,6 +2945,10 @@ def main(argv=None):
     plan = art["plan.json"] if isinstance(art["plan.json"], dict) else {}
     docs = {n: art[n] for n in ("REPORT.md", "architecture.md", "decision.md") if art[n]}
     if modelled:
+        if "conversation" in model:
+            failures += compare_runs.check_scope(out, model)
+        elif "hypothetical_mix" in model:
+            failures.append("Hypothetical route shares need a scoped conversation and prior checked run")
         failures += check_citations(repo, model) + check_limits(model) + check_labels(model)
         if model.get("standalone") or "route_import" in model or "cpu_observation" in model:
             import source_model
@@ -2788,6 +3017,8 @@ def main(argv=None):
                 failures.append(f"decision.md is missing; {MAKE['decision.md']}")
     elif art["decision.md"] is not None and args.mode != "card":
         failures.append(f"decision.json is missing; {MAKE['decision.json']}")
+    if args.mode == "card" and "conversation" in model and not failures:
+        computed["fingerprint"] = compare_runs.fingerprint(out)
     return report_failures(out, args.mode, failures, computed)
 
 

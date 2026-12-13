@@ -50,7 +50,7 @@ ENDPOINT_FIELDS = ("per_request", "per_request_mb", "hold_ms", "cpu_ms", "jobs_p
 QUEUEING_MODELS = ("mmc",)
 LATENCY_CURVE = (0.7, 0.8, 0.9, 0.95)  # utilizations at which the p95 latency multiplier is reported
 P95_TAIL = 0.05
-DRIVER_SHARE = 0.5  # an endpoint with at least this share of a component's demand drives it: cut that demand
+DRIVER_SHARE = 0.5  # an endpoint with at least this share of a component's demand drives it, without establishing the remedy
 INPUT_UNITS = {"hold_ms": "ms", "cpu_ms": "ms", "background_cpu_ms": "ms", "background_vcpu": "vCPU",
                "per_request_mb": "MB"}
 LOAD_PER_MONTH = {"second": HOURS_PER_MONTH * 3600, "minute": HOURS_PER_MONTH * 60, "hour": HOURS_PER_MONTH,
@@ -251,6 +251,32 @@ def database_budget(component, components, target=None):
             "reserved": reserve, "peak_sessions": occupied, "unverified_client_maxima": uncertain,
             "available": available, "pools": count, "pool_size_ceiling": ceiling(available),
             "guaranteed_pool_size_ceiling": ceiling(available - worst)}
+
+
+def pool_proposal(request, components, budgets):
+    """Review an input independently of the first failure and of any planned intervention."""
+    if not isinstance(request, dict) or set(request) != {"component", "requested_size", "caller"}:
+        fail("pool_proposal needs component, requested_size and caller citation")
+    name = _text(request["component"], "pool_proposal.component")
+    component = components.get(name, {})
+    pool = component.get("checkout_pool")
+    if not pool or type(request["requested_size"]) is not int or request["requested_size"] != pool.get("proposed_pool_size"):
+        fail("pool_proposal requested_size must match the named checkout_pool.proposed_pool_size")
+    if not any(isinstance(e, dict) and e["cite"] == request["caller"] for e in component.get("evidence", [])):
+        fail("pool_proposal caller must cite checkout evidence on the named pool")
+    count, size, overflow = pool_count(component), pool.get("pool_size"), pool.get("max_overflow")
+    if not count or not size or overflow is None or overflow < 0 or request["requested_size"] <= size:
+        fail("pool_proposal requires a bounded pool, known fleet and proposed increase")
+    bound = checkout_callers(pool)
+    database = components.get(pool.get("downstream"), {})
+    budget = budgets.get(name)
+    return {**request, "pools": count, "current_size": size, "overflow": overflow,
+            "current_total": count * (size + overflow), "proposed_total": count * (request["requested_size"] + overflow),
+            "caller_bound": count * bound if bound is not None else None,
+            "database": database.get("name"), "database_limit": database.get("limit"),
+            "reserved": budget["reserved"] if budget else None,
+            "available": budget["available"] if budget else None,
+            "uncertain_clients": sorted(budget["unverified_client_maxima"]) if budget else []}
 
 
 def validate_checkout_pool(c, where):
@@ -626,6 +652,8 @@ def validate_model(model):
     """Validate and normalize a model in place (the legacy import contract)."""
     if not isinstance(model, dict):
         fail("model must be an object")
+    if "proposal_answer" in model:
+        _text(model["proposal_answer"], "proposal_answer")
     base = model.get("baseline")
     if isinstance(base, dict) and "users" in base:
         _users(base)
@@ -683,6 +711,8 @@ def validate_model(model):
         if c["name"] in names:
             fail(f"duplicate component name '{c['name']}'")
         names.add(c["name"])
+        if "avoidable_work" in c:
+            validate_avoidable_work(c)
     if any(c["type"] == "storage" for c in comps) and "data_gb" not in base:
         fail("storage components need baseline.data_gb")
     if any(c["type"] in RATE_TYPES for c in comps):
@@ -1191,10 +1221,72 @@ def worker_intervention(component, rate, warn):
     return worker_measurement(component)
 
 
+def validate_avoidable_work(c):
+    """A cited mechanism supports a change. Only a scoped comparison supports a numeric saving."""
+    proof = c["avoidable_work"]
+    if not isinstance(proof, dict) or not _evidence_entry(proof) or not proof.get("quote"):
+        fail("avoidable_work needs a citation and verbatim quote of the removable work")
+    _text(proof.get("description"), "avoidable_work.description")
+    rows = c.get("endpoint_work", [])
+    work = next((r for r in rows if r["endpoint"] == proof.get("endpoint")), None)
+    if not work:
+        fail("avoidable_work must name an endpoint using this component")
+    if proof["cite"] == next((e["cite"] for e in c.get("evidence", []) if isinstance(e, dict)), None):
+        fail("avoidable_work needs the operation in source, separate from the limit citation")
+    if "comparison" not in proof:
+        return
+    receipt = proof["comparison"]
+    if not isinstance(receipt, dict) or not _evidence_entry(receipt) or not receipt.get("quote"):
+        fail("avoidable_work.comparison needs a cited JSON observation")
+    sample = json.loads(receipt["quote"])
+    if (not isinstance(sample, dict) or c["type"] != "concurrency" or c.get("basis") != "measured"
+            or sample.get("component") != c["name"] or sample.get("endpoint") != work["endpoint"]
+            or sample.get("change") != proof["description"]):
+        fail("avoidable_work comparison must match the measured component, endpoint and change")
+    before = _number(sample.get("before_ms"), "comparison.before_ms", positive=True)
+    after = _number(sample.get("after_ms"), "comparison.after_ms", positive=True)
+    if before != work["duration_ms"] or after >= before:
+        fail("comparison must reduce the observed mean hold time")
+
+
+def projected_hold(c):
+    proof = c["avoidable_work"]
+    after = json.loads(proof["comparison"]["quote"])["after_ms"]
+    rows = [dict(r, duration_ms=after) if r["endpoint"] == proof["endpoint"] else r
+            for r in c["endpoint_work"]]
+    return _endpoint_rollup(c["type"], rows)[0]["hold_ms"]
+
+
+def endpoint_remedy(c):
+    """Attribution identifies where to investigate. Respect dedicated capacity evidence."""
+    drivers = c.get("drivers")
+    if not drivers or not c.get("endpoint_work"):
+        return None
+    lead = drivers[0]
+    if c.get("avoidable_work", {}).get("endpoint") == lead["endpoint"]:
+        return "change the code"
+    if any("jobs_per_success" in r for r in c["endpoint_work"]):
+        return "measure first"
+    if "worker_dispatch" not in c and "checkout_pool" not in c and lead["share_of_demand"] >= DRIVER_SHARE:
+        return "measure first"
+    return None
+
+
+def queue_balance(row, bound):
+    """At the target mix, compare arrival and service rates on the same worker pool."""
+    work = row.get("endpoint_work")
+    if not work or not all("jobs_per_second" in item for item in work):
+        return None  # A mixture of requests and jobs has no single job duration.
+    jobs = sum(item["jobs_per_second"] for item in work)
+    service = jobs / row["utilization"]
+    raw = 1000 * row["limit"] / jobs
+    return {"arrivals": jobs, "service": service, "growth": max(0, jobs - service),
+            "saturation_ms": raw, "headroom_ms": raw * bound,
+            "slots": math.floor(row["demand"] / bound) + 1}
+
+
 def _action(model, target):
-    """What the target asks for with these inputs: keep when every component stays under the warn level there,
-    otherwise a change to the component at highest utilization there, by cutting the demand of an
-    endpoint that drives at least DRIVER_SHARE of it, or by raising its limit."""
+    """Judge the same intervention evidence at each sensitivity point as at the stated target."""
     base, comps = model["baseline"], {c["name"]: c for c in model["components"]}
     scenario = _scenario_result(model, target, include_endpoint_work=False)
     first = min(model["components"], key=lambda c: _rank(c, base))["name"]
@@ -1202,18 +1294,21 @@ def _action(model, target):
         return {"first_failure": first, "target_ready": scenario["ready"], "action": "keep", "component": None,
                 "intervention": None}
     hit = target_subject(scenario, first)
-    drivers = comps[hit].get("drivers") or []
-    cut = bool(drivers) and drivers[0].get("share_of_demand", 0) >= DRIVER_SHARE
     result = {"first_failure": first, "target_ready": scenario["ready"], "component": hit}
     component = comps[hit]
-    if "worker_dispatch" in component and not cut:
+    remedy = endpoint_remedy(component)
+    if remedy == "measure first":
+        return {**result, "action": remedy, "intervention": None,
+                "remedy_outcome": worker_measurement(component, "removable work and downstream headroom")}
+    if remedy == "change the code":
+        return {**result, "action": "change", "intervention": component["avoidable_work"]["description"]}
+    if "worker_dispatch" in component:
         row = next(r for r in scenario["components"] if r["name"] == hit)
         rate = row["demand"] * 1000 / component["hold_ms"]
         outcome = worker_intervention(component, rate, model.get("warn_at", 0.7))
         return {**result, "action": outcome["action"], "intervention": outcome.get("intervention"),
                 "worker_outcome": outcome}
-    return {**result, "action": "change",
-            "intervention": f"cut the demand of {drivers[0]['endpoint']}" if cut else "raise the limit"}
+    return {**result, "action": "change", "intervention": "raise the limit"}
 
 
 def _plan_of(entry):
@@ -1316,6 +1411,8 @@ def robustness(model, target):
             branch.update(_plan_of(judge(case)) for _, case in _contender_cases(branch_least, branch_most))
             if len(branch) > 1:
                 outcome = {"action": "measure first", "measurements": measurements(branch, (i, key))}
+            elif "remedy_outcome" in changed:
+                outcome = changed["remedy_outcome"]
             elif "worker_outcome" in changed:
                 outcome = changed["worker_outcome"]
             else:
@@ -1691,6 +1788,8 @@ def analyze(model, plan=None, prices=None):
     target = _target(model.get("target"), scenarios)
     result["target"] = _scenario_result(model, target, prices) if target else None
     budgets = {name: database_budget(c, components, result["target"]) for name, c in components.items() if "checkout_pool" in c}
+    if "pool_proposal" in model:
+        result["pool_proposal"] = pool_proposal(model["pool_proposal"], components, budgets)
     if any(budgets.values()):
         result["database_budgets"] = {name: b for name, b in budgets.items() if b is not None}
     if target and model["baseline"]["load"] is not None and (model["baseline"]["status"] in ("assumed", "unknown")
@@ -1700,7 +1799,15 @@ def analyze(model, plan=None, prices=None):
     if target:
         for row in result["target"]["components"]:
             c = components[row["name"]]
-            if "worker_dispatch" in c and row["status"] in ("warn", "fail"):
+            if row["status"] not in ("warn", "fail"):
+                continue
+            remedy = endpoint_remedy(c)
+            if remedy:
+                row["endpoint_remedy"] = remedy
+                balance = queue_balance(row, min(result["warn_at"], threshold))
+                if balance:
+                    row["queue_balance"] = balance
+            elif "worker_dispatch" in c:
                 rate = row["demand"] * 1000 / c["hold_ms"]
                 row["worker_check"] = {"what": "mean worker time", "component": c["name"], "input": "hold_ms",
                                        "threshold": {"operator": "above", "value": c["limit"] * 1000 * result["warn_at"] / rate,

@@ -16,6 +16,8 @@ import tempfile
 
 import capacity_calc
 import check_artifacts
+import compare_runs
+import observations
 import decision_card
 import scan_repo
 import source_model
@@ -30,7 +32,7 @@ def mark(out, name, action):
         stage.record(action, name, out)
 
 
-def draft(out):
+def draft(out, *, guide=False):
     mark(out, "1 read", "end")
     mark(out, "2 traffic", "end")
     mark(out, "3 calculate", "start")
@@ -39,31 +41,82 @@ def draft(out):
     path = out / "decision.draft.json"
     (out / "capacity.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     capacity_calc.emit_card(model, result, path)
-    print(path.read_text(encoding="utf-8"), end="")
+    document = path.read_text(encoding="utf-8")
+    print(document, end="")
+    if guide:
+        for card in json.loads(document)["cards"]:
+            check = card["check_first"]
+            if check["threshold"] is None and decision_card.requires_threshold(check, card["conditional"]):
+                print(decision_card.THRESHOLD_HINT, file=sys.stderr)
 
 
-def project_next(out, card, plan):
-    step = check_artifacts.first_step(plan)
-    subject = card["component"]
-    changes = step.get("changes") if step else None
-    if not step or len(plan["steps"]) != 1 or not isinstance(changes, dict) or subject not in changes:
-        raise ValueError(f"next.json needs one step with changes for '{subject}'")
-    model = capacity_calc.load(out / "model.json")
-    capacity_calc.validate_model(model)
-    model.pop("endpoints", None)  # Apply the proposal to the compiled components.
-    model["components"] = capacity_calc.apply_step(model["components"], step, 1)
-    result = capacity_calc.analyze(model)
-    target = result["target"]
-    if target is None:
-        raise ValueError("model.json needs a target before projecting next.json")
-    failed = [row for row in target["components"] if row["status"] == "fail"]
-    following = max(failed, key=lambda row: row["utilization"])["name"] if failed else result["first_failure"]["component"]
-    if following is None:
-        return check_artifacts.next_limit("none")
-    component = next(c for c in model["components"] if c["name"] == following)
-    row = next(row for row in target["components"] if row["name"] == following)
-    point = check_artifacts.card_break_point(component, result["baseline"], row, target)
-    return check_artifacts.next_limit("known", component, point, bool(failed))
+def import_observations(repo, out, args):
+    """Build a fresh agent model from current source and explicitly selected observations."""
+    path = out / "model.json"
+    if path.exists() or (out / "capacity.json").exists():
+        raise ValueError("Use a fresh run for new evidence. Keep the existing model and card.")
+    if not all((args.service, args.environment, args.workload)) or args.interactive or args.worker_sample:
+        raise ValueError("Use --service, --environment and --workload together for agent imports")
+    scope = dict(service=args.service, environment=args.environment, workload=args.workload)
+    src = source_model.Sources(repo, out)
+    if not args.metrics:
+        args.workload = None  # A scope label alone is not an export column mapping.
+    standalone.validate_traffic_options(args)
+    if args.trace and not args.route_peak:
+        raise ValueError("--trace needs --route-peak and --metrics")
+    if args.route_peak and args.cpu_observation:
+        raise ValueError("Import a route mix and a CPU service in separate scopes")
+    if args.route_peak:
+        model = standalone.routes(args, src, 1, out)
+    elif args.handler:
+        if args.cpu_observation or args.pool:
+            raise ValueError("A handler alone cannot establish a CPU quota or checkout pool")
+        error, quote = check_artifacts.cited_text(repo, args.handler)
+        if error:
+            raise ValueError(error)
+        model = dict(name=scope["workload"], workload_evidence=dict(cite=args.handler, quote=quote.strip()),
+                     components=[], unresolved_inputs=[], baseline=dict(status="unknown", load=None,
+                     load_unit="rps", load_kind="rate", rate_basis="second"))
+        standalone.traffic(args, src, model, out)
+    else:
+        model = source_model.infer(src, 1)
+        if model and not src.pending:
+            standalone.traffic(args, src, model, out)
+            standalone.cpu(src, model, out, args.cpu_observation)
+    if not model or src.pending:
+        raise ValueError(" ".join(src.pending) or "Trace the handler and deployment before importing")
+    model.update(conversation=scope, standalone_version=2)
+    previous = compare_runs.resolve_card(out, model, args.previous)
+    old = {}
+    if previous:
+        old = compare_runs.checked(previous)
+        scope["previous"] = dict(run=previous.name, fingerprint=compare_runs.fingerprint(previous))
+        print(f"Continuing checked run {previous.name}")
+    target = args.target or old.get("target", "10x")
+    if not re.fullmatch(r"[1-9]\d*x", target):
+        raise ValueError("Use a target multiplier such as 10x")
+    model.update(target=target, scenarios=[int(target[:-1])])
+    scope["proposal"] = args.proposal if args.proposal is not None else old.get("conversation", {}).get("proposal")
+    if args.proposal_answer:
+        model["proposal_answer"] = args.proposal_answer
+    if args.mix is not None:
+        if not model.get("route_import") or old.get("route_import") != model["route_import"]:
+            raise ValueError("A hypothetical mix needs the same original exports and pool as a prior checked run")
+        observations.apply_mix(model, json.loads(args.mix, object_pairs_hook=observations.unique))
+    failures = check_artifacts.check_measured_sources(repo, out, model, {}) + compare_runs.check_scope(out, model)
+    if failures:
+        raise ValueError(" ".join(failures))
+    coverage = check_artifacts.load(out, "infra-coverage.json")
+    reviewed = [row for row in coverage["files"] if row.get("read_status") == "complete"]
+    if model.get("standalone"):
+        src.record(coverage)
+        for row in reviewed:
+            row["read_status"] = "complete"
+        standalone.write(out / "infra-coverage.json", coverage)
+    standalone.write(path, model)
+    print(f"Imported {scope['workload']} for {scope['service']} in {scope['environment']} at {target}.")
+    for note in model.get("unresolved_inputs", []):
+        print(note)
 
 
 def finish(repo, out):
@@ -73,12 +126,14 @@ def finish(repo, out):
         capacity_calc.validate_model(model)
         if model["baseline"]["load"] is None or not model["components"]:
             shutil.copyfile(out / "decision.draft.json", path)
+        elif "conversation" in model and model.get("standalone"):
+            standalone.complete(out, model)
     document = check_artifacts.load(out, "decision.json")
     cards = document.get("cards") if isinstance(document, dict) else None
     if isinstance(cards, list) and cards and isinstance(cards[0], dict) and cards[0].get("decision") in check_artifacts.CHANGES:
         plan = check_artifacts.load(out, "next.json")
         if plan is not None:
-            cards[0]["next_limit"] = project_next(out, cards[0], plan)
+            cards[0]["next_limit"] = check_artifacts.project_next(capacity_calc.load(out / "model.json"), cards[0], plan)
             path.write_text(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     status = decision_card.main([str(path)])
     if status:
@@ -125,8 +180,7 @@ def demo_card(repo, fixture):
         (out / "infra-coverage.json").write_text(json.dumps(coverage, indent=1) + "\n")
         main(["traffic", "--repo", str(repo), "--out", str(out)])
         shutil.copy2(fixture / "card-model.json", out / "model.json")
-        if main(["draft", "--repo", str(repo), "--out", str(out)]):
-            return 2
+        draft(out)
     document = json.loads((out / "decision.draft.json").read_text())
     card = document["cards"][0]
     components = {c["name"]: c for c in capacity_calc.load(out / "model.json")["components"]}
@@ -238,10 +292,23 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", nargs="?", choices=("start", "traffic", "draft", "finish", "analyze"))
     standalone.options(parser)
+    group = parser.add_argument_group("traffic: optional scoped observation import")
+    group.add_argument("--service")
+    group.add_argument("--environment")
+    group.add_argument("--previous", type=Path, help="select a checked sibling with the same scope")
+    group.add_argument("--proposal", help="the change the user asked about")
+    group.add_argument("--proposal-answer", help="the agent's current assessment of that change")
+    group.add_argument("--handler", help="path:line when only a workload can be traced")
+    group.add_argument("--trace", help="agent mapping of route names to handler definition path:line")
+    group.add_argument("--mix", help="user-requested hypothetical route shares as a JSON object")
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--demo", action="store_true", help="run the docker_postgres test project end to end")
     args = parser.parse_args(argv)
+    scoped = any(value is not None for value in (args.service, args.environment, args.previous, args.proposal,
+                                                args.proposal_answer, args.handler, args.mix, args.trace))
+    if scoped and args.action != "traffic":
+        parser.error("Use scoped observation flags with traffic")
     if args.demo:
         return demo()
     if not args.action or not args.repo or (args.action != "analyze" and not args.out):
@@ -259,8 +326,10 @@ def main(argv=None):
         if args.action == "traffic":
             mark(out, "1 read", "end")
             mark(out, "2 traffic", "start")
+            if scoped or args.metrics or args.route_peak or args.cpu_observation:
+                import_observations(repo, out, args)
         elif args.action == "draft":
-            draft(out)
+            draft(out, guide=True)
         else:
             return finish(repo, out)
     except (KeyboardInterrupt, EOFError):

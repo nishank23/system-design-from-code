@@ -748,9 +748,54 @@ class PoolCallerTests(CardCommands, unittest.TestCase):
 class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
     """Exercise the installed card commands with the repository and artifacts in their normal locations."""
 
+    def read_infra(self, repo, out):
+        coverage = json.loads((out / "infra-coverage.json").read_text())
+        for entry in coverage["files"]:
+            (repo / entry["path"]).read_text()
+            entry["read_status"] = "complete"
+        (out / "infra-coverage.json").write_text(json.dumps(coverage))
+
+    def test_proposal_and_threshold_guidance_survive_draft_and_finish(self):
+        model = support.artifact("terraform_lambda", "model.json")
+        answer = "Raising concurrency alone leaves the write limit unchanged."
+        model.update(target="10x", proposal_answer=answer)
+        model["baseline"].update(load=1, status="user-provided", source="Operator reports one request/s.")
+        repo, out = self.run_directory("terraform_lambda", model)
+
+        def run(action):
+            return support.run_main(card_workflow.main, [action, "--repo", str(repo), "--out", str(out)])
+
+        for action in ("start", "traffic", "draft"):
+            status, stdout, stderr = run(action)
+            self.assertEqual(status, 0, stdout + stderr)
+            if action == "start":
+                self.read_infra(repo, out)
+        card = json.loads(stdout)["cards"][0]
+        self.assertIn(answer, card["context"])
+        card["context"] += " Assumes a steady workload."
+        self.assertIsNone(card["check_first"]["threshold"])
+        self.assertIn(decision_card.THRESHOLD_HINT, stderr)
+        card["check_first"] = measurement("requests per second", "ingress logs", "busiest minute",
+                                          "at least", 1.75, "rps", outcome="recheck database headroom")
+        for bad in ("1.75 rps", 1.75, {"value": 1.75}, {"value": True, "unit": "rps", "operator": ">"}):
+            broken = fill(card, check={**card["check_first"], "threshold": bad})
+            (out / "decision.json").write_text(json.dumps(document(broken)))
+            status, _, stderr = run("finish")
+            self.assertEqual(status, 1)
+            self.assertIn(decision_card.THRESHOLD_HINT, stderr)
+        write_card(out, card)
+        status, stdout, stderr = run("finish")
+        self.assertEqual(status, 0, stdout + stderr)
+        self.assertIn(answer, (out / "decision.md").read_text())
+        card["context"] = card["context"].replace(answer, "")
+        write_card(out, card)
+        status, stdout, _ = run("finish")
+        self.assertEqual(status, 1)
+        self.assertIn("proposal_answer", stdout)
+
     def test_null_peak_round_trip_on_same_source(self):
         model = support.artifact("terraform_lambda", "model.json")
-        model.update(target="10x")
+        model.update(target="10x", proposal_answer="More concurrency would leave the write ceiling in place.")
         model["baseline"].update(load=None, status="unknown", source=None)
         repo, out = self.run_directory("terraform_lambda", model)
         source = (repo / "infra/main.tf").read_bytes()
@@ -761,11 +806,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
 
         def draft():
             run("start")
-            coverage = json.loads((out / "infra-coverage.json").read_text())
-            for entry in coverage["files"]:
-                (repo / entry["path"]).read_text()
-                entry["read_status"] = "complete"
-            (out / "infra-coverage.json").write_text(json.dumps(coverage))
+            self.read_infra(repo, out)
             run("traffic")
             (out / "model.json").write_text(json.dumps(model))
             run("draft")
@@ -773,6 +814,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
 
         unknown = draft()
         run("finish")
+        self.assertIn(model["proposal_answer"], (out / "decision.md").read_text())
         result = json.loads((out / "capacity.json").read_text())
         self.assertIsNone(result["baseline"]["load"])
         self.assertIsNone(result["target"]["load"])
@@ -1154,20 +1196,28 @@ class MeasuredRoutesCommandTests(CardCommands, unittest.TestCase):
                                 cwd=self.repo, check=True, capture_output=True, text=True)
         self.assertEqual(json.loads(result.stdout)["baseline"], self.model["baseline"])
 
-    def test_measured_holds_make_it_a_code_change_on_the_search_route(self):
+    def test_measured_holds_locate_demand_but_need_evidence_for_a_code_change(self):
         draft = self.emit(self.out)
         capacity = json.loads((self.out / "capacity.json").read_text())
         self.assertNotIn("robustness", capacity)  # nothing is assumed, so no range can move the answer
         self.assertEqual(capacity["first_failure"]["top_driver"]["endpoint"], self.SEARCH)
-        self.assertEqual(draft["decision"], "change the code")
+        self.assertEqual(draft["decision"], "measure first")
         self.assertEqual(draft["break_point"], "253.2 rps")
-        self.assertEqual(draft["change"]["endpoint"], self.SEARCH)
+        self.assertIsNone(draft["change"])
         self.assertIn(f"{self.SEARCH} holds 91% of its demand", draft["context"])
         self.assertIn("10x the measured baseline of 50 rps from metrics/requests.csv:2-25", draft["context"])
-        self.check(self.repo, self.out, fill(draft, change=self.CODE_CHANGE, check=self.HOLD_CHECK, after=UNKNOWN_NEXT))
-        failures = self.check(self.repo, self.out, fill(draft, check=self.HOLD_CHECK, after=UNKNOWN_NEXT,
-                                                        change=None) | {"decision": "measure first"}, success=False)
-        self.assertTrue(any("decision 'measure first' does not match capacity.json" in f for f in failures), failures)
+        self.check(self.repo, self.out, draft)
+        failures = self.check(self.repo, self.out, dict(draft, decision="change the code", change=self.CODE_CHANGE),
+                              success=False)
+        self.assertTrue(any("demand share alone" in f for f in failures), failures)
+        self.model["components"][0]["avoidable_work"] = dict(
+            endpoint=self.SEARCH, cite="app/routes.py:9-10", quote="LEFT JOIN reviews r ON r.product_id = p.id",
+            description=self.CODE_CHANGE["description"])
+        (self.out / "model.json").write_text(json.dumps(self.model))
+        supported = self.emit(self.out)
+        self.assertEqual(supported["decision"], "change the code")
+        self.assertEqual(supported["change"]["endpoint"], self.SEARCH)
+        self.check(self.repo, self.out, supported)
 
     def test_an_assumed_hold_whose_range_flips_the_action_stays_measure_first(self):
         self.assume_hold(20, 200)
@@ -1184,9 +1234,9 @@ class MeasuredRoutesCommandTests(CardCommands, unittest.TestCase):
                               success=False)
         self.assertTrue(any("does not hold across the assumed ranges" in f for f in failures), failures)
 
-    def test_an_assumed_hold_whose_range_cannot_flip_it_is_still_a_code_change(self):
+    def test_stable_failure_does_not_establish_removable_work(self):
         self.assume_hold(60, 200)
-        self.assertEqual(self.emit(self.out)["decision"], "change the code")
+        self.assertEqual(self.emit(self.out)["decision"], "measure first")
 
 
 class ManagedDatabaseCommandTests(CardCommands, unittest.TestCase):
@@ -1272,8 +1322,7 @@ class MeasuredSourceCommandTests(CardCommands, unittest.TestCase):
     def setUp(self):
         model = support.artifact("measured_routes", "model.json")
         self.repo, self.out = self.run_directory("measured_routes", model)
-        self.card = fill(self.emit(self.out), change=MeasuredRoutesCommandTests.CODE_CHANGE,
-                         check=MeasuredRoutesCommandTests.HOLD_CHECK, after=UNKNOWN_NEXT)
+        self.card = self.emit(self.out)
 
     def git(self, *args):
         subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
@@ -1718,15 +1767,19 @@ class RobustnessTests(CardCase):
         self.assertIn("the threshold: below 32 ms changes the action>", draft)
 
     def test_an_intervention_flip_forces_measure_first(self):
-        # POST /orders drives 55% of the pool: the stated fix is to cut its demand. With a 20 ms hold the database
-        # connection limit fails first instead, and the fix becomes raising that limit.
-        model, result = self.capacity(50, HOLD, driven)
+        # Give the sensitivity analysis a specific source-backed action to compare against capacity.
+        def supported(model):
+            driven(model)
+            model["components"][0]["avoidable_work"] = dict(endpoint="POST /orders", cite="app/main.py:11",
+                quote="with engine.connect() as conn:", description="release the checkout before rendering")
+
+        model, result = self.capacity(50, HOLD, supported)
         robust = result["robustness"]
-        self.assertEqual(robust["cases"][0]["intervention"], "cut the demand of POST /orders")
+        self.assertEqual(robust["cases"][0]["intervention"], "release the checkout before rendering")
         self.assertTrue(robust["intervention_changes"])
         text = {**MEASURE,"decision":"change the code","change":CODE_CHANGE["change"],"context":"POST /orders holds 55% of it."}
-        checks = self.assert_card_fails("does not hold across the assumed ranges", 50, text, HOLD, model=driven)
-        self.assertIn("not cut the demand of POST /orders on 'database connection pool'", checks["failures"][0])
+        checks = self.assert_card_fails("does not hold across the assumed ranges", 50, text, HOLD, model=supported)
+        self.assertIn("not release the checkout before rendering on 'database connection pool'", checks["failures"][0])
 
     def test_a_wide_range_that_leaves_the_action_unchanged_keeps_it(self):
         model, result = self.capacity("100x", WIDE_STABLE)
@@ -2222,24 +2275,22 @@ class MeasuredMixTests(unittest.TestCase):
     def draft(self, model):
         return check_artifacts.card_draft(model, capacity_calc.analyze(model), repo=self.repo)
 
-    def test_the_measured_mix_drafts_change_the_code(self):
+    def test_the_measured_mix_drafts_a_profile_without_an_avoidable_operation(self):
         model = mix_model()
         result = capacity_calc.analyze(model)
         self.assertEqual((result["first_failure"]["component"], round(result["first_failure"]["break_load"], 1)),
                          ("pg pool", 268.5))
         self.assertIsNone(result.get("robustness"))  # measured inputs carry no ranges, so nothing can flip
         draft = self.draft(model)
-        self.assertTrue(draft.startswith("## Decision: change the code\n"), draft)
+        self.assertTrue(draft.startswith("## Decision: measure first\n"), draft)
         self.assertIn("GET /reports/sales holds 91% of its demand.", draft)
-        self.assertIn("<fill: `path:line` of the code behind GET /reports/sales", draft)
+        self.assertIn("removable work", draft)
 
-    def test_a_filled_code_change_passes_and_measure_first_is_not_forced(self):
+    def test_a_handler_location_and_unsubstantiated_rollup_are_insufficient(self):
         model = mix_model()
         fresh = [capacity_calc.analyze(json.loads(json.dumps(model)))]
         failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, document(MIX_CODE), fresh, False)
-        self.assertEqual(failures, [])
-        setting = {**MIX_CODE,"decision":"change a setting"}
-        failures, _ = check_artifacts.check_card(self.repo, self.repo / ".scale-plan", model, document(setting), fresh, False)
+        self.assertTrue(any("demand share alone" in f for f in failures), failures)
         self.assertFalse(any("today's load" in f for f in failures), failures)
 
     def test_an_assumed_first_failure_below_todays_load_still_measures_first(self):
@@ -2264,7 +2315,7 @@ class MeasuredMixTests(unittest.TestCase):
         path = "ops/route-metrics.json"
         peak = json.loads((self.repo / path).read_text())["peak_requests_per_second"]
         model["baseline"].update(load=peak, status="measured", source=path)
-        self.assertTrue(self.draft(model).startswith("## Decision: change the code\n"))
+        self.assertTrue(self.draft(model).startswith("## Decision: measure first\n"))
         self.assertIn("the target is 300 rps", self.draft(model))
 
     def test_without_a_driving_endpoint_the_draft_raises_the_limit(self):

@@ -331,8 +331,7 @@ class SparseTelemetryDraftTests(unittest.TestCase):
 
 
 class WorkloadMixDraftTests(unittest.TestCase):
-    """The new mix saturates the pool at 268.5 rps. An observed or user-provided 300 rps peak establishes
-    that the limit is already exceeded. The reference model must draft the key's fix."""
+    """The frozen key expects a fix. Demand attribution alone cannot establish one."""
 
     def model(self, **baseline):
         model = json.loads((HOLDOUT / "workload-mix" / "reference-model.json").read_text())
@@ -341,7 +340,7 @@ class WorkloadMixDraftTests(unittest.TestCase):
             "module.exports = new Pool({ connectionString: process.env.DATABASE_URL, max: 16 });")}]
         return model
 
-    def test_the_reference_model_drafts_change_the_code(self):
+    def test_reference_diagnosis_survives_but_the_historical_remedy_is_unproven(self):
         sys.path.insert(0, str(ROOT / "system-design-from-code/scripts"))
         import check_artifacts
         repo = HOLDOUT / "workload-mix" / "repo"
@@ -361,16 +360,55 @@ class WorkloadMixDraftTests(unittest.TestCase):
                 self.assertFalse(result["target_ready"])
                 self.assertEqual(round(result["first_failure"]["break_load"], 1), key["deterministic"]["break_load"]["value"])
                 draft = check_artifacts.card_draft(model, result, repo=repo)
-                self.assertTrue(draft.startswith("## Decision: change the code\n"), draft)
+                self.assertTrue(draft.startswith("## Decision: measure first\n"), draft)
                 self.assertIn("GET /reports/sales holds 91% of its demand.", draft)
+                self.assertIn("bottleneck identified, remedy unresolved", draft)
                 document = check_artifacts.card_document(model, result, repo=repo)
                 card = document["cards"][0]
-                card["change"].update(path="src/server.js:13",
-                                      description="read the sales report from a daily rollup table instead of scanning orders")
-                card["check_first"].update(what="pool checkout time of GET /reports/sales", source="ops/endpoint-metrics.json",
-                                           window="the peak hour", method="live", outcome="the pool holds",
-                                           threshold={"operator": "below", "value": 60, "unit": "ms"})
-                card["next_limit"] = {"status": "known", "component": "postgres max_connections",
-                                      "label": "database connection limit", "break_point": "1678 rps", "shortfall": False}
+                self.assertIsNone(card["change"])
+                self.assertEqual(card["check_first"]["input"], "residual_utilization")
+                self.assertEqual(card["next_limit"]["status"], "unknown")
                 failures, _ = check_artifacts.check_card(repo, repo / ".scale-plan", model, document, [result], False)
                 self.assertEqual(failures, [])
+
+
+class DevelopmentRemedyTests(unittest.TestCase):
+    """A synthetic source edit and workload independent of the frozen benchmark."""
+
+    def test_attribution_and_source_evidence_have_different_consequences(self):
+        import check_artifacts
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / "app.py").write_text(
+                'pool = Pool(5)\n'
+                '@app.get("/feed")\n'
+                'def feed():\n'
+                '    with pool.connection() as conn:\n'
+                '        rows = conn.execute("SELECT id FROM feed").fetchall()\n'
+                '        unused = tuple(rows)\n'
+                '    return rows\n')
+            pool = dict(name="pool", label="database pool", type="concurrency", basis="measured",
+                        limit=5, limit_factors=[5], evidence=[dict(cite="app.py:1", quote="pool = Pool(5)")])
+            model = dict(name="feed", target="2x", scenarios=[1, 2],
+                         baseline=dict(load=50, load_unit="rps", status="user-provided", source="user: 50 rps"),
+                         components=[pool], endpoints=[dict(name="GET /feed", share=1,
+                                                          components={"pool": dict(hold_ms=60)})])
+            for proven in (False, True):
+                with self.subTest(proven=proven):
+                    if proven:
+                        pool["avoidable_work"] = dict(endpoint="GET /feed", cite="app.py:6",
+                                                      quote="unused = tuple(rows)",
+                                                      description="remove the unused tuple copy")
+                    result = capacity_calc.analyze(model)
+                    self.assertFalse(result["target_ready"])
+                    document = check_artifacts.card_document(model, result, repo=repo)
+                    card = document["cards"][0]
+                    self.assertEqual(card["decision"], "change the code" if proven else "measure first")
+                    self.assertEqual(card["next_limit"]["status"], "unknown")
+                    if proven:
+                        self.assertEqual(card["change"]["path"], "app.py:6")
+                        self.assertEqual(card["change"]["description"], pool["avoidable_work"]["description"])
+                    else:
+                        self.assertIsNone(card["change"])
+                    failures, _ = check_artifacts.check_card(repo, repo / ".scale-plan", model, document, [result], False)
+                    self.assertEqual(failures, [])
