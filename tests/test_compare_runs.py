@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import support
 import capacity_calc
@@ -130,6 +131,30 @@ class CostTests(Case):
 
 
 class PreviousRunTests(Case):
+    def test_automatic_discovery_skips_protected_neighbors_only(self):
+        previous = self.run_dir("20261113T090000Z")
+        current = self.run_dir("20261114T090000Z")
+        protected = self.base / "private"
+        protected.mkdir()
+        is_file = Path.is_file
+
+        def restricted(path):
+            if path.parent == protected:
+                raise PermissionError("private directory")
+            return is_file(path)
+
+        with patch.object(Path, "is_file", restricted):
+            self.assertEqual(compare_runs.previous_run(current), previous)
+            self.assertIsNone(compare_runs.resolve_card(current, {}))
+            with self.assertRaisesRegex(ValueError, "Cannot use previous card"):
+                compare_runs.resolve_card(current, {}, protected)
+
+    def test_untimestamped_draft_without_capacity_skips_sibling_scan(self):
+        draft = self.base / "draft"
+        draft.mkdir()
+        with patch.object(Path, "iterdir", side_effect=AssertionError("unexpected sibling scan")):
+            self.assertIsNone(compare_runs.previous_run(draft))
+
     def test_timestamped_runs_are_ordered_by_name(self):
         names = ("20261113T090000Z", "20261114T090000Z", "20261115T090000Z")
         runs = [self.run_dir(name) for name in names]

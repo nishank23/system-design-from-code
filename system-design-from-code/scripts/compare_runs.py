@@ -80,13 +80,23 @@ def bucket(model):
     return model["baseline"].get("observation", {}).get("bucket_seconds")
 
 
+def _siblings(run, artifact):
+    """A shared output parent can include private directories unrelated to this run."""
+    for path in run.parent.iterdir():
+        try:
+            if path != run and not path.is_symlink() and path.is_dir() and (path / artifact).is_file():
+                yield path
+        except PermissionError:
+            continue
+
+
 def resolve_card(run, model, selected=None):
     """Find a checked sibling in the same scope once. Save its identity for deterministic replay."""
     parent = run.parent
     if selected and (selected.resolve().parent != parent or selected.resolve() == run or selected.is_symlink()):
         raise ValueError("Select a different checked run under the same output parent")
     candidates = [selected.resolve()] if selected else sorted(
-        (d for d in parent.iterdir() if d != run and not d.is_symlink() and (d / "checks.json").is_file()),
+        _siblings(run, "checks.json"),
         key=lambda d: ((d / "capacity.json").stat().st_mtime_ns if (d / "capacity.json").is_file() else 0, d.name),
         reverse=True)
     for path in candidates:
@@ -140,7 +150,7 @@ def previous_run(run, model=None):
             raise ValueError("Previous card changed since this analysis")
         return path
     mine = run / "capacity.json"
-    others = [d for d in run.parent.iterdir() if d.is_dir() and d != run and (d / "capacity.json").is_file()]
+    others = _siblings(run, "capacity.json")
     if RUN_NAME.fullmatch(run.name):
         others = [d for d in others if RUN_NAME.fullmatch(d.name) and d.name < run.name]
         return max(others, key=lambda d: d.name, default=None)
