@@ -2,11 +2,19 @@
 
 [Start here](../README.md) · [Installation help](#installation-help) · [Run offline](#supported-setups) · [Compare changes](#compare-proposed-changes) · [Verify a report](#check-a-saved-report) · [Tests](#tests)
 
-Run the commands below in the downloaded project folder, alongside `install.sh`. The demo and offline analysis use Python 3.9+ and the standard library. A coding assistant uses its own account, permissions and usage limits.
+You can [install with one command](../README.md#install) from your app’s folder. For the Python examples below, use a [downloaded copy](#install-from-a-downloaded-copy) and Python 3.9+. A coding assistant uses its own account, permissions and usage limits.
 
 ## Installation help
 
-Run `python3 --version` in the terminal your assistant uses. Run `sh install.sh --help` for the installation choices.
+The installer uses Git to get the skill from this private GitHub repository. Run `node --version`, `npx --version`, `git --version` and `python3 --version` in your terminal to check what’s installed. You need Node.js 18+ and Python 3.9+.
+
+To see your choices without installing the skill, run the following command.
+
+```sh
+npx github:nishank23/system-design-from-code --help
+```
+
+For OpenCode, run the command in your project folder or give the installer a path, for example `npx github:nishank23/system-design-from-code --opencode "../my app"`.
 
 | Assistant | Where to find the installed `SKILL.md` |
 | --- | --- |
@@ -17,11 +25,30 @@ Run `python3 --version` in the terminal your assistant uses. Run `sh install.sh 
 
 Here, `~` means your home folder.
 
-- **Can’t download?** Check that you’re signed in to a GitHub account with access. If cloning fails but the page opens in your browser, use **Code → Download ZIP**.
+- **Can’t download?** Check that Git can read the repository with `git ls-remote https://github.com/nishank23/system-design-from-code.git HEAD`. If the GitHub page opens in your browser but Git fails, use the [download option](#install-from-a-downloaded-copy).
 - **Can’t see the skill?** Check that the folder printed by the installer contains both `SKILL.md` and `scripts/card_run.py`. Open your app in a new chat. In Codex CLI, try `/skills`. In Antigravity CLI, use `/skills reload`. If you see two copies, check the older skills directories.
-- **Updating?** Run `git pull --ff-only` in your clone or extract a fresh ZIP. Repeat the [install command](../README.md#install) for your assistant. The installer compares file hashes and stops if it detects local changes.
+- **Updating?** Repeat the [npx command](../README.md#install) and choose the same assistant. If you installed from a downloaded copy, get a fresh ZIP or run `git pull --ff-only` in your clone and repeat the steps below. The installer compares file hashes and stops if it detects local changes.
 - **Local changes?** Back up the edited copy outside the skills folder before moving it aside. Reinstall, then review your edits before restoring them.
 - **Removing the skill?** Move only the installed `system-design-from-code` folder out of the skills directory. Your project’s reports stay in place.
+
+### Install from a downloaded copy
+
+If you don’t have Node.js or prefer to work offline, open the [project on GitHub](https://github.com/nishank23/system-design-from-code), select **Code → Download ZIP** and unzip it. You can also use an existing Git clone. Open a terminal in the folder that contains `install.sh` and `README.md`.
+
+Choose one command. For OpenCode, replace `../my app` with the path to your project.
+
+| Assistant | Command |
+| --- | --- |
+| Claude Code | `sh install.sh --claude` |
+| Codex | `sh install.sh --codex` |
+| Google Antigravity | `sh install.sh --antigravity` |
+| OpenCode | `sh install.sh --opencode "../my app"` |
+
+To try the demo offline without installing the skill, run this command in the same folder.
+
+```sh
+python3 -B system-design-from-code/scripts/card_run.py --demo
+```
 
 ## Understand the demo
 

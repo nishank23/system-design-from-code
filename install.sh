@@ -71,7 +71,7 @@ if dest.exists():
         why = "was not installed by install.sh and differs from this checkout"
     if changed:
         sys.exit(f"refusing to overwrite {dest}: it {why} ({', '.join(changed[:5])}"
-                 f"{', ...' if len(changed) > 5 else ''}). Move it aside, then run install.sh again.")
+                 f"{', ...' if len(changed) > 5 else ''}). Move it aside, then run the installer again.")
 dest.parent.mkdir(parents=True, exist_ok=True)
 staged = Path(tempfile.mkdtemp(prefix=".sdfc-install-", dir=dest.parent)) / dest.name
 shutil.copytree(source, staged, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", MANIFEST))

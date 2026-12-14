@@ -1,0 +1,28 @@
+{
+  "name": "@nishank23/system-design-from-code",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Install System Design from Code for your coding assistant.",
+  "license": "MIT",
+  "bin": {
+    "system-design-from-code": "bin/cli.cjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin/cli.cjs",
+    "install.sh",
+    "system-design-from-code/**/*.md",
+    "system-design-from-code/scripts/*.py",
+    "tests/fixtures/docker_postgres/card-model.json",
+    "tests/fixtures/docker_postgres/repo/Dockerfile",
+    "tests/fixtures/docker_postgres/repo/docker-compose.yml",
+    "tests/fixtures/docker_postgres/repo/requirements.txt",
+    "tests/fixtures/docker_postgres/repo/app/*.py",
+    "tests/fixtures/threaded_postgres/card-model.json",
+    "tests/fixtures/threaded_postgres/repo/Dockerfile",
+    "tests/fixtures/threaded_postgres/repo/docker-compose.yml",
+    "tests/fixtures/threaded_postgres/repo/checkout-sample.json"
+  ]
+}

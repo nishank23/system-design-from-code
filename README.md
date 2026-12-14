@@ -4,9 +4,56 @@
 
 This skill gives your AI coding assistant instructions for reviewing your app’s code and settings. It explains where people might have to wait, what you could change and how to check whether that change would help.
 
-**[Install for Claude Code, Codex, Antigravity or OpenCode](#install)**
+[Install](#install) · [See an example](#worked-example) · [Try the demo](#try-the-demo) · [Ask about your app](#ask-your-coding-agent) · [Technical guide](docs/technical-guide.md)
 
-[Try the demo](#try-the-demo) · [Ask about your app](#ask-your-coding-agent) · [Technical guide](docs/technical-guide.md)
+## Install
+
+Open a terminal in your app’s folder. Paste this command and press Enter.
+
+```sh
+npx github:nishank23/system-design-from-code
+```
+
+Choose **1** for Claude Code, **2** for Codex, **3** for Google Antigravity or **4** for OpenCode. When you see `installed`, start a new chat in your app and [ask your first question](#ask-your-coding-agent).
+
+You’ll need Node.js 18+ with `npx`, Python 3.9+ and Git with access to this private repository. Use macOS, Linux or Windows with WSL. [Need help or prefer a ZIP?](docs/technical-guide.md#installation-help)
+
+<details>
+<summary><strong>Skip the menu and install for one assistant</strong></summary>
+
+**Claude Code**
+
+```sh
+npx github:nishank23/system-design-from-code --claude
+```
+
+In a new chat, type `/system-design-from-code` followed by your question.
+
+**Codex**
+
+```sh
+npx github:nishank23/system-design-from-code --codex
+```
+
+In a new chat, type `$system-design-from-code` followed by your question.
+
+**Google Antigravity**
+
+```sh
+npx github:nishank23/system-design-from-code --antigravity
+```
+
+Start a new chat and use the [example question](#ask-your-coding-agent).
+
+**OpenCode**
+
+```sh
+npx github:nishank23/system-design-from-code --opencode
+```
+
+OpenCode installs the skill in the current project only. Open that project in OpenCode and use the [example question](#ask-your-coding-agent).
+
+</details>
 
 ## Worked example
 
@@ -41,10 +88,10 @@ Now there’s a reason to try a higher limit. Check that the database has room, 
 
 ## Try the demo
 
-You can run both examples without an AI account, a database or your own app. [Download the project](#install), open a terminal in the folder containing `install.sh` and run this with Python 3.9 or newer.
+Try both examples before installing the skill. You won’t need an AI account, a database or your own app.
 
 ```sh
-python3 -B system-design-from-code/scripts/card_run.py --demo
+npx github:nishank23/system-design-from-code --demo
 ```
 
 Look for **measure first** in the first example and **change a setting** in the second. Both should say `checks: pass (0 failures)`.
@@ -57,80 +104,6 @@ Look for **measure first** in the first example and **change a setting** in the 
 For a version you can click through, open [docs/challenge.html](docs/challenge.html) in a browser after downloading the project. GitHub shows the file’s source.
 
 </details>
-
-## Install
-
-You’ll need **Python 3.9 or newer** and a terminal on macOS, Linux or Windows with the Windows Subsystem for Linux (WSL). A terminal is the window where you type commands.
-
-### 1. Download the skill
-
-On GitHub, click **Code → Download ZIP**. Unzip the file. Open a terminal in the folder where you see `install.sh` and `README.md` together.
-
-If you’re unsure which folder to use, open the downloaded project in your coding assistant and ask it which folder contains `install.sh`.
-
-<details>
-<summary>Already use Git? Clone the project instead</summary>
-
-```sh
-git clone https://github.com/nishank23/system-design-from-code.git
-cd system-design-from-code
-```
-
-</details>
-
-### 2. Pick your AI assistant
-
-Open one option, paste its command into the terminal and press Enter. When you see `installed` followed by a folder name, you’re ready. [Get help if it didn’t work](docs/technical-guide.md#installation-help)
-
-<details>
-<summary><strong>Claude Code</strong></summary>
-
-```sh
-sh install.sh --claude
-```
-
-Start a new Claude Code chat in your app’s folder. Type `/system-design-from-code` followed by your question.
-
-</details>
-
-<details>
-<summary><strong>Codex</strong></summary>
-
-```sh
-sh install.sh --codex
-```
-
-Start a new Codex chat in your app’s folder. Type `$system-design-from-code` followed by your question.
-
-</details>
-
-<details>
-<summary><strong>Google Antigravity</strong></summary>
-
-```sh
-sh install.sh --antigravity
-```
-
-Open your app’s folder in Antigravity and start a new chat. Use the example below. In the app or command line, you can also type `/system-design-from-code` followed by your question.
-
-</details>
-
-<details>
-<summary><strong>OpenCode</strong></summary>
-
-OpenCode installs the skill in one project. Replace `../my-service` with the path to your app’s folder. Keep the quotes if the path contains spaces.
-
-```sh
-sh install.sh --opencode "../my-service"
-```
-
-Open that project in OpenCode and use the example below.
-
-</details>
-
-### 3. Open your own app
-
-In your AI assistant, switch from the downloaded skill folder to **the project you want to check**. Start a new chat there.
 
 ## Ask your coding agent
 
@@ -248,7 +221,7 @@ Each run saves its files in `.scale-plan/<UTC timestamp>/`. When checking one re
 
 ## Quick start without an agent
 
-For supported Python projects, you can check one service offline. From the downloaded skill folder, replace `./my-service` with the path to your app.
+For supported Python projects, you can check one service offline. From the [downloaded skill folder](docs/technical-guide.md#install-from-a-downloaded-copy), replace `./my-service` with the path to your app.
 
 ```sh
 python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x
