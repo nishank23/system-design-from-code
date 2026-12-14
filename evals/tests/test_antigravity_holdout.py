@@ -94,8 +94,9 @@ class MatchedCardTests(unittest.TestCase):
                 component["ranges"]["per_request"] = {"low": 1, "high": 1}
             evidence.write_json(root / "model.json", model)
             scripts = staged.root / "inputs/skill/scripts"
-            subprocess.run([sys.executable, "-B", str(scripts / "capacity_calc.py"), str(root / "model.json"),
-                            "--emit-card", str(root / "decision.json")], check=True, capture_output=True)
+            draft = subprocess.run([sys.executable, "-B", str(scripts / "capacity_calc.py"), str(root / "model.json"),
+                                    "--emit-card", str(root / "decision.json")], capture_output=True, text=True)
+            self.assertEqual(draft.returncode, 0, draft.stderr)
             decision = evidence.read_json(root / "decision.json")
 
             def fake_agent(command, ws, env, timeout, stdout, stderr):

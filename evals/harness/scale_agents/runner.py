@@ -276,8 +276,9 @@ def container_isolation(adapter: str, box: "sandboxes.DockerSandbox") -> dict:
             (ws / "out").mkdir()
             (ws / "out" / marker).write_text("sibling trial output\n")
         host_tmp.write_text("host /tmp file\n")
+        # Linux and the private tmpfs can both be named /tmp. Probe the host marker and contents there.
         host_paths = sorted({str(HOME), str(TRIALS_ROOT), str(TRIALS_ROOT.resolve()), tempfile.gettempdir(),
-                             str(host_tmp), "/var/folders", "/private", "/Users", str(REPO_ROOT)})
+                             str(host_tmp), "/var/folders", "/private", "/Users", str(REPO_ROOT)} - {"/tmp"})
         seen = {}
         for arm, ws, other in (("treatment", treatment, baseline), ("baseline", baseline, treatment)):
             seen[arm] = box.probe(adapter, ws, host_paths, [markers[other], host_tmp.name])

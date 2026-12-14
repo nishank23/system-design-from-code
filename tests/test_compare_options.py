@@ -48,7 +48,7 @@ class OptionsTests(unittest.TestCase):
         self.assertIsNone(trials["workers"]["after"])
         self.assertEqual(trials["pool"]["after"]["configured_slots"], 60)
         self.assertEqual(trials["pool"]["after"]["pool_demand"], 39.5)
-        self.assertEqual(trials["query"]["after"]["pool_demand"], 12.5)
+        self.assertAlmostEqual(trials["query"]["after"]["pool_demand"], 12.5, places=12)
         self.assertAlmostEqual(trials["cache"]["after"]["pool_demand"], 10.7)
         self.assertEqual(trials["cache"]["monthly_delta_usd"], 25)
         self.assertIsNone(trials["query"]["monthly_delta_usd"])

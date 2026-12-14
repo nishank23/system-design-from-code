@@ -90,8 +90,7 @@ class VisibilityTests(SandboxCase):
         for marker in markers:
             marker.write_text("host\n")
             self.addCleanup(marker.unlink, True)
-        seen = self.box.probe("codex", ws, [str(m) for m in markers] + [tempfile.gettempdir(), "/var/folders",
-                                                                         "/private", str(self.trials)],
+        seen = self.box.probe("codex", ws, [str(m) for m in markers] + ["/var/folders", "/private", str(self.trials)],
                               [m.name for m in markers])
         self.assertEqual(seen["host_paths_visible"], [])
         self.assertEqual(seen["found"], [])
@@ -180,13 +179,15 @@ class ContainerCampaignTests(SandboxCase):
         self.models = str(models)
 
     def test_preflight_verifies_isolation_by_container(self):
-        report = runner.preflight(self.models, ["codex"], sandbox=self.box)
+        with patch.object(tempfile, "gettempdir", return_value="/tmp"):
+            report = runner.preflight(self.models, ["codex"], sandbox=self.box)
         info = report["adapters"]["codex"]
         self.assertEqual(info["isolation"]["status"], "verified_by_container", info["isolation"].get("reason"))
         self.assertEqual(info["cli_path"], "/usr/local/bin/codex")
         self.assertTrue(info["ready"], info["blockers"])
         self.assertEqual(report["model_calls_made"], 0)
         probe = info["isolation"]["evidence"][0]
+        self.assertTrue(any(p.startswith("/tmp/sdfc-host-marker-") for p in probe["host_paths_checked"]))
         self.assertEqual(probe["baseline"]["found"], [])
         self.assertEqual(probe["treatment"]["found"], ["/trial/.agents/skills/system-design-from-code/SKILL.md"])
 
