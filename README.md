@@ -4,13 +4,48 @@
 
 This skill gives your AI coding assistant instructions for reviewing your app’s code and settings. It explains where people might have to wait, what you could change and how to check whether that change would help.
 
-[Install](#install) · [See an example](#worked-example) · [Try the demo](#try-the-demo) · [Ask about your app](#ask-your-coding-agent) · [Technical guide](docs/technical-guide.md)
+[Try the demo](#try-the-demo) · [Install](#install) · [See an example](#worked-example) · [Ask about your app](#ask-your-coding-agent) · [Technical guide](docs/technical-guide.md)
+
+## Try the demo
+
+See what happens when two versions of an online store get the same rush of orders. The demo uses sample code and leaves your project alone. You don’t need a GitHub login, an AI account or a database.
+
+Paste this command into a terminal on macOS, Linux or Windows with WSL. You’ll need Node.js 18+ with `npx`, Git and Python 3.9+.
+
+```bash
+npx github:nishank23/system-design-from-code --demo
+```
+
+If `npx` asks `Ok to proceed?`, check that it lists `github:nishank23/system-design-from-code`, then type `y` and press Enter. It downloads the demo without installing the skill in your assistant.
+
+Look for **measure first** in the first example and **change a setting** in the second. Both should say `checks: pass (0 failures)`. [See why the answers differ](#worked-example).
+
+<details>
+<summary><strong>Try it with Git and Python only</strong></summary>
+
+Run these lines together in Bash. They download a copy into a new folder called `scale-demo` and run the same two examples.
+
+```bash
+git clone --depth 1 https://github.com/nishank23/system-design-from-code.git scale-demo &&
+  python3 -B scale-demo/system-design-from-code/scripts/card_run.py --demo
+```
+
+</details>
+
+<details>
+<summary><strong>Watch the demo instead</strong></summary>
+
+![The demo recommends measuring first in one example and testing a larger pool in the other.](docs/demo.gif)
+
+For a version you can click through, open [docs/challenge.html](docs/challenge.html) in a browser after downloading the project. GitHub shows the file’s source.
+
+</details>
 
 ## Install
 
-Open a terminal in your app’s folder. Paste this command and press Enter.
+Open a terminal in your app’s folder. To install the skill for your coding assistant, run the command without `--demo`.
 
-```sh
+```bash
 npx github:nishank23/system-design-from-code
 ```
 
@@ -18,14 +53,14 @@ npx github:nishank23/system-design-from-code
 2. Type your assistant’s number and press Enter. Choose **1** for Claude Code, **2** for Codex, **3** for Google Antigravity or **4** for OpenCode (this project only).
 3. When you see `installed`, start a new chat in your app and [ask your first question](#ask-your-coding-agent).
 
-You’ll need Node.js 18+ with `npx`, Python 3.9+ and Git with access to this private repository. Use macOS, Linux or Windows with WSL. [Need help or prefer a ZIP?](docs/technical-guide.md#installation-help)
+You’ll need Node.js 18+ with `npx`, Git and Python 3.9+. [Need help or prefer a ZIP?](docs/technical-guide.md#installation-help)
 
 <details>
 <summary><strong>Skip the menu and install for one assistant</strong></summary>
 
 **Claude Code**
 
-```sh
+```bash
 npx github:nishank23/system-design-from-code --claude
 ```
 
@@ -33,7 +68,7 @@ In a new chat, type `/system-design-from-code` followed by your question.
 
 **Codex**
 
-```sh
+```bash
 npx github:nishank23/system-design-from-code --codex
 ```
 
@@ -41,7 +76,7 @@ In a new chat, type `$system-design-from-code` followed by your question.
 
 **Google Antigravity**
 
-```sh
+```bash
 npx github:nishank23/system-design-from-code --antigravity
 ```
 
@@ -49,7 +84,7 @@ Start a new chat and use the [example question](#ask-your-coding-agent).
 
 **OpenCode**
 
-```sh
+```bash
 npx github:nishank23/system-design-from-code --opencode
 ```
 
@@ -85,25 +120,6 @@ Exactly. Changing the database setting leaves the app able to look up four order
 Suppose the app can now start many more lookups at once. In a test of this version, one part of the app used all ten connections available to it while 40 requests waited.
 
 Now there’s a reason to try a higher limit. Check that the database has room, then see if the wait gets shorter. [See the numbers behind both answers](#how-answers-are-checked).
-
-</details>
-
-## Try the demo
-
-Try both examples before installing the skill. You won’t need an AI account, a database or your own app.
-
-```sh
-npx github:nishank23/system-design-from-code --demo
-```
-
-Look for **measure first** in the first example and **change a setting** in the second. Both should say `checks: pass (0 failures)`.
-
-<details>
-<summary><strong>Watch the demo instead</strong></summary>
-
-![The demo recommends measuring first in one example and testing a larger pool in the other.](docs/demo.gif)
-
-For a version you can click through, open [docs/challenge.html](docs/challenge.html) in a browser after downloading the project. GitHub shows the file’s source.
 
 </details>
 

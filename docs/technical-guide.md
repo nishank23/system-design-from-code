@@ -6,11 +6,11 @@ You can [install with one command](../README.md#install) from your app’s folde
 
 ## Installation help
 
-The installer uses Git to get the skill from this private GitHub repository. Run `node --version`, `npx --version`, `git --version` and `python3 --version` in your terminal to check what’s installed. You need Node.js 18+ and Python 3.9+.
+The [demo](../README.md#try-the-demo) and installer download the skill from a public GitHub repository. You can run both without signing in. Run `node --version`, `npx --version`, `git --version` and `python3 --version` in your terminal to check what’s installed. You need Node.js 18+ and Python 3.9+.
 
 To see your choices without installing the skill, run the following command.
 
-```sh
+```bash
 npx github:nishank23/system-design-from-code --help
 ```
 
