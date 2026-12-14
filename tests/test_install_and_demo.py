@@ -25,7 +25,8 @@ class InstallTests(unittest.TestCase):
 
     def test_installs_for_each_agent_and_updates_an_unchanged_copy(self):
         (self.home / "project").mkdir()
-        for args, folder in ((["--claude"], ".claude/skills"), (["--codex"], ".codex/skills"),
+        for args, folder in ((["--claude"], ".claude/skills"), (["--codex"], ".agents/skills"),
+                             (["--antigravity"], ".gemini/config/skills"),
                              (["--opencode", str(self.home / "project")], "project/.opencode/skills")):
             with self.subTest(agent=args[0]):
                 skill = self.home / folder / "system-design-from-code"
@@ -35,6 +36,24 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual((skill / "SKILL.md").read_bytes(), (ROOT / "system-design-from-code/SKILL.md").read_bytes())
                 self.assertTrue((skill / "scripts/card_run.py").is_file())
                 self.assertFalse(list(skill.rglob("__pycache__")))
+
+    def test_codex_updates_existing_install_without_creating_a_second_copy(self):
+        self.assertEqual(self.install("--codex").returncode, 0)
+        current = self.home / ".agents/skills/system-design-from-code"
+        legacy = self.home / ".codex/skills/system-design-from-code"
+        legacy.parent.mkdir(parents=True)
+        current.rename(legacy)
+        done = self.install("--codex")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(str(legacy), done.stdout)
+        self.assertFalse(current.exists())
+
+    def test_help_lists_agent_choices_without_installing(self):
+        done = self.install("--help")
+        self.assertEqual(done.returncode, 0)
+        for flag in ("--claude", "--codex", "--antigravity", "--opencode"):
+            self.assertIn(flag, done.stdout)
+        self.assertFalse(list(self.home.iterdir()))
 
     def test_refuses_to_overwrite_a_changed_copy(self):
         self.assertEqual(self.install("--claude").returncode, 0)
@@ -55,7 +74,8 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((foreign / "SKILL.md").read_text(), "an older skill\n")
 
     def test_needs_exactly_one_agent(self):
-        for args in ([], ["--claude", "--codex"], ["--opencode"], ["--opencode", str(self.home / "missing")]):
+        for args in ([], ["--claude", "--codex"], ["--antigravity", "--codex"],
+                     ["--opencode"], ["--opencode", str(self.home / "missing")]):
             with self.subTest(args=args):
                 self.assertEqual(self.install(*args).returncode, 2)
 
