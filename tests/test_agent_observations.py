@@ -141,9 +141,14 @@ class AgentObservations(unittest.TestCase):
         card = self.read("decision")["cards"][0]
         self.assertNotIn("200", card["context"])
         self.assertIn("39.5 of 20", card["context"])
-        self.assertIn("Agent interpretation (unverified)", (self.out / "decision.md").read_text())
+        self.assertNotIn("interpretation", card)
+        self.assertNotIn("Check whether checkout wait", (self.out / "decision.md").read_text())
         model = self.read("model")
         for answer in ("The pool has 200 slots, so the current deployment can safely handle 500 requests/s.",
+                       "The pool has two hundred slots and will absorb the entire surge without changes.",
+                       "There is ample headroom. Proceed with the rollout today.",
+                       "Proceed with deployment.", "We have forty-five connections.",
+                       "Do not assume it is safe. Deploy anyway.",
                        "The deployment can handle the target.", "Double the pool now."):
             model["proposal_answer"] = answer
             (self.out / "model.json").write_text(json.dumps(model))
@@ -152,3 +157,15 @@ class AgentObservations(unittest.TestCase):
             (self.out / "decision.json").write_text(json.dumps({"cards": [card]}))
             for stage in ("finish", "check"):
                 self.assertIn("proposal_answer", self.stage(stage, ok=False))
+
+    def test_caution_is_preserved_only_in_the_model(self):
+        note = "Do not assume it is safe to increase the pool before measuring checkout waits."
+        result = self.turn("cautious", *self.exports, "--proposal-answer", note)
+        self.assertEqual(self.read("model")["proposal_answer"], note)
+        self.assertNotIn(note, result)
+        doc = self.read("decision")
+        self.assertNotIn("interpretation", doc["cards"][0])
+        self.assertNotIn(note, (self.out / "decision.md").read_text())
+        doc["cards"][0]["interpretation"] = note
+        (self.out / "decision.json").write_text(json.dumps(doc))
+        self.assertIn("proposal_answer", self.stage("check", ok=False))

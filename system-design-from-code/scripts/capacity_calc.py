@@ -845,6 +845,15 @@ def break_multiplier(c, base):
     return m
 
 
+def _headroom_multiplier(c, base, threshold):
+    """Solve at the reduced limit. Fixed CPU draw and curved demand do not scale linearly."""
+    limit = c["limit"] * threshold
+    if c["type"] == "cpu" and c.get("background_vcpu", 0) >= limit and base["load"]:
+        return 0.0
+    m = break_multiplier({**c, "limit": limit}, base)
+    return None if m is None or math.isinf(m) else m
+
+
 def _rank(c, base):
     """First-failure key: the baseline load (load units) at which c breaks under shared scaling.
     With load > 0 this orders exactly like the multiplier. With load 0, throughput and per-second
@@ -1004,7 +1013,9 @@ def _failure(components, base, threshold):
         return {**out, "status": "no baseline load; break_load is the absolute break point, multipliers are undefined"}
     if "users" in base:
         out["break_users"] = _break_users(base, multiplier)
-    return {**out, "multiplier": multiplier, "safe_multiplier": multiplier * threshold,
+    # A different component may cross the headroom threshold before the first saturation.
+    boundaries = (_headroom_multiplier(x, base, threshold) for x in components)
+    return {**out, "multiplier": multiplier, "safe_multiplier": min((m for m in boundaries if m is not None), default=None),
             "status": "modeled linear break point"}
 
 
@@ -1516,7 +1527,7 @@ def _scenario_result(model, scenario, prices=None, *, include_endpoint_work=True
                      "utilization": u, "ready": None if u is None else u < threshold,
                      "status": "unknown" if u is None else "fail" if u >= 1 else ("warn" if u >= warn else "ok"),
                      "demand_status": "peak load unknown" if d is None else "no demand under this scenario" if d == 0 else "modeled demand",
-                     "break_multiplier": m, "safe_multiplier": None if m is None else m * threshold,
+                     "break_multiplier": m, "safe_multiplier": _headroom_multiplier(c, base, threshold),
                      **({"break_users": _break_users(base, m)} if "users" in base else {}),
                      BREAK_KEYS[c["type"]]: break_point(c, base),
                      **({"break_range": _spread(c, lambda v: break_point(v, base)),

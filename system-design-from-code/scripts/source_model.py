@@ -4,7 +4,7 @@ import json
 import math
 from pathlib import Path
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import capacity_calc
 import check_artifacts
@@ -257,6 +257,22 @@ def flask_query(src, root, path, app, requested, choose):
     return db, settings, evidence
 
 
+def may_use_host(value, host):
+    """Match the complete host. Ambiguous connection targets require review."""
+    if "://" not in value and not value.startswith("//"):
+        return bool(re.search(rf"(?:^|@|,|\bhost=){re.escape(host)}\.?($|[:/,\s])", value, re.I))
+    try:
+        url = urlsplit(value)
+        peer = url.hostname
+        options = parse_qs(url.query, keep_blank_values=True)
+        if (not peer or url.port == 0 or "," in url.netloc or "%" in peer
+                or {"host", "hostaddr", "service"} & options.keys()):
+            return True
+        return peer.rstrip(".") == host
+    except ValueError:
+        return True
+
+
 def postgres(src, compose, requested, choose):
     services = compose_services(src, compose)
     choices = {k: s for k, s in services.items() if "build" in s}
@@ -329,8 +345,7 @@ def postgres(src, compose, requested, choose):
     elif command:
         raise Unsupported(f"Resolve Postgres command overrides at {compose}:{pg_line}.")
     shared = [k for k, s in services.items() if k not in (name, host) and
-              (any(f"@{host}" in v.lower() or f"//{host}" in v.lower() or v.lower() == host for v, _ in s.values())
-               or "env_file" in s or any("$" in v for v, _ in s.values())
+              ("env_file" in s or any("$" in v or may_use_host(v, host) for v, _ in s.values())
                or ("build" in s and Path(s["build"][0]) == Path(context) and "environment.DATABASE_URL" not in s))]
     if shared or set(server) - {"_line", "command", "image", "environment", "volumes", "ports", "cpus", "mem_limit",
                                 "environment.POSTGRES_USER", "environment.POSTGRES_PASSWORD", "environment.POSTGRES_DB"}:

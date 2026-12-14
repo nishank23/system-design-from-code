@@ -1313,33 +1313,37 @@ def peak_measurement(unit, limit=None, *, standalone=False):
 
 
 def proposal_fields(model):
-    """Keep requests and agent reasoning out of the calculated explanation."""
+    """Only the request and workload selection belong on the checked card."""
     fields = {}
     proposal = model.get("conversation", {}).get("proposal")
     if proposal:
         fields["request"] = proposal
     if model.get("selection"):
         fields["selection"] = model["selection"]
-    if model.get("proposal_answer"):
-        fields["interpretation"] = model["proposal_answer"]
     return fields
 
 
 def check_interpretation(model, card):
-    """Reject obvious competing claims. Free text is never evidence of readiness."""
+    """Flag common contradictions in the optional note. It stays in model.json."""
     answer = model.get("proposal_answer")
     if not isinstance(answer, str):
         return []
     note = " ".join(answer.lower().split())
     # Leave numeric results to the calculator, including when the target is unknown.
-    if (re.search(r"\d[\d.,]*\s*(?:%|x\b|rps|requests?\b|req/|jobs?\b|slots?\b|connections?\b|ms\b|workers?\b)", note)
+    if (re.search(r"(?:\d[\d.,]*\s*|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+                  r"(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|"
+                  r"hundred|thousand|million)\s+)"
+                  r"(?:%|x\b|rps|requests?\b|req/|jobs?\b|slots?\b|connections?\b|ms\b|workers?\b)", note)
             or re.search(r"\b(?:capacity|limit|pool(?:_size| size)?|breakpoint|throughput|demand)\s*(?:is|of|has|=|:)\s*\d", note)):
         return ["proposal_answer must leave quantities to the model and calculated fields"]
+    # A warning about an assumption does not excuse a separate rollout instruction.
+    note = re.sub(r"\b(?:(?:do not|don't|never) assume (?:that )?(?:it is |it's )?|not )safe\b", "", note)
     if re.search(r"\b(?:safe(?:ly)?|guaranteed|production.ready|target.ready|can (?:handle|sustain|serve)|"
+                 r"(?:ample|sufficient|enough) headroom|"
                  r"(?:fits|meets|handles|exceeds|fails|supports) (?:the |this )?target|no bottleneck|enough capacity)\b", note):
         return ["proposal_answer cannot declare capacity or readiness. Explain the mechanism and what to measure"]
     if card.get("decision") not in CHANGES and re.search(
-            r"(?:^|[.!?] |\b(?:should|recommend|must) )(?:yes|increase|raise|double|"
+            r"(?:^|[.!?;:] |\b(?:should|recommend|must) )(?:yes|increase|raise|double|proceed|roll out|approve|"
             r"resize|deploy|ship|upgrade|add|scale up)\b|\brecommend (?:increasing|raising|doubling|adding)\b", note):
         return ["proposal_answer cannot recommend a change on a keep or measure-first card"]
     return []
@@ -2341,7 +2345,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
         for i, card in enumerate(cards):
             expected = proposal_fields(normal) if i == 0 else {}
             if {k: card[k] for k in ("request", "interpretation", "selection") if k in card} != expected:
-                failures.append(f"{where} card {i + 1} must preserve the selection, proposal and proposal_answer from the draft")
+                failures.append(f"{where} card {i + 1} must preserve the selection and request. Keep proposal_answer in model.json only")
     if normal and not normal["components"] and fresh and fresh[0].get("target"):
         card = unknown_limit_card(normal, fresh[0])
         if document != {"cards": [card]}:
@@ -2384,7 +2388,7 @@ def check_card(repo, out, model, document, fresh, priced, plan=None):
                 failures.append(f"{at} keep the scoped proposal, measurement and scenario from the draft")
         if n == 1 and normal and "pool_proposal" in normal and fresh and judged:
             expected = card_document(normal, fresh[0], plan=plan)["cards"][0]
-            for key in ("pool_proposal", "context", "interpretation", "pool_note"):
+            for key in ("pool_proposal", "context", "pool_note"):
                 if not same(card.get(key), expected.get(key)):
                     failures.append(f"{at} keep the generated pool_proposal and {key} from the draft")
             proposal = expected["pool_proposal"]

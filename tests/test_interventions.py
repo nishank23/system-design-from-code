@@ -89,9 +89,11 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual(card["queue"], dict(arrivals=50, service=32, growth=18, saturation_ms=160, headroom_ms=112, slots=18))
         self.assertEqual(card["check_first"]["threshold"], dict(operator="below", value=112, unit="ms/job"))
         text = self.finish(card)
-        for part in ("50 jobs/s", "Backlog grows by 18 jobs/s", "Below 112 ms/job", "18 slots", "Gunicorn"):
+        for part in ("50 jobs/s", "Backlog grows by 18 jobs/s", "Below 112 ms/job", "18 slots"):
             self.assertIn(part, text)
         self.cli("check")
+        self.assertIn("Gunicorn", json.loads((self.out / "model.json").read_text())["proposal_answer"])
+        self.assertNotIn(self.model["proposal_answer"], text)
         self.assertFalse((self.out / "next.json").exists())
         wrong = dict(card, decision="change a setting",
                      change=dict(setting="workers", old=3, new=6, path="gunicorn.conf.py:2"))
@@ -124,6 +126,24 @@ class InterventionTests(unittest.TestCase):
                     self.assertEqual(queue["break_arrival_rate"], 128)
                 if ms == 100:
                     self.assertEqual(queue["break_arrival_rate"], 320)
+
+    def test_shared_queue_weights_duration_by_successful_job_count(self):
+        def producer(route, share, success, jobs, ms):
+            fanout = dict(value=jobs, basis="measured", source="synthetic queue counters")
+            return dict(name=route, share=share, success_rate=success, components={
+                "web": dict(hold_ms=6), "receipt workers": dict(hold_ms=ms, jobs_per_success=fanout)})
+
+        self.model["endpoints"] = [producer("POST /orders", 0.6, 0.75, 1, 40),
+                                   producer("POST /bulk", 0.4, 0.5, 2, 80)]
+        for workers in (3, 6):
+            self.web.update(limit=workers, limit_factors=[workers])
+            _, queue = capacity_calc.analyze(self.model)["target"]["components"]
+            # 90 jobs/s at 40 ms and 80 jobs/s at 80 ms occupy ten slots.
+            self.assertAlmostEqual(queue["demand"], 10)
+            balance = queue["queue_balance"]
+            self.assertEqual(balance["slots"], 15)
+            for key, value in (("arrivals", 170), ("service", 136), ("growth", 34)):
+                self.assertAlmostEqual(balance[key], value)
 
     def test_dispatch_evidence_supports_capacity_even_for_one_route(self):
         # Isolate the request-serving tier. Its single producer is not evidence of wasted work.

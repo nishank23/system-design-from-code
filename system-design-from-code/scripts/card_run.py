@@ -311,7 +311,7 @@ def main(argv=None):
     group.add_argument("--environment")
     group.add_argument("--previous", type=Path, help="select a checked sibling with the same scope")
     group.add_argument("--proposal", help="the change the user asked about")
-    group.add_argument("--proposal-answer", help="the agent's current assessment of that change")
+    group.add_argument("--proposal-answer", help="optional reasoning note kept in model.json only")
     group.add_argument("--handler", help="path:line when only a workload can be traced")
     group.add_argument("--trace", help="agent mapping of route names to handler definition path:line")
     group.add_argument("--mix", help="user-requested hypothetical route shares as a JSON object")

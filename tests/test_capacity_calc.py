@@ -470,10 +470,12 @@ class CurveTests(unittest.TestCase):
         self.assertAlmostEqual(ten["demand"], 200)  # 10x load x 10x cost per request
         self.assertEqual(ten["status"], "fail")
         self.assertAlmostEqual(ten["break_multiplier"], math.sqrt(12.5))
+        self.assertAlmostEqual(ten["safe_multiplier"], math.sqrt(12.5 * 0.7))
         self.assertAlmostEqual(ten["break_load"], 25)  # at today's data size
         failure = result["first_failure"]
         self.assertEqual(failure["component"], self.TABLE)
         self.assertAlmostEqual(failure["break_load"], 2 * math.sqrt(12.5))
+        self.assertAlmostEqual(failure["safe_multiplier"], math.sqrt(12.5 * 0.7))
         self.assertTrue(any(w.startswith(f"Curve on '{self.TABLE}'") for w in result["warnings"]))
 
     def test_curve_follows_its_own_scenario_factor(self):
@@ -1595,6 +1597,9 @@ class CpuTests(unittest.TestCase):
         saturated = capacity_calc.analyze(cpu_model(background_vcpu=1.2))
         self.assertEqual(row(saturated, "1x", "app cpu")["break_arrival_rate"], 0)
         self.assertEqual(saturated["first_failure"]["component"], "app cpu")
+        idle = capacity_calc.analyze(cpu_model(background_vcpu=0.7))
+        self.assertEqual(idle["first_failure"]["safe_multiplier"], 0)
+        self.assertAlmostEqual(idle["first_failure"]["break_load"], 150)
 
     def test_wall_time_is_never_cpu_time(self):
         for where, change in (("component", lambda m: m["components"][1].update(hold_ms=5)),
@@ -1617,6 +1622,28 @@ class CpuTests(unittest.TestCase):
         self.assertAlmostEqual(cpu["cpu_ms"], 2.6)  # 0.8 x 1 + 0.2 x 9
         self.assertEqual(cpu["top_driver"]["endpoint"], "POST /render")  # 1.8 of 2.6
         self.assertAlmostEqual(cpu["break_arrival_rate"], 1000 / 2.6)
+
+        # Shared CPU costs 3.6 ms per request plus 0.2 vCPU per replica.
+        model["components"][0]["hold_ms"] = 40
+        app = model["components"][1]
+        app.update(instances=3, background_cpu_ms=1, background_vcpu=0.2)
+        result = capacity_calc.analyze(model)
+        cpu = row(result, "10x", "app cpu")
+        self.assertAlmostEqual(cpu["demand"], 1.4)
+        self.assertAlmostEqual(cpu["break_arrival_rate"], 2400 / 3.6)
+        self.assertEqual(result["first_failure"]["component"], "app cpu")
+        # Only 0.5 vCPU per replica remains for request work at 70% utilization.
+        self.assertAlmostEqual(cpu["safe_multiplier"] * 100, 1500 / 3.6)
+        self.assertAlmostEqual(result["first_failure"]["safe_multiplier"], cpu["safe_multiplier"])
+        app["instances"] = 5
+        mixed = capacity_calc.analyze(model)["first_failure"]
+        self.assertEqual(mixed["component"], "db pool")
+        self.assertAlmostEqual(mixed["safe_multiplier"] * 100, 2500 / 3.6)  # CPU warns before the pool
+        app["instances"] = 6
+        scaled = capacity_calc.analyze(model)
+        self.assertAlmostEqual(row(scaled, "10x", "app cpu")["demand"], 0.8)
+        self.assertEqual(scaled["first_failure"]["component"], "db pool")
+        self.assertEqual(scaled["first_failure"]["break_load"], 1000)
 
     def test_ranges_and_sensitivity_cover_cpu_time(self):
         model = cpu_model()

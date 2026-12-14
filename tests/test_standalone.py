@@ -255,3 +255,20 @@ class StandaloneTests(unittest.TestCase):
         compose.write_text(compose.read_text().replace("build: ./ui", "build: ./ui\n    environment:\n"
                                                       "      DATABASE_URL: postgresql://app@db:5432/other"))
         self.assertIn("overlapping sessions", self.invoke(*args, status=2))
+
+    def test_distinct_database_with_shared_name_prefix(self):
+        compose = self.repo / "docker-compose.yml"
+        original = compose.read_text()
+        for peer in ("postgresql://reader@db_archive:5432/other", "postgresql://db_archive/other",
+                     "postgresql://db:secret@db_archive/other",
+                     "postgresql://db_archive/other?application_name=reports"):
+            compose.write_text(original.replace("  db:\n", "  reports:\n    environment:\n"
+                               f"      DATABASE_URL: {peer}\n  db_archive:\n    image: postgres:16\n  db:\n"))
+            self.assertIn("Decision: keep", self.invoke("--peak-rps", "20"))
+        for peer in ("postgresql://reader@DB:5432/other", "postgresql://db/other", "db:5432",
+                     "postgresql://archive/other?host=db", "postgresql://db,archive/other", "${REPORT_URL}",
+                     "host=db port=5432", "//reader@db/other", "postgresql://archive/other?service=app",
+                     "host=archive,db", "postgresql://archive:invalid/other", "postgresql://db:6432/other"):
+            compose.write_text(original.replace("  db:\n", "  reports:\n    environment:\n"
+                               f"      DATABASE_URL: {peer}\n  db:\n"))
+            self.assertIn("overlapping sessions", self.invoke("--peak-rps", "20", status=2), peer)

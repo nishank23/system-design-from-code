@@ -676,6 +676,28 @@ class PoolCallerTests(CardCommands, unittest.TestCase):
         budget = capacity_calc.analyze(model)["database_budgets"][POOL_NAME]
         self.assertEqual(budget["unverified_client_maxima"], {"reports": 96})
 
+    def test_three_clients_budget_target_overlap_and_autoscaling_together(self):
+        model = self.shared_model()
+        reports = model["components"][-1]
+        exports = copy.deepcopy(reports)
+        exports.update(name="exports", limit=24, limit_factors=[2, 12, {
+            "replicas": 1, "max_replicas": 3, "cite": "exports.yml:1", "quote": "maxReplicas: 3"}])
+        del exports["checkout_pool"]["peak_sessions"]
+        exports["checkout_pool"].update(workers=2, replicas=1, max_overflow=2)
+        model["components"].append(exports)
+        reports["per_request"] = 1.5
+        pool = reports["checkout_pool"]
+        for key, name in (("peak_sessions", "reporting-current.json"), ("target_overlap", "reporting-overlap.json")):
+            receipt = support.FIXTURES / "threaded_postgres/shared" / name
+            pool[key] = {"cite": f"{name}:1", "quote": receipt.read_text().strip()}
+        budget = capacity_calc.analyze(model)["database_budgets"][POOL_NAME]
+        self.assertEqual(budget["modeled_peak_sessions"], {"reports": 120})
+        self.assertEqual(budget["unverified_client_maxima"], {"exports": 72})
+        self.assertEqual(budget["guaranteed_pool_size_ceiling"], 12)  # (250 - 10 - 120 - 72) / 4
+        del pool["target_overlap"]
+        budget = capacity_calc.analyze(model)["database_budgets"][POOL_NAME]
+        self.assertEqual(budget["guaranteed_pool_size_ceiling"], 2)  # reserve all 160 report slots
+
     def test_unmeasured_overlap_irrelevant_to_a_safe_proposal(self):
         model = self.shared_model()
         web, _, peer = model["components"]
@@ -772,7 +794,7 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
                 self.read_infra(repo, out)
         card = json.loads(stdout)["cards"][0]
         self.assertNotIn(answer, card["context"])
-        self.assertEqual(answer, card["interpretation"])
+        self.assertNotIn("interpretation", card)
         card["context"] += " Assumes a steady workload."
         self.assertIsNone(card["check_first"]["threshold"])
         self.assertIn(decision_card.THRESHOLD_HINT, stderr)
@@ -787,8 +809,9 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
         write_card(out, card)
         status, stdout, stderr = run("finish")
         self.assertEqual(status, 0, stdout + stderr)
-        self.assertIn(answer, (out / "decision.md").read_text())
-        del card["interpretation"]
+        self.assertNotIn(answer, (out / "decision.md").read_text())
+        self.assertEqual(json.loads((out / "model.json").read_text())["proposal_answer"], answer)
+        card["interpretation"] = answer
         write_card(out, card)
         status, stdout, _ = run("finish")
         self.assertEqual(status, 1)
@@ -815,7 +838,8 @@ class RelativeTargetCommandTests(CardCommands, unittest.TestCase):
 
         unknown = draft()
         run("finish")
-        self.assertIn(model["proposal_answer"], (out / "decision.md").read_text())
+        self.assertNotIn(model["proposal_answer"], (out / "decision.md").read_text())
+        self.assertEqual(json.loads((out / "model.json").read_text())["proposal_answer"], model["proposal_answer"])
         result = json.loads((out / "capacity.json").read_text())
         self.assertIsNone(result["baseline"]["load"])
         self.assertIsNone(result["target"]["load"])

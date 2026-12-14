@@ -192,7 +192,7 @@ def first_failure_html(capacity):
     lines = [f'<p class="big">{esc(failure.get("component") or "none modeled")}</p>',
              f'<p>Breaks at {figure(num(failure.get("break_load"), failure.get("break_load_unit") or ""))}</p>',
              f'<p>Multiplier {figure(times(failure.get("multiplier")))}'
-             f' · with headroom {figure(times(failure.get("safe_multiplier")))}</p>']
+             f' · headroom boundary across components {figure(times(failure.get("safe_multiplier")))}</p>']
     unit = failure.get("break_load_unit") or ""
     span = obj(failure.get("break_load_range"))
     if span and span.get("low") != span.get("high"):
