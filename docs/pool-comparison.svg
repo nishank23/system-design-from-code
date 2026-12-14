@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="266" viewBox="0 0 820 266" role="img" aria-labelledby="title explanation">
+  <title id="title">Same ten-slot pool, different callers</title>
+  <desc id="explanation">Per worker, one synchronous request can use just one of ten slots. In the threaded sample ten slots were occupied and forty callers waited.</desc>
+  <defs>
+    <rect id="slot" width="28" height="42" rx="6"/>
+    <g id="pool">
+      <use href="#slot"/><use href="#slot" x="37"/><use href="#slot" x="74"/><use href="#slot" x="111"/><use href="#slot" x="148"/>
+      <use href="#slot" x="185"/><use href="#slot" x="222"/><use href="#slot" x="259"/><use href="#slot" x="296"/><use href="#slot" x="333"/>
+    </g>
+  </defs>
+  <rect width="820" height="266" rx="22" fill="#0e2144"/>
+  <g font-family="system-ui, sans-serif" fill="#f6faff">
+    <g font-size="19" font-weight="600" letter-spacing="1.4" fill="#b3ccff">
+      <text x="32" y="42">ONE WORKER</text>
+      <text x="416" y="42">10 CONNECTION SLOTS</text>
+    </g>
+    <path d="M32 61H788 M32 156H788" stroke="#304972" stroke-width="1.5"/>
+    <g font-weight="700" font-size="26">
+      <text x="32" y="101">Synchronous</text>
+      <text x="32" y="197">50 threads</text>
+    </g>
+    <g font-size="22" fill="#ccdafa">
+      <text x="32" y="132">At most 1 in use</text>
+      <text x="32" y="228">Sample: 10 in use, 40 waiting</text>
+    </g>
+    <use href="#pool" x="416" y="88" fill="#314b76"/>
+    <use href="#slot" x="416" y="88" fill="#76efd1"/>
+    <use href="#pool" x="416" y="184" fill="#76efd1"/>
+  </g>
+</svg>
