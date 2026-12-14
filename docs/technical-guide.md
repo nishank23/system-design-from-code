@@ -1,12 +1,20 @@
 # Technical guide
 
-[Start here](../README.md) · [Installation help](#installation-help) · [Run offline](#supported-setups) · [Compare changes](#compare-proposed-changes) · [Verify a report](#check-a-saved-report) · [Tests](#tests)
+[Start here](../README.md) · [Example questions](examples.md) · [Installation help](#installation-help) · [Run offline](#quick-start-without-an-agent) · [Compare changes](#compare-proposed-changes) · [Verify a report](#check-a-saved-report) · [Tests](#tests)
 
 You can [install with one command](../README.md#install) from your app’s folder. For the Python examples below, use a [downloaded copy](#install-from-a-downloaded-copy) and Python 3.9+. A coding assistant uses its own account, permissions and usage limits.
 
 ## Installation help
 
-The [demo](../README.md#try-the-demo) and installer download the skill from a public GitHub repository. You can run both without signing in. Run `node --version`, `npx --version`, `git --version` and `python3 --version` in your terminal to check what’s installed. You need Node.js 18+ and Python 3.9+.
+The [demo](../README.md#try-the-demo) and installer work without a GitHub login. Use macOS, Linux or Windows with WSL.
+
+| What you need | How to check |
+| --- | --- |
+| Node.js 18 or newer with npx | `node --version` and `npx --version` |
+| Python 3.9 or newer | `python3 --version` |
+| Git | `git --version` |
+
+If you don’t have Node.js or Git, [use a ZIP file](#install-from-a-downloaded-copy).
 
 To see your choices without installing the skill, run the following command.
 
@@ -19,11 +27,13 @@ For OpenCode, run the command in your project folder or give the installer a pat
 | Assistant | Where to find the installed `SKILL.md` |
 | --- | --- |
 | [Claude Code](https://code.claude.com/docs/en/skills) | `~/.claude/skills/system-design-from-code/` |
-| [Codex](https://developers.openai.com/codex/skills/) | `~/.agents/skills/system-design-from-code/`. An existing copy under `~/.codex/skills/` is updated there if it’s your only copy. |
+| [Codex](https://developers.openai.com/codex/skills/) | `~/.agents/skills/system-design-from-code/` |
 | [Google Antigravity](https://antigravity.google/docs/skills/) | `~/.gemini/config/skills/system-design-from-code/` |
 | OpenCode | `.opencode/skills/system-design-from-code/` inside the app you selected |
 
-Here, `~` means your home folder.
+Here, `~` means your home folder. The installer updates an existing Codex copy in `~/.codex/skills/` if that’s your only copy.
+
+### Troubleshooting and updates
 
 - **Can’t download?** Check that Git can read the repository with `git ls-remote https://github.com/nishank23/system-design-from-code.git HEAD`. If the GitHub page opens in your browser but Git fails, use the [download option](#install-from-a-downloaded-copy).
 - **Can’t see the skill?** Check that the folder printed by the installer contains both `SKILL.md` and `scripts/card_run.py`. Open your app in a new chat. In Codex CLI, try `/skills`. In Antigravity CLI, use `/skills reload`. If you see two copies, check the older skills directories.
@@ -81,16 +91,26 @@ A [historical test](../calibration/docker_postgres/diagnosis.md) with a one-vCPU
 
 ## Supported setups
 
-The standalone command recognizes two deployment patterns.
+You can review two types of Python projects without an AI assistant.
 
 - **Flask and Postgres.** Use literal Compose settings for Gunicorn, Flask, SQLAlchemy and Postgres. For multiple builds or routes, select one with `--service api --route '/items/<int:item_id>'` or use `--interactive`. Supply traffic for that route. Threaded connection hold times need separate observations. Shared databases and complex handlers may need manual review.
 - **Python Lambda and DynamoDB.** Use Terraform and supply `--peak-invocations-per-second`. Measure DynamoDB write units separately.
 
 For other architectures, ask your coding assistant to [trace the workload](../README.md#ask-your-coding-agent). [Source analysis requirements](../system-design-from-code/references/reporting.md#standalone-source-analysis)
 
+### Quick start without an agent
+
+Open a terminal in the [downloaded folder](#install-from-a-downloaded-copy). Replace `./my-service` with the path to your project. This checks what might happen at ten times the traffic.
+
+```bash
+python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x
+```
+
+If the current traffic is unknown, the report explains what to measure. The command saves the result in a new folder under `.scale-plan/` in your project.
+
 ### Supply a peak rate
 
-Use [the basic command](../README.md#quick-start-without-an-agent) if traffic is unknown. On the synchronous Flask example the card says **measure first**. To estimate the busiest minute’s rate, divide the request count for that minute by 60.
+If you know how many requests arrived during the busiest minute, divide that count by 60. For example, 1,200 requests in a minute gives an average of 20 requests per second.
 
 Choose one command below and replace `./my-service` with your service directory.
 
@@ -134,7 +154,16 @@ For your own card, pass one exact run directory. Add `--format json` for the num
 
 ## Check a saved report
 
-Start with `decision.md` in the new `.scale-plan/<UTC timestamp>/` directory. Keep the source and the run folder together. Use `--out` to save a new run elsewhere.
+Open `.scale-plan/` in your project. Each review has its own folder named after the time it ran. Open `decision.md` in the folder you want to check.
+
+| If the report says | What to do next |
+| --- | --- |
+| **Keep** | Leave the current setup in place for the traffic you asked about. |
+| **Measure first** | Use the **Check first** line to collect the missing information. |
+| **Change a setting** or **Change the code** | Test the proposed change and compare it with the current version at the same traffic level. |
+| **Add capacity** | Check how much extra capacity would help and what it would cost. |
+
+Keep the source and the run folder together. Use `--out` to save a new run elsewhere.
 
 After the [sample run](#optional-measurements), run this in the same terminal. The fresh sample has exactly one report. For your own project, replace the wildcard with one exact run directory. Use `--mode full` for a full report.
 
@@ -182,10 +211,12 @@ The model assumes demand grows in proportion to traffic by default. Fixed backgr
 
 | Folder | Contents |
 |---|---|
-| `system-design-from-code/` | The skill with `SKILL.md`, `references/`, `scripts/` |
-| `tests/` | Automated tests and sample projects |
-| `evals/` | Prompts, answer keys and the agent benchmark harness |
-| `calibration/` | Docker load tests that score the skill's predictions |
+| [system-design-from-code/](../system-design-from-code/) | The instructions, reference guides and Python scripts your assistant uses |
+| [bin/](../bin/) | The menu you see when you run the installer |
+| [docs/](./) | [Example questions](examples.md), guides and the [interactive demo](challenge.html) you can open locally |
+| [tests/](../tests/) | Automated tests and [sample projects](../tests/fixtures/) |
+| [evals/](../evals/) | Prompts, answer keys and [how the comparisons work](../evals/harness/EVALUATION.md) |
+| [calibration/](../calibration/README.md) | Load tests that compare predictions with measurements |
 
 ## Tests
 
