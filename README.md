@@ -1,207 +1,221 @@
 # System Design from Code
 
-**Would a larger database pool actually help at 10× traffic?** Ask your coding agent to trace a request through your service, check the arithmetic and give you one decision with the measurement that could reverse it.
+**What would slow down first if your app got 10 times as much traffic?**
+
+This skill gives your AI coding assistant instructions for reviewing your app’s code and settings. It explains where people might have to wait, what you could change and how to check whether that change would help.
 
 **[Install for Claude Code, Codex, Antigravity or OpenCode](#install)**
 
-[Try the demo](#try-the-demo) · [Copy a prompt](#ask-your-coding-agent) · [Run without an agent](#quick-start-without-an-agent) · [Compare fixes](#compare-proposed-changes) · [Evidence](#evidence-so-far)
+[Try the demo](#try-the-demo) · [Ask about your app](#ask-your-coding-agent) · [Technical guide](docs/technical-guide.md)
+
+## Worked example
+
+Imagine you run an online store. Your app can look up **four orders at a time**. Each lookup uses one connection to the database, where the orders are stored. The app already allows **40 connections**.
+
+Would raising that limit to 100 help customers see their orders faster? Pick an answer.
+
+<details>
+<summary><strong>Yes, more connections should help</strong></summary>
+
+More connections help when a lookup has to wait for one. In this example, only four lookups can run at once, so they can use at most four of the 40 connections. The extra 60 would sit unused.
+
+**Check first.** How long does each lookup take? Are orders waiting for a lookup to start?
+
+</details>
+
+<details>
+<summary><strong>No, four lookups are still the limit</strong></summary>
+
+Exactly. Changing the database setting leaves the app able to look up four orders at a time. Before changing anything, measure how long each lookup takes and where the other orders wait.
+
+</details>
+
+<details>
+<summary><strong>When would more connections help?</strong></summary>
+
+Suppose the app can now start many more lookups at once. In a test of this version, one part of the app used all ten connections available to it while 40 requests waited.
+
+Now there’s a reason to try a higher limit. Check that the database has room, then see if the wait gets shorter. [See the numbers behind both answers](#how-answers-are-checked).
+
+</details>
 
 ## Try the demo
 
-**4 or 40 connections at once?** One replica runs four synchronous Gunicorn workers. Each worker has its own SQLAlchemy pool with `pool_size=10` and `max_overflow=0`. Each request checks out one connection. There are no other callers.
-
-<details>
-<summary><strong>I picked 4</strong></summary>
-
-Correct. Each worker serves one request at a time. Four workers can hold four connections on this path. Raising each pool to 25 still leaves four callers.
-
-</details>
-
-<details>
-<summary><strong>I picked 40</strong></summary>
-
-Forty is the configured ceiling across the four pools. Each synchronous worker can use only one connection on this route. Raising the ceiling to 100 still leaves four simultaneous checkouts.
-
-</details>
-
-<details>
-<summary><strong>What if each worker has 50 threads?</strong></summary>
-
-Now the pool can block requests. A controlled sample recorded ten occupied slots and forty waiters in one worker. At 2,000 requests/s and an **assumed** 40 ms hold, demand reaches 80 connections. Four pools of 25 fit within the example's 240-connection budget. Try the change and measure peak waiters. [Read both checked cards](#worked-example).
-
-</details>
-
-From the checkout root, run both cases at **100×** using Python 3.9+ alone.
+You can run both examples without an AI account, a database or your own app. [Download the project](#install), open a terminal in the folder containing `install.sh` and run this with Python 3.9 or newer.
 
 ```sh
 python3 -B system-design-from-code/scripts/card_run.py --demo
 ```
 
-Look for **measure first**, then **change a setting**, each with `checks: pass (0 failures)`.
+Look for **measure first** in the first example and **change a setting** in the second. Both should say `checks: pass (0 failures)`.
 
-**[Try your own proposal](#install)** in your service repository.
+<details>
+<summary><strong>Watch the demo instead</strong></summary>
 
-> Use system-design-from-code. Should we raise our checkout pool from 10 to 25 at 10× traffic? Trace the callers, give me a checked card and tell me what would change your answer.
+![The demo recommends measuring first in one example and testing a larger pool in the other.](docs/demo.gif)
+
+For a version you can click through, open [docs/challenge.html](docs/challenge.html) in a browser after downloading the project. GitHub shows the file’s source.
+
+</details>
 
 ## Install
 
-Use a terminal on macOS, Linux or WSL with **Python 3.9+**. The skill uses the standard library. No package install, database or API key is needed for the demo.
+You’ll need **Python 3.9 or newer** and a terminal on macOS, Linux or Windows with the Windows Subsystem for Linux (WSL). A terminal is the window where you type commands.
 
-**1. Get this checkout once.** Already have it? Open the folder containing `install.sh` and skip to step 2. Otherwise, sign in with an account that can read the repository, then clone it or choose **Code → Download ZIP** on GitHub and extract it.
+### 1. Download the skill
+
+On GitHub, click **Code → Download ZIP**. Unzip the file. Open a terminal in the folder where you see `install.sh` and `README.md` together.
+
+If you’re unsure which folder to use, open the downloaded project in your coding assistant and ask it which folder contains `install.sh`.
+
+<details>
+<summary>Already use Git? Clone the project instead</summary>
 
 ```sh
 git clone https://github.com/nishank23/system-design-from-code.git
 cd system-design-from-code
 ```
 
-**2. Open your agent below.** Run its command from the folder with `install.sh`. Each installation copies only the skill folder. You can run another agent's command from the same checkout.
+</details>
+
+### 2. Pick your AI assistant
+
+Open one option, paste its command into the terminal and press Enter. When you see `installed` followed by a folder name, you’re ready. [Get help if it didn’t work](docs/technical-guide.md#installation-help)
 
 <details>
-<summary><strong>Claude Code</strong> · personal install</summary>
+<summary><strong>Claude Code</strong></summary>
 
 ```sh
 sh install.sh --claude
 ```
 
-Open a new Claude Code session in your **service repository** and send this prompt.
-
-```text
-/system-design-from-code What breaks first at 10× traffic?
-Trace one request and cite the limiting setting.
-Give me a checked card and one measurement to take.
-Leave my source unchanged.
-```
-
-Installed to `~/.claude/skills/system-design-from-code/`. [Claude Code skills guide](https://code.claude.com/docs/en/skills)
+Start a new Claude Code chat in your app’s folder. Type `/system-design-from-code` followed by your question.
 
 </details>
 
 <details>
-<summary><strong>Codex</strong> · personal install</summary>
+<summary><strong>Codex</strong></summary>
 
 ```sh
 sh install.sh --codex
 ```
 
-Open your **service repository** in a new Codex session. In the CLI, type `/skills` to check discovery or use the skill directly.
-
-```text
-$system-design-from-code What breaks first at 10× traffic?
-Trace one request and cite the limiting setting.
-Give me a checked card and one measurement to take.
-Leave my source unchanged.
-```
-
-New installs go to `~/.agents/skills/system-design-from-code/`. If your only copy is under `~/.codex/skills/`, the installer updates it in place. [Codex skills guide](https://developers.openai.com/codex/skills/)
+Start a new Codex chat in your app’s folder. Type `$system-design-from-code` followed by your question.
 
 </details>
 
 <details>
-<summary><strong>Google Antigravity</strong> · App, CLI and IDE</summary>
+<summary><strong>Google Antigravity</strong></summary>
 
 ```sh
 sh install.sh --antigravity
 ```
 
-Start a new conversation in your **service repository**. In the App or CLI, use this slash command. In the IDE, use the [plain-language prompt](#ask-your-coding-agent).
-
-```text
-/system-design-from-code What breaks first at 10× traffic?
-Trace one request and cite the limiting setting.
-Give me a checked card and one measurement to take.
-Leave my source unchanged.
-```
-
-Installed to `~/.gemini/config/skills/system-design-from-code/`. The CLI also supports `/skills reload`. [Antigravity skills guide](https://antigravity.google/docs/skills/)
+Open your app’s folder in Antigravity and start a new chat. Use the example below. In the app or command line, you can also type `/system-design-from-code` followed by your question.
 
 </details>
 
 <details>
-<summary><strong>OpenCode</strong> · one project</summary>
+<summary><strong>OpenCode</strong></summary>
 
-Replace `../my-service` with the directory of the service you want to analyze.
+OpenCode installs the skill in one project. Replace `../my-service` with the path to your app’s folder. Keep the quotes if the path contains spaces.
 
 ```sh
-sh install.sh --opencode ../my-service
+sh install.sh --opencode "../my-service"
 ```
 
-Open that project in OpenCode and use the [plain-language prompt](#ask-your-coding-agent). The skill lives under `.opencode/skills/system-design-from-code/` in the project.
+Open that project in OpenCode and use the example below.
 
 </details>
 
-**3. Check the result.** The installer prints `installed` and the destination. After your agent finishes a card, open `decision.md` under `.scale-plan/<UTC timestamp>/` in the service repository. Look for a specific limit, the evidence behind it and a measurement that could change the decision.
+### 3. Open your own app
 
-<details>
-<summary><strong>Update, verify or troubleshoot an install</strong></summary>
-
-- **Update** your checkout with `git pull --ff-only` or extract the newer ZIP into a fresh directory. Rerun the same install command. The installer checks its saved file hashes before replacing a copy.
-- **Local edits detected?** Back up your edited skill outside the skills folder before moving it aside. Rerun the installer and review your edits before restoring any of them.
-- **No skill in chat?** Check that the printed destination contains `SKILL.md` and `scripts/card_run.py`. Start a new session in the service repository. If two versions appear, check for an older copy in a different skills directory.
-- **Clone returns 404?** Check repository access and the Git account used by your terminal. If you can open the repository in your browser, use **Code → Download ZIP**.
-- **No Python?** Check `python3 --version` in the same environment your agent uses. Run `sh install.sh --help` to see all targets.
-- **Remove** the skill by moving only the printed `system-design-from-code` directory out of the skills folder. Existing reports stay in your service repository.
-
-</details>
+In your AI assistant, switch from the downloaded skill folder to **the project you want to check**. Start a new chat there.
 
 ## Ask your coding agent
 
-Start with a decision. If the peak is unknown, say so. The agent can trace a limit and tell you which observation would settle the question.
-
-<details open>
-<summary><strong>Would more background workers help?</strong></summary>
+Copy this into the chat. You can replace “this app” with a specific feature, like search or checkout.
 
 ```text
-Use system-design-from-code. Would more background workers
-keep receipt emails on time at 10× traffic? I don't know our peak.
-Trace the enqueue condition and worker limits.
-What should I measure first?
+Use system-design-from-code to review this app.
+If traffic grew 10 times, what might slow down first?
+Explain why in plain English. Show me the code you used.
+Give me one thing I can measure to check your answer.
+Don’t change my code.
 ```
 
-Follow up with your own numbers. These sample counts mean 30 successful checkouts/s and six receipt jobs/s.
+**Don’t know how busy your app gets?** You can still ask. The assistant should explain what it can tell from the code and which number it needs next.
+
+<details>
+<summary><strong>I have a traffic number. How do I use it?</strong></summary>
+
+Replace the example numbers with your own. Include the time period so the assistant can work out how busy the app was.
 
 ```text
-Our busiest five minutes had 9,000 successful checkouts
-and 1,800 receipt jobs enqueued across all replicas.
-Does this change your recommendation? Which input is still missing?
+Our busiest five minutes had 9,000 completed orders.
+We sent 1,800 receipt emails to the queue in that time.
+Could customers have to wait for their receipts if orders doubled?
+What else do we need to measure?
 ```
+
+That works out to 30 orders and six emails added to the queue per second, on average. To estimate the wait, you also need to know how quickly the app can send those emails.
 
 </details>
 
 <details>
-<summary><strong>Should we optimize a query, cache it or resize the pool?</strong></summary>
+<summary><strong>I’m deciding between two fixes</strong></summary>
 
 ```text
-Use system-design-from-code. Compare a faster search query,
-a cache and a larger connection pool at 10× traffic.
-Hold the traffic mix constant. Separate measured inputs
-from assumptions and tell me what would reverse your choice.
+Use system-design-from-code. Would product search get faster
+if we saved common results or made the database lookup faster?
+Use the same traffic for both options. Show what you assumed
+and what I could measure to choose between them.
 ```
 
-[Run this comparison on sample data](#compare-proposed-changes)
+[Compare changes using the sample store](docs/technical-guide.md#compare-proposed-changes)
 
 </details>
 
 <details>
-<summary><strong>What would 10× and 100× cost?</strong></summary>
+<summary><strong>I need a plan and a monthly cost estimate</strong></summary>
 
 ```text
-Use system-design-from-code. What breaks first at 10× and 100× our load?
-Give me an ordered scaling plan and the monthly AWS cost of each step.
-Cite prices, mark missing costs unknown and leave the code unchanged.
+Use system-design-from-code. What should we change first
+if traffic grows 10 times, then 100 times?
+Give me a step-by-step plan with monthly AWS costs.
+Cite the prices and flag any costs you can’t estimate.
 ```
 
-A full report can require online pricing sources. The offline demo and calculator need no network access.
+Looking up current prices may require internet access. Your actual bill depends on your usage and pricing agreement.
 
 </details>
 
-## Worked example
+## Read your answer
 
-![Four synchronous callers can use four connections across forty configured slots. Fifty threads per worker can exhaust a ten-slot pool.](docs/pool-comparison.svg)
+The short report is called a **decision card**. Start with its recommendation and the line marked **Check first**.
 
-The demo starts at 20 requests/s and models 2,000 requests/s. Both deployments run the same Flask handler. Change the worker model and the recommendation changes with it.
+| If you see | What to do next |
+| --- | --- |
+| **Keep** | Leave the current setup in place for the traffic you asked about. |
+| **Measure first** | Collect the missing information before choosing a fix. |
+| **Change a setting** | Test the suggested change and compare the result with what you have today. |
+
+You can ask your assistant to open `decision.md`. It’s saved in your project under `.scale-plan/`, in a new folder for each run.
+
+## How answers are checked
+
+The assistant points to the code it used. Python scripts check the quoted lines and redo the calculations. **A passing check can’t tell you how much traffic your live app will handle.** For that, measure the running app or run a controlled test.
 
 <details>
-<summary><strong>Read the synchronous card</strong> · measure first</summary>
+<summary><strong>See the exact reports from the demo</strong></summary>
+
+The demo starts at 20 requests per second and asks about 2,000. That’s **100×** the starting traffic. The example prompt for your own app asks about **10×**.
+
+![One worker can use a single connection in the first setup. In the second, a sample showed all ten connections busy and forty requests waiting.](docs/pool-comparison.svg)
+
+A worker is a part of the app that handles requests. A pool is a set of connections it can reuse. Both versions start with four workers and a pool of ten connections each.
+
+**First setup.** Each worker handles one request at a time.
 
 ## Decision: measure first
 - **Why:** request worker capacity has a modeled limit of 1600 rps to 6349 rps. The target is 2000 rps. At 1.4 ms/request, 4 workers reach 70% utilization. 1 replica × 4 workers × 10 slots = 40 configured connections. Per-worker checkout bound: 1 × 1 + 0 = 1 (4 simultaneous across all workers). A larger pool cannot serve another caller. `Dockerfile:6` sets `"--workers", "4"`.
@@ -210,10 +224,7 @@ The demo starts at 20 requests/s and models 2,000 requests/s. Both deployments r
 - **Check first:** mean hold time for request worker capacity from worker request start and finish times over the peak hour. Above 1.4 ms, measure pre-dispatch queue delay versus downstream wait, with CPU and database headroom for request worker capacity before choosing a change.
 - **Next limit after this:** unknown
 
-</details>
-
-<details>
-<summary><strong>Read the threaded card</strong> · try a larger pool</summary>
+**Second setup.** Each worker can handle up to 50 requests at once. The test recorded waiting requests. The calculation assumes each request holds a connection for 40 milliseconds.
 
 ## Decision: change a setting
 - **Why:** database connection pool breaks first at 1000 rps; the target is 2000 rps (100x the user-provided baseline of 20 rps). At the assumed 40 ms, the target needs 80 slots. 4 pools of 25 supply 100. 1 replica × 4 workers × 10 slots = 40 configured connections. Per-worker checkout bound: 50 × 1 + 0 = 50 (200 simultaneous across all workers). Sample: 10 checked out, 40 waiting (`checkout-sample.json:1`). Database budget 250 less 10 reserved = 240 across 4 pools. `app/db.py:6` sets `pool_size=10, max_overflow=0`.
@@ -222,180 +233,31 @@ The demo starts at 20 requests/s and models 2,000 requests/s. Both deployments r
 - **Check first:** peak waiters with all ten slots checked out from SQLAlchemy pool instrumentation per worker over the peak hour. At most 0 waiters, keep the current setting.
 - **Next limit after this:** database connection pool at 2500 rps
 
-The checkout sample uses SQLite and SQLAlchemy QueuePool. The predicted service rate uses an assumed 40 ms connection hold. [Reproduce the checkout sample](tests/fixtures/threaded_postgres/measure.py)
-
-The checkout sample uses SQLite and SQLAlchemy QueuePool. The projected service rate assumes a 40 ms hold. [Reproduce the sample](tests/fixtures/threaded_postgres/measure.py)
+[Reproduce the sample](tests/fixtures/threaded_postgres/measure.py) · [Check the math](docs/technical-guide.md#understand-the-demo)
 
 </details>
 
 <details>
-<summary><strong>What if the mean worker time changes?</strong> · inspect the calculation</summary>
+<summary><strong>Try the original database question or recheck a saved report</strong></summary>
 
-- **Configured** values come from repository settings, such as four workers and ten slots per pool. A setting describes the intended deployment.
-- **Measured** values cite an observation and its scope. In the threaded example, a controlled single-process checkout sample recorded ten occupied slots and forty waiting callers.
-- **Assumed** values carry a range. The synchronous worker hold time of 0.63–2.5 ms/request comes from calibration. Replace it with mean worker time during the peak hour.
-- **Calculated** values follow from those inputs. Four workers × one active request × one checkout gives four simultaneous connections. At 2,000 requests/s, four workers reach 70% utilization at `4 × 0.70 / 2,000 = 1.4 ms/request`.
+> Use system-design-from-code. Should we raise our checkout pool from 10 to 25 at 10× traffic? Trace the callers, give me a checked card and tell me what would change your answer.
 
-The 20 requests/s baseline is supplied by the example user. In a historical load test with a one-vCPU app quota, the app CPU saturated at about 1,800 requests/s. [Calibration diagnosis](calibration/docker_postgres/diagnosis.md)
-
-### What if mean worker time reaches 1.6 ms?
-
-At 2,000 requests/s, `2,000 × 0.0016 / 4 = 80%`. Three constructed observations exercise the same workflow. Dispatch delay is time **before** a worker takes a request. Downstream wait occurs **inside** the measured 1.6 ms.
-
-| Evidence in the same peak window | Action |
-|---|---|
-| 3 ms mean dispatch delay, zero downstream queue time, CPU at 40%, database at 35% | Trial five workers. At unchanged service time, `3.2 / 5 = 64%`. Check dispatch delay and downstream headroom during the trial. |
-| Zero dispatch delay, 1.2 ms mean downstream queue time, database at 100% | Keep four workers and investigate the database queue. |
-| Only the rate, worker count and mean worker time | Measure arrival-to-dispatch delay and in-worker downstream wait alongside CPU and database utilization. |
-
-Run the regression test to replay these decisions through the calculator, renderer and checker.
-
-```sh
-PYTHONPATH=tests python3 -B -m unittest test_decision_card.PoolCallerTests.test_crossing_sync_worker_threshold_needs_causal_evidence
-```
-
-For a measured intervention that helped and still missed its target, see the [whoami CPU card](calibration/whoami/observed-card.md).
+Each run saves its files in `.scale-plan/<UTC timestamp>/`. When checking one report, replace the placeholders in `--out <repo>/.scale-plan/<UTC timestamp>` with your project and its run folder. [See the full command](docs/technical-guide.md#check-a-saved-report).
 
 </details>
-
-<details>
-<summary><strong>Watch the terminal demo</strong></summary>
-
-![Terminal demo showing the synchronous decision and the threaded comparison](docs/demo.gif)
-
-</details>
-
-To play the interactive version offline, open [docs/challenge.html](docs/challenge.html) from your downloaded checkout in a browser. GitHub displays its source.
 
 ## Quick start without an agent
 
-From the checkout root, replace `./my-service` with a service directory. This path runs offline with Python 3.9+ and the standard library.
+For supported Python projects, you can check one service offline. From the downloaded skill folder, replace `./my-service` with the path to your app.
 
 ```sh
 python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x
 ```
 
-With the sync Flask example and no peak, expect **measure first** and `checks: pass (0 failures)`. The card asks for the busiest minute's request count divided by 60. The terminal prints a guided rerun command. Each run saves its evidence and `decision.md` under the service’s `.scale-plan/<UTC timestamp>/`. Use `--out` to choose a new directory elsewhere.
-
-<details>
-<summary><strong>Supply a peak, answer questions or import a CSV</strong></summary>
-
-Choose one command for the type of input you have.
-
-```sh
-python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x --peak-rps 20
-python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x --interactive
-python3 -B system-design-from-code/scripts/card_run.py analyze --repo ./my-service --target 10x --metrics metrics/peak.csv --timestamp time --count requests --bucket-seconds 3600
-```
-
-The supplied 20 requests/s gives a 200 requests/s target and **keep** for the sync example. The CLI labels that peak user-provided. Only `--interactive` asks questions. Press Enter for unknown, type `view` to inspect a file during review, or `q` to cancel.
-
-The last command expects at least 24 hours of hourly counts for one labeled workload. Use `--rate` for requests/s. A measured export must be inside the service directory and match HEAD in Git or predate the run outside Git.
-
-</details>
-
-The standalone analyzer supports literal Compose settings for Gunicorn, Flask, SQLAlchemy and Postgres, or Terraform for Python Lambda and DynamoDB. Lambda uses `--peak-invocations-per-second`. Threaded hold times and DynamoDB write units need separate measurements. For several builds or GET handlers, select the exact Compose service and Flask path with `--service api --route '/items/<int:item_id>'` or use `--interactive`. Supply the peak for that route. Shared database clients and complex handlers still need review. [Input and review details](system-design-from-code/references/reporting.md#standalone-source-analysis) · [Install the agent workflow](#install)
-
-### Optional measurements
-
-For a Flask API with a traffic series and matching per-route connection holds, try the raw exports on a fresh copy.
-
-```sh
-sample=$(mktemp -d)
-cp -R tests/fixtures/measured_routes/repo "$sample/shop"
-python3 -B system-design-from-code/scripts/card_run.py analyze --repo "$sample/shop" --target 10x --metrics metrics/requests.csv --route-peak metrics/route_peak.json
-```
-
-Expect a busiest-hour mean of 50 requests/s and a modeled demand of 39.5 connections for 20 slots at 10×. Search accounts for 91% of demand. [Export fields and pool selection](system-design-from-code/references/reporting.md#measured-routes)
-
-For a Python 3.12 sync service with a Compose `cpus` quota, add `--cpu-observation metrics/cpu.json` to the quick start. Capture service CPU seconds and successful requests over the same low-load windows. The CLI shows the sample spread, headroom warning and modeled saturation separately when CPU limits the target. [CPU capture and export format](system-design-from-code/references/reporting.md#measured-service-cpu)
-
-### Compare proposed changes
-
-In the same terminal as the [sample run](#optional-measurements), compare independent hypotheses against the same checked run. This command reads the card and rechecks its sources without changing the original run.
-
-```sh
-python3 -B system-design-from-code/scripts/compare_options.py --repo "$sample/shop" --run "$sample/shop"/.scale-plan/* --endpoint "GET /catalog/search" --query-hold-ms 30 --cache-hit 0.8 --pool-size 60 --workers 8
-```
-
-At 500 requests/s, a 30 ms mean search checkout would bring demand to 12.5 slots. If 80% of searches skipped checkout, demand would be 10.7. Both are hypothetical. Increasing the pool to 60 leaves demand at 39.5. The export alone cannot tell us whether more workers help. Profile search first. At this mix the mean hold must drop below 35 ms to stay under 70% utilization without resizing.
-
-For your own card, pass one exact run directory. Add `--format json` for the numbers and assumptions. [Options and cost inputs](system-design-from-code/references/reporting.md#compare-proposals)
-
-## How answers are checked
-
-Each run writes a fresh `.scale-plan/<UTC timestamp>/` directory. Start with `decision.md`. Keep the source and run artifacts together for replay.
-
-| File | Contents |
-|---|---|
-| `decision.json` | The editable decision and its evidence |
-| `decision.md` | The rendered decision card |
-| `model.json`, `capacity.json` | Calculation inputs and results |
-| `run.json`, `checks.json` | Stage times and check results |
-| `REPORT.md`, `report.html` | Full report only: the write-up and a one-page summary for a client |
-| `plan.json`, `prices.json`, `pages/` | Full report only: the plan, each price, and a saved copy of its source page |
-
-<details>
-<summary><strong>Inspect the scripts and replay a checked card</strong></summary>
-
-These scripts live in `system-design-from-code/scripts/`.
-
-| Script | Job |
-|---|---|
-| `scan_repo.py` | Lists lines that look like capacity settings |
-| `stage.py` | Records when each stage starts and ends |
-| `capacity_calc.py` | Does all the arithmetic and drafts the decision card |
-| `ingest_metrics.py` | Turns a metrics export into a measured peak |
-| `fetch_prices.py`, `check_prices.py` | Fetch official prices and confirm each one is on its saved page |
-| `check_artifacts.py` | Confirms quotes match the cited lines and the card matches the numbers |
-| `compare_runs.py` | Explains what changed since the last run |
-| `compare_options.py` | Replays one checked HTTP card and compares independent proposed changes |
-| `render_report.py` | Builds `report.html` |
-
-After [running the sample](#optional-measurements), recheck its one finished card from the same terminal. The checker accepts `--out <repo>/.scale-plan/<UTC timestamp>`. For your own service, supply its path and one exact run directory. For a full report, use `--mode full`.
-
-```bash
-python3 -B system-design-from-code/scripts/check_artifacts.py --mode card --repo "$sample/shop" --out "$sample/shop"/.scale-plan/*
-```
-
-</details>
-
-## Limits
-
-- A passing check confirms that cited lines match and calculations replay. A reviewer still needs to verify the interpretation and what is running in production.
-- The default model scales demand linearly. Fixed background CPU and explicit growth curves can move the first warning to a different resource from the first saturation. Use a load test to verify the prediction.
-- Unknown traffic leaves target utilization and readiness unknown. Supply a peak rate or a traffic export to refine the decision.
-- Costs use public list prices in their original currency. Actual spend stays unknown until supplied.
-- Agent notes stay in `model.json`. Regenerate older cards containing `interpretation` in a new run before checking them with this version.
+[Supported setups](docs/technical-guide.md#supported-setups) · [Try sample traffic data](docs/technical-guide.md#optional-measurements) · [Compare fixes](docs/technical-guide.md#compare-proposed-changes)
 
 ## Evidence so far
 
-- **README usability.** A clean-checkout pilot timed the demo and a checked card on a separate upstream repository. The five-person reader test is pending. [Timings, repairs and test protocol](docs/readme-usability.md)
-- **Real projects.** Codex named a first limit in each of four open-source projects (akhq, kutt, listmonk, linkding) on 13 November 2026. Nobody load-tested them, and the runs predate the current checks.
-- **Load tests.** In [calibration](calibration/README.md), 1 of 4 predictions from source alone landed within 2x. All four were too low, because the assumed time per request was too high. With measured CPU time, two predictions came within 20% of the measured break point.
-- **With vs without the skill.** The [held-out benchmark](evals/holdout/README.md) has produced no valid comparison yet.
+In [four early load tests](calibration/README.md), the skill underestimated how much traffic each app could handle when it had only the code. Adding measured CPU time improved the estimates. That’s why the report tells you what to measure.
 
-## Repository
-
-| Folder | Contents |
-|---|---|
-| `system-design-from-code/` | The skill: `SKILL.md`, `references/`, `scripts/` |
-| `tests/` | Script tests and four small test projects |
-| `evals/` | Prompts, answer keys and the agent benchmark harness |
-| `calibration/` | Docker load tests that score the skill's predictions |
-
-## Tests
-
-Run from the repository root. The Docker sandbox tests use a fake agent and require a running Docker daemon.
-
-```bash
-python3 -m unittest discover -s tests            # skill scripts, Python 3.9+
-python3 -m unittest discover -s evals/tests      # harness, Python 3.11+
-python3 -m unittest discover -s evals/trigger    # trigger runner, Python 3.11+
-```
-
-[Back to installation](#install)
-
-## License
-
-[MIT](LICENSE)
+[See the test results and limits](docs/technical-guide.md#evidence-and-limits) · [Installation help](docs/technical-guide.md#installation-help) · [Run the tests](docs/technical-guide.md#tests) · [MIT license](LICENSE)
