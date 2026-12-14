@@ -14,7 +14,9 @@ Open a terminal in your app’s folder. Paste this command and press Enter.
 npx github:nishank23/system-design-from-code
 ```
 
-Choose **1** for Claude Code, **2** for Codex, **3** for Google Antigravity or **4** for OpenCode. When you see `installed`, start a new chat in your app and [ask your first question](#ask-your-coding-agent).
+1. If you see `Ok to proceed?`, check that it lists `github:nishank23/system-design-from-code`. Type `y` and press Enter.
+2. Type your assistant’s number and press Enter. Choose **1** for Claude Code, **2** for Codex, **3** for Google Antigravity or **4** for OpenCode (this project only).
+3. When you see `installed`, start a new chat in your app and [ask your first question](#ask-your-coding-agent).
 
 You’ll need Node.js 18+ with `npx`, Python 3.9+ and Git with access to this private repository. Use macOS, Linux or Windows with WSL. [Need help or prefer a ZIP?](docs/technical-guide.md#installation-help)
 
